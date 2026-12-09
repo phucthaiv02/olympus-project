@@ -1,0 +1,780 @@
+ .../org/pkl/core/ast/member/TypeAliasNode.java     | 11 ++-
+ .../main/java/org/pkl/core/ast/type/TypeNode.java  | 78 ++++++++++++++++++----
+ .../org/pkl/core/ast/type/UnresolvedTypeNode.java  | 73 ++++++++++----------
+ .../main/java/org/pkl/core/runtime/VmContext.java  | 18 +++++
+ .../java/org/pkl/core/runtime/VmTypeAlias.java     | 22 ++++++
+ .../types/recursiveTypeAliasModule.pkl             |  5 ++
+ .../types/recursiveTypeAliasModule2.pkl            |  6 ++
+ .../input/types/cyclicTypeAlias1.pkl               |  2 +-
+ .../input/types/cyclicTypeAlias2.pkl               |  6 +-
+ .../input/types/cyclicTypeAlias3.pkl               |  1 +
+ .../input/types/cyclicTypeAlias4.pkl               |  1 +
+ .../input/types/cyclicTypeAlias5.pkl               |  3 +
+ .../input/types/recursiveTypeAlias1.pkl            | 33 +++++++++
+ .../input/types/recursiveTypeAlias2.pkl            |  4 ++
+ .../input/types/recursiveTypeAlias3.pkl            |  4 ++
+ .../input/types/recursiveTypeAlias4.pkl            |  3 +
+ .../input/types/recursiveTypeAlias5.pkl            |  8 +++
+ .../output/types/cyclicTypeAlias1.err              |  4 +-
+ .../output/types/cyclicTypeAlias2.err              | 12 ++--
+ .../output/types/cyclicTypeAlias3.err              | 14 ++++
+ .../output/types/cyclicTypeAlias4.err              | 14 ++++
+ .../output/types/cyclicTypeAlias5.err              | 18 +++++
+ .../output/types/recursiveTypeAlias1.pcf           | 44 ++++++++++++
+ .../output/types/recursiveTypeAlias2.err           | 19 ++++++
+ .../output/types/recursiveTypeAlias3.err           | 27 ++++++++
+ .../output/types/recursiveTypeAlias4.err           | 23 +++++++
+ .../output/types/recursiveTypeAlias5.pcf           |  5 ++
+ 27 files changed, 395 insertions(+), 63 deletions(-)
+diff --git a/pkl-core/src/main/java/org/pkl/core/ast/member/TypeAliasNode.java b/pkl-core/src/main/java/org/pkl/core/ast/member/TypeAliasNode.java
+index 1e4a538..4d53935 100644
+--- a/pkl-core/src/main/java/org/pkl/core/ast/member/TypeAliasNode.java
++++ b/pkl-core/src/main/java/org/pkl/core/ast/member/TypeAliasNode.java
+@@ -27,6 +27,7 @@ import org.pkl.core.ast.expression.primary.ExecuteCustomThisWithRootNode;
+ import org.pkl.core.ast.expression.primary.GetTypeAliasModuleNode;
+ import org.pkl.core.ast.type.UnresolvedTypeNode;
+ import org.pkl.core.runtime.TypeParameter;
++import org.pkl.core.runtime.VmContext;
+ import org.pkl.core.runtime.VmTypeAlias;
+ import org.pkl.core.runtime.VmTyped;
+ import org.pkl.core.runtime.VmUtils;
+@@ -89,8 +90,14 @@ public final class TypeAliasNode extends ExpressionNode {
+ 
+     VmUtils.evaluateAnnotations(frame, this, annotationNodes, annotations);
+     initTypeAliasModule(typeAnnotationNode, module);
+-    var bodyTypeNode = typeAnnotationNode.execute(frame);
+-    cachedTypeAlias.initTypeCheckNode(bodyTypeNode);
++    var alias = cachedTypeAlias;
++    alias.beginEvaluation(VmContext.get(this).getTypeArgumentDepth());
++    try {
++      var bodyTypeNode = typeAnnotationNode.execute(frame);
++      alias.initTypeCheckNode(bodyTypeNode);
++    } finally {
++      alias.endEvaluation();
++    }
+ 
+     return cachedTypeAlias;
+   }
+diff --git a/pkl-core/src/main/java/org/pkl/core/ast/type/TypeNode.java b/pkl-core/src/main/java/org/pkl/core/ast/type/TypeNode.java
+index addf2b0..0bdb44d 100644
+--- a/pkl-core/src/main/java/org/pkl/core/ast/type/TypeNode.java
++++ b/pkl-core/src/main/java/org/pkl/core/ast/type/TypeNode.java
+@@ -2504,17 +2504,31 @@ public abstract class TypeNode extends PklNode {
+   }
+ 
+   public static final class TypeAliasTypeNode extends TypeNode {
++    private static final TypeNode[] NO_NODES = new TypeNode[0];
++
+     private final VmTypeAlias typeAlias;
+     private final TypeNode[] typeArgumentNodes;
+-    @Child private TypeNode aliasedTypeNode;
++    // Only used for recursive references. Kept as children so that type variables are substituted
++    // when the enclosing alias is instantiated.
++    @Children private final TypeNode[] recursiveTypeArgumentNodes;
++    // `null` for a recursive reference that hasn't been resolved yet
++    @Child private @Nullable TypeNode aliasedTypeNode;
++    private final boolean isRecursive;
+ 
+     public TypeAliasTypeNode(
+         SourceSection sourceSection, VmTypeAlias typeAlias, TypeNode[] typeArgumentNodes) {
+       super(sourceSection);
+ 
++      var recursive = false;
+       if (!typeAlias.isInitialized()) {
+         CompilerDirectives.transferToInterpreter();
+-        throw exceptionBuilder().evalError("cyclicTypeAlias").build();
++        // a reference to an alias that is still being defined is only legal
++        // if the cycle goes through a type argument of a collection-like class
++        if (typeAlias.isLegalRecursion(VmContext.get(null).getTypeArgumentDepth())) {
++          recursive = true;
++        } else {
++          throw exceptionBuilder().evalError("cyclicTypeAlias").build();
++        }
+       }
+ 
+       if (typeArgumentNodes.length > 0
+@@ -2529,13 +2543,41 @@ public abstract class TypeNode extends PklNode {
+       }
+ 
+       this.typeAlias = typeAlias;
+-      this.typeArgumentNodes = typeArgumentNodes;
+-      aliasedTypeNode = typeAlias.instantiate(typeArgumentNodes);
++      this.isRecursive = recursive;
++      if (recursive) {
++        this.typeArgumentNodes = NO_NODES;
++        this.recursiveTypeArgumentNodes = typeArgumentNodes;
++        this.aliasedTypeNode = null;
++      } else {
++        this.typeArgumentNodes = typeArgumentNodes;
++        this.recursiveTypeArgumentNodes = NO_NODES;
++        this.aliasedTypeNode = typeAlias.instantiate(typeArgumentNodes);
++      }
++    }
++
++    private TypeNode[] getTypeArgumentNodes() {
++      return isRecursive ? recursiveTypeArgumentNodes : typeArgumentNodes;
++    }
++
++    private TypeNode resolve() {
++      var node = aliasedTypeNode;
++      if (node == null) {
++        CompilerDirectives.transferToInterpreterAndInvalidate();
++        node = insert(typeAlias.instantiate(recursiveTypeArgumentNodes));
++        aliasedTypeNode = node;
++      }
++      return node;
+     }
+ 
+     @Override
+     protected VmType doGetType() {
+-      return new VmType.AliasType(typeAlias, toTypes(typeArgumentNodes), aliasedTypeNode.getType());
++      if (isRecursive) {
++        // do not descend into the (infinite) aliased type
++        return new VmType.AliasType(
++            typeAlias, toTypes(recursiveTypeArgumentNodes), VmType.UnknownType.INSTANCE);
++      }
++      return new VmType.AliasType(
++          typeAlias, toTypes(typeArgumentNodes), aliasedTypeNode.getType());
+     }
+ 
+     public VmTypeAlias getTypeAlias() {
+@@ -2544,12 +2586,12 @@ public abstract class TypeNode extends PklNode {
+ 
+     @Override
+     public FrameSlotKind getFrameSlotKind() {
+-      return aliasedTypeNode.getFrameSlotKind();
++      return resolve().getFrameSlotKind();
+     }
+ 
+     @Override
+     public TypeNode initWriteSlotNode(int slot) {
+-      aliasedTypeNode.initWriteSlotNode(slot);
++      resolve().initWriteSlotNode(slot);
+       return this;
+     }
+ 
+@@ -2560,12 +2602,12 @@ public abstract class TypeNode extends PklNode {
+ 
+     @Override
+     public VmList getTypeArgumentMirrors() {
+-      return getMirrors(typeArgumentNodes);
++      return getMirrors(getTypeArgumentNodes());
+     }
+ 
+     protected Object executeLazily(VirtualFrame frame, Object value) {
+       try {
+-        return aliasedTypeNode.executeLazily(frame, value);
++        return resolve().executeLazily(frame, value);
+       } catch (VmTypeMismatchException e) {
+         throw withInsertedStackFrame(e);
+       }
+@@ -2575,7 +2617,7 @@ public abstract class TypeNode extends PklNode {
+     @Override
+     public Object executeEagerly(VirtualFrame frame, Object value) {
+       try {
+-        return aliasedTypeNode.executeEagerly(frame, value);
++        return resolve().executeEagerly(frame, value);
+       } catch (VmTypeMismatchException e) {
+         throw withInsertedStackFrame(e);
+       }
+@@ -2584,7 +2626,7 @@ public abstract class TypeNode extends PklNode {
+     @Override
+     public Object executeAndSet(VirtualFrame frame, Object value) {
+       try {
+-        return aliasedTypeNode.executeAndSet(frame, value);
++        return resolve().executeAndSet(frame, value);
+       } catch (VmTypeMismatchException e) {
+         throw withInsertedStackFrame(e);
+       }
+@@ -2634,17 +2676,25 @@ public abstract class TypeNode extends PklNode {
+         return newMixin(language, qualifiedName);
+       }
+ 
+-      return aliasedTypeNode.createDefaultValue(
+-          frame, language, headerSection, qualifiedName, isPreCall, typeArgumentOverrides);
++      return resolve()
++          .createDefaultValue(
++              frame, language, headerSection, qualifiedName, isPreCall, typeArgumentOverrides);
+     }
+ 
+     @Override
+     protected boolean acceptTypeNode(boolean visitTypeArguments, TypeNodeConsumer consumer) {
++      // Don't descend into recursive references; the aliased type is already being visited.
++      if (isRecursive) return consumer.accept(this);
+       return consumer.accept(this) && aliasedTypeNode.acceptTypeNode(visitTypeArguments, consumer);
+     }
+ 
+     public TypeNode getAliasedTypeNode() {
+-      return aliasedTypeNode;
++      return resolve();
++    }
++
++    /** Whether this is a (possibly not yet resolved) reference to an alias that contains it. */
++    public boolean isRecursive() {
++      return isRecursive;
+     }
+   }
+ 
+diff --git a/pkl-core/src/main/java/org/pkl/core/ast/type/UnresolvedTypeNode.java b/pkl-core/src/main/java/org/pkl/core/ast/type/UnresolvedTypeNode.java
+index 24a5679..b5868b7 100644
+--- a/pkl-core/src/main/java/org/pkl/core/ast/type/UnresolvedTypeNode.java
++++ b/pkl-core/src/main/java/org/pkl/core/ast/type/UnresolvedTypeNode.java
+@@ -247,42 +247,44 @@ public abstract class UnresolvedTypeNode extends PklNode {
+       if (baseType instanceof VmClass clazz) {
+         checkNumberOfTypeArguments(clazz);
+ 
+-        if (clazz.isCollectionClass()) {
+-          return new CollectionTypeNode(sourceSection, typeArgumentNodes[0].execute(frame));
+-        }
+-
+-        if (clazz.isListClass()) {
+-          return new ListTypeNode(sourceSection, typeArgumentNodes[0].execute(frame));
+-        }
+-
+-        if (clazz.isSetClass()) {
+-          return SetTypeNodeGen.create(sourceSection, typeArgumentNodes[0].execute(frame));
+-        }
+-
+-        if (clazz.isMapClass()) {
+-          return new MapTypeNode(
+-              sourceSection,
+-              typeArgumentNodes[0].execute(frame),
+-              typeArgumentNodes[1].execute(frame));
+-        }
+-
+-        if (clazz.isListingClass()) {
+-          return new ListingTypeNode(sourceSection, language, typeArgumentNodes[0].execute(frame));
+-        }
+-
+-        if (clazz.isMappingClass()) {
+-          return new MappingTypeNode(
+-              sourceSection,
+-              language,
+-              typeArgumentNodes[0].execute(frame),
+-              typeArgumentNodes[1].execute(frame));
+-        }
++        if (clazz.isCollectionClass()
++            || clazz.isListClass()
++            || clazz.isSetClass()
++            || clazz.isMapClass()
++            || clazz.isListingClass()
++            || clazz.isMappingClass()
++            || clazz.isPairClass()) {
++          // type aliases may legally refer to themselves from within these type arguments
++          var args = new TypeNode[typeArgumentNodes.length];
++          var context = VmContext.get(this);
++          context.enterTypeArguments();
++          try {
++            for (var i = 0; i < args.length; i++) {
++              args[i] = typeArgumentNodes[i].execute(frame);
++            }
++          } finally {
++            context.exitTypeArguments();
++          }
+ 
+-        if (clazz.isPairClass()) {
+-          return new PairTypeNode(
+-              sourceSection,
+-              typeArgumentNodes[0].execute(frame),
+-              typeArgumentNodes[1].execute(frame));
++          if (clazz.isCollectionClass()) {
++            return new CollectionTypeNode(sourceSection, args[0]);
++          }
++          if (clazz.isListClass()) {
++            return new ListTypeNode(sourceSection, args[0]);
++          }
++          if (clazz.isSetClass()) {
++            return SetTypeNodeGen.create(sourceSection, args[0]);
++          }
++          if (clazz.isMapClass()) {
++            return new MapTypeNode(sourceSection, args[0], args[1]);
++          }
++          if (clazz.isListingClass()) {
++            return new ListingTypeNode(sourceSection, language, args[0]);
++          }
++          if (clazz.isMappingClass()) {
++            return new MappingTypeNode(sourceSection, language, args[0], args[1]);
++          }
++          return new PairTypeNode(sourceSection, args[0], args[1]);
+         }
+ 
+         if (clazz.isFunctionClass()) {
+@@ -409,6 +411,7 @@ public abstract class UnresolvedTypeNode extends PklNode {
+       return typeNode instanceof StringLiteralTypeNode
+           || typeNode instanceof UnionOfStringLiteralsTypeNode
+           || typeNode instanceof TypeAliasTypeNode typeAliasTypeNode
++              && !typeAliasTypeNode.isRecursive()
+               && isStringOrUnionOfStringLiterals(typeAliasTypeNode.getAliasedTypeNode());
+     }
+ 
+diff --git a/pkl-core/src/main/java/org/pkl/core/runtime/VmContext.java b/pkl-core/src/main/java/org/pkl/core/runtime/VmContext.java
+index e267e5a..d486eaf 100644
+--- a/pkl-core/src/main/java/org/pkl/core/runtime/VmContext.java
++++ b/pkl-core/src/main/java/org/pkl/core/runtime/VmContext.java
+@@ -44,6 +44,24 @@ public final class VmContext {
+ 
+   @LateInit private Holder holder;
+ 
++  /**
++   * Number of enclosing type arguments (of `Listing`, `List`, etc.) that are currently being
++   * resolved. Used to detect legal recursion in type alias definitions.
++   */
++  private int typeArgumentDepth = 0;
++
++  public int getTypeArgumentDepth() {
++    return typeArgumentDepth;
++  }
++
++  public void enterTypeArguments() {
++    typeArgumentDepth++;
++  }
++
++  public void exitTypeArguments() {
++    typeArgumentDepth--;
++  }
++
+   public static final class Holder {
+     private static final String OUTPUT_FORMAT_KEY = "pkl.outputFormat";
+ 
+diff --git a/pkl-core/src/main/java/org/pkl/core/runtime/VmTypeAlias.java b/pkl-core/src/main/java/org/pkl/core/runtime/VmTypeAlias.java
+index ddcf3b6..229f95c 100644
+--- a/pkl-core/src/main/java/org/pkl/core/runtime/VmTypeAlias.java
++++ b/pkl-core/src/main/java/org/pkl/core/runtime/VmTypeAlias.java
+@@ -51,6 +51,12 @@ public final class VmTypeAlias extends VmValue {
+ 
+   private @Nullable TypeNode typeNode;
+ 
++  /**
++   * The type argument depth at which evaluation of this alias' body started, or -1 if the body is
++   * not currently being evaluated.
++   */
++  private int evaluationDepth = -1;
++
+   @GuardedBy("pTypeAliasLock")
+   private @Nullable TypeAlias __pTypeAlias;
+ 
+@@ -126,6 +132,22 @@ public final class VmTypeAlias extends VmValue {
+         .build();
+   }
+ 
++  public void beginEvaluation(int typeArgumentDepth) {
++    evaluationDepth = typeArgumentDepth;
++  }
++
++  public void endEvaluation() {
++    evaluationDepth = -1;
++  }
++
++  /**
++   * Tells if a reference to this (not yet initialized) alias at the given type argument depth is a
++   * legal recursive reference, i.e., the cycle goes through a type argument.
++   */
++  public boolean isLegalRecursion(int currentTypeArgumentDepth) {
++    return typeNode == null && evaluationDepth >= 0 && currentTypeArgumentDepth > evaluationDepth;
++  }
++
+   public boolean isInitialized() {
+     return typeNode != null;
+   }
+diff --git a/pkl-core/src/test/files/LanguageSnippetTests/input-helper/types/recursiveTypeAliasModule.pkl b/pkl-core/src/test/files/LanguageSnippetTests/input-helper/types/recursiveTypeAliasModule.pkl
+new file mode 100644
+index 0000000..708e5bd
+--- /dev/null
++++ b/pkl-core/src/test/files/LanguageSnippetTests/input-helper/types/recursiveTypeAliasModule.pkl
+@@ -0,0 +1,5 @@
++module recursiveTypeAliasModule
++
++import "recursiveTypeAliasModule2.pkl"
++
++typealias Foo = Int|List<recursiveTypeAliasModule2.Bar>
+diff --git a/pkl-core/src/test/files/LanguageSnippetTests/input-helper/types/recursiveTypeAliasModule2.pkl b/pkl-core/src/test/files/LanguageSnippetTests/input-helper/types/recursiveTypeAliasModule2.pkl
+new file mode 100644
+index 0000000..e62941f
+--- /dev/null
++++ b/pkl-core/src/test/files/LanguageSnippetTests/input-helper/types/recursiveTypeAliasModule2.pkl
+@@ -0,0 +1,6 @@
++module recursiveTypeAliasModule2
++
++import "recursiveTypeAliasModule.pkl"
++
++typealias Bar = Set<Baz>
++typealias Baz = Map<String, recursiveTypeAliasModule.Foo>
+diff --git a/pkl-core/src/test/files/LanguageSnippetTests/input/types/cyclicTypeAlias1.pkl b/pkl-core/src/test/files/LanguageSnippetTests/input/types/cyclicTypeAlias1.pkl
+index a07149b..2ea7a97 100644
+--- a/pkl-core/src/test/files/LanguageSnippetTests/input/types/cyclicTypeAlias1.pkl
++++ b/pkl-core/src/test/files/LanguageSnippetTests/input/types/cyclicTypeAlias1.pkl
+@@ -1 +1 @@
+-typealias Foo = List<Foo>
++typealias Foo = String|Foo
+diff --git a/pkl-core/src/test/files/LanguageSnippetTests/input/types/cyclicTypeAlias2.pkl b/pkl-core/src/test/files/LanguageSnippetTests/input/types/cyclicTypeAlias2.pkl
+index ea1e2dc..c0b67e9 100644
+--- a/pkl-core/src/test/files/LanguageSnippetTests/input/types/cyclicTypeAlias2.pkl
++++ b/pkl-core/src/test/files/LanguageSnippetTests/input/types/cyclicTypeAlias2.pkl
+@@ -1,5 +1,5 @@
+-typealias Foo = List<Bar>
++typealias Foo = Int|Bar
+ 
+-typealias Bar = Set<Baz>
++typealias Bar = Baz?
+ 
+-typealias Baz = Map<String, Foo>
++typealias Baz = Foo
+diff --git a/pkl-core/src/test/files/LanguageSnippetTests/input/types/cyclicTypeAlias3.pkl b/pkl-core/src/test/files/LanguageSnippetTests/input/types/cyclicTypeAlias3.pkl
+new file mode 100644
+index 0000000..68554ea
+--- /dev/null
++++ b/pkl-core/src/test/files/LanguageSnippetTests/input/types/cyclicTypeAlias3.pkl
+@@ -0,0 +1 @@
++typealias A = A?
+diff --git a/pkl-core/src/test/files/LanguageSnippetTests/input/types/cyclicTypeAlias4.pkl b/pkl-core/src/test/files/LanguageSnippetTests/input/types/cyclicTypeAlias4.pkl
+new file mode 100644
+index 0000000..97af60e
+--- /dev/null
++++ b/pkl-core/src/test/files/LanguageSnippetTests/input/types/cyclicTypeAlias4.pkl
+@@ -0,0 +1 @@
++typealias A = A(this != null)
+diff --git a/pkl-core/src/test/files/LanguageSnippetTests/input/types/cyclicTypeAlias5.pkl b/pkl-core/src/test/files/LanguageSnippetTests/input/types/cyclicTypeAlias5.pkl
+new file mode 100644
+index 0000000..9e462b9
+--- /dev/null
++++ b/pkl-core/src/test/files/LanguageSnippetTests/input/types/cyclicTypeAlias5.pkl
+@@ -0,0 +1,3 @@
++typealias A = Listing<B>
++
++typealias B = Int|B
+diff --git a/pkl-core/src/test/files/LanguageSnippetTests/input/types/recursiveTypeAlias1.pkl b/pkl-core/src/test/files/LanguageSnippetTests/input/types/recursiveTypeAlias1.pkl
+new file mode 100644
+index 0000000..90dd5f7
+--- /dev/null
++++ b/pkl-core/src/test/files/LanguageSnippetTests/input/types/recursiveTypeAlias1.pkl
+@@ -0,0 +1,33 @@
++typealias Json = Null|Boolean|Number|String|Listing<Json>|Mapping<String, Json>
++
++x: Json = new Listing { new Mapping { ["a"] = 1; ["b"] = new Listing { "x"; true; null } } }
++
++typealias Foo = Int|List<Bar>
++typealias Bar = Set<Baz>
++typealias Baz = Map<String, Foo>
++
++y: Foo = List(Set(Map("a", 1), Map("b", List(Set(Map("c", 2))))))
++z: Bar = Set(Map("a", 1))
++w: Baz = Map("a", List(Set(Map("b", 3))))
++
++typealias Tree<T> = Pair<T, List<Tree<T>>>
++t: Tree<Int> = Pair(1, List(Pair(2, List()), Pair(3, List(Pair(4, List())))))
++
++typealias A = Listing<B>
++typealias B = Int|A
++a: A = new Listing { 1; new Listing { 2; new Listing { 3 } } }
++
++res1 = (x is Json)
++res2 = (new Listing { new Listing { 1.ms } } is Json)
++res3 = (new Mapping { ["a"] = new Listing { new Mapping { ["b"] = 1.ms } } } is Json)
++res4 = (Pair(1, List(Pair("x", List()))) is Tree<Int>)
++res5 = (Pair(1, List(Pair(2, List()))) is Tree<Int>)
++res6 = (List(Set(Map("a", List(Set(Map(1, 1)))))) is Foo)
++
++function f(j: Json): Json = j
++res7 = f(new Listing { 1 })
++res8 = (new Listing { new Listing { 1 } } as Json)
++class C {
++  j: Json
++}
++res9 = new C { j = new Listing { new Listing { 1 } } }
+diff --git a/pkl-core/src/test/files/LanguageSnippetTests/input/types/recursiveTypeAlias2.pkl b/pkl-core/src/test/files/LanguageSnippetTests/input/types/recursiveTypeAlias2.pkl
+new file mode 100644
+index 0000000..24e9baf
+--- /dev/null
++++ b/pkl-core/src/test/files/LanguageSnippetTests/input/types/recursiveTypeAlias2.pkl
+@@ -0,0 +1,4 @@
++typealias Json = Null|Boolean|Number|String|Listing<Json>|Mapping<String, Json>
++
++x: Json = new Listing { new Listing { 1.ms } }
++res = x
+diff --git a/pkl-core/src/test/files/LanguageSnippetTests/input/types/recursiveTypeAlias3.pkl b/pkl-core/src/test/files/LanguageSnippetTests/input/types/recursiveTypeAlias3.pkl
+new file mode 100644
+index 0000000..4c430ef
+--- /dev/null
++++ b/pkl-core/src/test/files/LanguageSnippetTests/input/types/recursiveTypeAlias3.pkl
+@@ -0,0 +1,4 @@
++typealias Json = Null|Boolean|Number|String|Listing<Json>|Mapping<String, Json>
++
++x: Json = new Listing { new Mapping { ["a"] = new Mapping { [1.ms] = 1 } } }
++res = x
+diff --git a/pkl-core/src/test/files/LanguageSnippetTests/input/types/recursiveTypeAlias4.pkl b/pkl-core/src/test/files/LanguageSnippetTests/input/types/recursiveTypeAlias4.pkl
+new file mode 100644
+index 0000000..8ac38e0
+--- /dev/null
++++ b/pkl-core/src/test/files/LanguageSnippetTests/input/types/recursiveTypeAlias4.pkl
+@@ -0,0 +1,3 @@
++typealias Tree<T> = Pair<T, List<Tree<T>>>
++
++t: Tree<Int> = Pair(1, List(Pair(2, List(Pair("x", List())))))
+diff --git a/pkl-core/src/test/files/LanguageSnippetTests/input/types/recursiveTypeAlias5.pkl b/pkl-core/src/test/files/LanguageSnippetTests/input/types/recursiveTypeAlias5.pkl
+new file mode 100644
+index 0000000..51e4475
+--- /dev/null
++++ b/pkl-core/src/test/files/LanguageSnippetTests/input/types/recursiveTypeAlias5.pkl
+@@ -0,0 +1,8 @@
++import "../../input-helper/types/recursiveTypeAliasModule.pkl"
++import "../../input-helper/types/recursiveTypeAliasModule2.pkl"
++
++a: recursiveTypeAliasModule.Foo = List(Set(Map("a", 1), Map("b", List(Set(Map("c", 2))))))
++b: recursiveTypeAliasModule2.Bar = Set(Map("a", 1))
++c: recursiveTypeAliasModule2.Baz = Map("a", List(Set(Map("b", 3))))
++res1 = List(Set(Map("a", List(Set(Map("c", "x")))))) is recursiveTypeAliasModule.Foo
++res2 = Set(Map("a", List(Set(Map("c", 1))))) is recursiveTypeAliasModule2.Bar
+diff --git a/pkl-core/src/test/files/LanguageSnippetTests/output/types/cyclicTypeAlias1.err b/pkl-core/src/test/files/LanguageSnippetTests/output/types/cyclicTypeAlias1.err
+index b528dd4..fd059d8 100644
+--- a/pkl-core/src/test/files/LanguageSnippetTests/output/types/cyclicTypeAlias1.err
++++ b/pkl-core/src/test/files/LanguageSnippetTests/output/types/cyclicTypeAlias1.err
+@@ -1,8 +1,8 @@
+ –– Pkl Error ––
+ Type alias definitions must not be cyclic.
+ 
+-x | typealias Foo = List<Foo>
+-                         ^^^
++x | typealias Foo = String|Foo
++                           ^^^
+ at cyclicTypeAlias1#Foo (file:///$snippetsDir/input/types/cyclicTypeAlias1.pkl)
+ 
+ xxx | renderer.renderDocument(value)
+diff --git a/pkl-core/src/test/files/LanguageSnippetTests/output/types/cyclicTypeAlias2.err b/pkl-core/src/test/files/LanguageSnippetTests/output/types/cyclicTypeAlias2.err
+index 8446830..475ff6b 100644
+--- a/pkl-core/src/test/files/LanguageSnippetTests/output/types/cyclicTypeAlias2.err
++++ b/pkl-core/src/test/files/LanguageSnippetTests/output/types/cyclicTypeAlias2.err
+@@ -1,16 +1,16 @@
+ –– Pkl Error ––
+ Type alias definitions must not be cyclic.
+ 
+-x | typealias Baz = Map<String, Foo>
+-                                ^^^
++x | typealias Baz = Foo
++                    ^^^
+ at cyclicTypeAlias2#Baz (file:///$snippetsDir/input/types/cyclicTypeAlias2.pkl)
+ 
+-x | typealias Bar = Set<Baz>
+-                        ^^^
++x | typealias Bar = Baz?
++                    ^^^
+ at cyclicTypeAlias2#Bar (file:///$snippetsDir/input/types/cyclicTypeAlias2.pkl)
+ 
+-x | typealias Foo = List<Bar>
+-                         ^^^
++x | typealias Foo = Int|Bar
++                        ^^^
+ at cyclicTypeAlias2#Foo (file:///$snippetsDir/input/types/cyclicTypeAlias2.pkl)
+ 
+ xxx | renderer.renderDocument(value)
+diff --git a/pkl-core/src/test/files/LanguageSnippetTests/output/types/cyclicTypeAlias3.err b/pkl-core/src/test/files/LanguageSnippetTests/output/types/cyclicTypeAlias3.err
+new file mode 100644
+index 0000000..b3c9f21
+--- /dev/null
++++ b/pkl-core/src/test/files/LanguageSnippetTests/output/types/cyclicTypeAlias3.err
+@@ -0,0 +1,14 @@
++–– Pkl Error ––
++Type alias definitions must not be cyclic.
++
++x | typealias A = A?
++                  ^
++at cyclicTypeAlias3#A (file:///$snippetsDir/input/types/cyclicTypeAlias3.pkl)
++
++xxx | renderer.renderDocument(value)
++      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
++at pkl.base#Module.output.text (pkl:base)
++
++xxx | if (renderer is BytesRenderer) renderer.renderDocument(value) else text.encodeToBytes("UTF-8")
++                                                                         ^^^^
++at pkl.base#Module.output.bytes (pkl:base)
+diff --git a/pkl-core/src/test/files/LanguageSnippetTests/output/types/cyclicTypeAlias4.err b/pkl-core/src/test/files/LanguageSnippetTests/output/types/cyclicTypeAlias4.err
+new file mode 100644
+index 0000000..f7bd268
+--- /dev/null
++++ b/pkl-core/src/test/files/LanguageSnippetTests/output/types/cyclicTypeAlias4.err
+@@ -0,0 +1,14 @@
++–– Pkl Error ––
++Type alias definitions must not be cyclic.
++
++x | typealias A = A(this != null)
++                  ^
++at cyclicTypeAlias4#A (file:///$snippetsDir/input/types/cyclicTypeAlias4.pkl)
++
++xxx | renderer.renderDocument(value)
++      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
++at pkl.base#Module.output.text (pkl:base)
++
++xxx | if (renderer is BytesRenderer) renderer.renderDocument(value) else text.encodeToBytes("UTF-8")
++                                                                         ^^^^
++at pkl.base#Module.output.bytes (pkl:base)
+diff --git a/pkl-core/src/test/files/LanguageSnippetTests/output/types/cyclicTypeAlias5.err b/pkl-core/src/test/files/LanguageSnippetTests/output/types/cyclicTypeAlias5.err
+new file mode 100644
+index 0000000..25e30d9
+--- /dev/null
++++ b/pkl-core/src/test/files/LanguageSnippetTests/output/types/cyclicTypeAlias5.err
+@@ -0,0 +1,18 @@
++–– Pkl Error ––
++Type alias definitions must not be cyclic.
++
++x | typealias B = Int|B
++                      ^
++at cyclicTypeAlias5#B (file:///$snippetsDir/input/types/cyclicTypeAlias5.pkl)
++
++x | typealias A = Listing<B>
++                          ^
++at cyclicTypeAlias5#A (file:///$snippetsDir/input/types/cyclicTypeAlias5.pkl)
++
++xxx | renderer.renderDocument(value)
++      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
++at pkl.base#Module.output.text (pkl:base)
++
++xxx | if (renderer is BytesRenderer) renderer.renderDocument(value) else text.encodeToBytes("UTF-8")
++                                                                         ^^^^
++at pkl.base#Module.output.bytes (pkl:base)
+diff --git a/pkl-core/src/test/files/LanguageSnippetTests/output/types/recursiveTypeAlias1.pcf b/pkl-core/src/test/files/LanguageSnippetTests/output/types/recursiveTypeAlias1.pcf
+new file mode 100644
+index 0000000..c232244
+--- /dev/null
++++ b/pkl-core/src/test/files/LanguageSnippetTests/output/types/recursiveTypeAlias1.pcf
+@@ -0,0 +1,44 @@
++x {
++  new {
++    ["a"] = 1
++    ["b"] {
++      "x"
++      true
++      null
++    }
++  }
++}
++y = List(Set(Map("a", 1), Map("b", List(Set(Map("c", 2))))))
++z = Set(Map("a", 1))
++w = Map("a", List(Set(Map("b", 3))))
++t = Pair(1, List(Pair(2, List()), Pair(3, List(Pair(4, List())))))
++a {
++  1
++  new {
++    2
++    new {
++      3
++    }
++  }
++}
++res1 = true
++res2 = false
++res3 = false
++res4 = false
++res5 = true
++res6 = false
++res7 {
++  1
++}
++res8 {
++  new {
++    1
++  }
++}
++res9 {
++  j {
++    new {
++      1
++    }
++  }
++}
+diff --git a/pkl-core/src/test/files/LanguageSnippetTests/output/types/recursiveTypeAlias2.err b/pkl-core/src/test/files/LanguageSnippetTests/output/types/recursiveTypeAlias2.err
+new file mode 100644
+index 0000000..e7e2f0c
+--- /dev/null
++++ b/pkl-core/src/test/files/LanguageSnippetTests/output/types/recursiveTypeAlias2.err
+@@ -0,0 +1,19 @@
++–– Pkl Error ––
++Expected value of type `Null|Boolean|Number|String|Listing<Json>|Mapping<String, Json>`, but got type `Duration`.
++Value: 1.ms
++
++x | typealias Json = Null|Boolean|Number|String|Listing<Json>|Mapping<String, Json>
++                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
++at recursiveTypeAlias2#x (file:///$snippetsDir/input/types/recursiveTypeAlias2.pkl)
++
++x | x: Json = new Listing { new Listing { 1.ms } }
++                                          ^^^^
++at recursiveTypeAlias2#x[#1][#1] (file:///$snippetsDir/input/types/recursiveTypeAlias2.pkl)
++
++xxx | renderer.renderDocument(value)
++      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
++at pkl.base#Module.output.text (pkl:base)
++
++xxx | if (renderer is BytesRenderer) renderer.renderDocument(value) else text.encodeToBytes("UTF-8")
++                                                                         ^^^^
++at pkl.base#Module.output.bytes (pkl:base)
+diff --git a/pkl-core/src/test/files/LanguageSnippetTests/output/types/recursiveTypeAlias3.err b/pkl-core/src/test/files/LanguageSnippetTests/output/types/recursiveTypeAlias3.err
+new file mode 100644
+index 0000000..62fea2c
+--- /dev/null
++++ b/pkl-core/src/test/files/LanguageSnippetTests/output/types/recursiveTypeAlias3.err
+@@ -0,0 +1,27 @@
++–– Pkl Error ––
++Expected value of type `Null|Boolean|Number|String|Listing<Json>|Mapping<String, Json>`, but got a different `Mapping`.
++Value: new Mapping { [1.ms] = ? }
++
++x | typealias Json = Null|Boolean|Number|String|Listing<Json>|Mapping<String, Json>
++                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
++at recursiveTypeAlias3#x (file:///$snippetsDir/input/types/recursiveTypeAlias3.pkl)
++
++* Value is not of type `Mapping<String, Json>` because:
++  Expected value of type `String`, but got type `Duration`.
++  Value: 1.ms
++
++x | typealias Json = Null|Boolean|Number|String|Listing<Json>|Mapping<String, Json>
++                                                                              ^^^^
++at recursiveTypeAlias3#x (file:///$snippetsDir/input/types/recursiveTypeAlias3.pkl)
++
++x | x: Json = new Listing { new Mapping { ["a"] = new Mapping { [1.ms] = 1 } } }
++                                                  ^^^^^^^^^^^^^^^^^^^^^^^^^^
++at recursiveTypeAlias3#x[#1]["a"] (file:///$snippetsDir/input/types/recursiveTypeAlias3.pkl)
++
++xxx | renderer.renderDocument(value)
++      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
++at pkl.base#Module.output.text (pkl:base)
++
++xxx | if (renderer is BytesRenderer) renderer.renderDocument(value) else text.encodeToBytes("UTF-8")
++                                                                         ^^^^
++at pkl.base#Module.output.bytes (pkl:base)
+diff --git a/pkl-core/src/test/files/LanguageSnippetTests/output/types/recursiveTypeAlias4.err b/pkl-core/src/test/files/LanguageSnippetTests/output/types/recursiveTypeAlias4.err
+new file mode 100644
+index 0000000..a61873c
+--- /dev/null
++++ b/pkl-core/src/test/files/LanguageSnippetTests/output/types/recursiveTypeAlias4.err
+@@ -0,0 +1,23 @@
++–– Pkl Error ––
++Expected value of type `Int`, but got type `String`.
++Value: "x"
++
++x | t: Tree<Int> = Pair(1, List(Pair(2, List(Pair("x", List())))))
++            ^^^
++at recursiveTypeAlias4#t (file:///$snippetsDir/input/types/recursiveTypeAlias4.pkl)
++
++x | t: Tree<Int> = Pair(1, List(Pair(2, List(Pair("x", List())))))
++       ^^^^^^^^^
++at recursiveTypeAlias4#t (file:///$snippetsDir/input/types/recursiveTypeAlias4.pkl)
++
++x | t: Tree<Int> = Pair(1, List(Pair(2, List(Pair("x", List())))))
++                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
++at recursiveTypeAlias4#t (file:///$snippetsDir/input/types/recursiveTypeAlias4.pkl)
++
++xxx | renderer.renderDocument(value)
++      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
++at pkl.base#Module.output.text (pkl:base)
++
++xxx | if (renderer is BytesRenderer) renderer.renderDocument(value) else text.encodeToBytes("UTF-8")
++                                                                         ^^^^
++at pkl.base#Module.output.bytes (pkl:base)
+diff --git a/pkl-core/src/test/files/LanguageSnippetTests/output/types/recursiveTypeAlias5.pcf b/pkl-core/src/test/files/LanguageSnippetTests/output/types/recursiveTypeAlias5.pcf
+new file mode 100644
+index 0000000..658f138
+--- /dev/null
++++ b/pkl-core/src/test/files/LanguageSnippetTests/output/types/recursiveTypeAlias5.pcf
+@@ -0,0 +1,5 @@
++a = List(Set(Map("a", 1), Map("b", List(Set(Map("c", 2))))))
++b = Set(Map("a", 1))
++c = Map("a", List(Set(Map("b", 3))))
++res1 = false
++res2 = true

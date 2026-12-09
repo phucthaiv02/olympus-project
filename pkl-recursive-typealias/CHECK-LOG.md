@@ -10,6 +10,7 @@ Mức độ: HIGH (chặn, phải sửa) / MEDIUM (reviewer có thể bắt, nê
 | R1 | 1 task-generator (Mode A) | 2026-12-10 | v1 (local) | PASS | 0 | 0 | 0 | — |
 | R1 | 2 quality-check (rút gọn: static gate + local prechecks + verify 2 lần) | 2026-12-10 | v1 (local) | PARTIAL | 0 | 2 | 2 | chờ platform |
 | R1 | 3 platform prechecks | 2026-12-10 | v1 (platform v0) | PASS (similar_idea 0.847) | 0 | 1 | 1 | |
+| R1 | 4b local rollout (pilot) | 2026-12-10 | v1 (platform v0) | FAIL (78K) | 2 | 0 | 0 | |
 
 ## Entries
 
@@ -49,3 +50,15 @@ Mức độ: HIGH (chặn, phải sửa) / MEDIUM (reviewer có thể bắt, nê
   - [LOW] sequence_length_prediction chỉ PASS ở mức 200K — evidence: "Orion runs on this task are not predicted to fall under 200K tokens."
 - Counts: HIGH 0, MEDIUM 1, LOW 1
 - Next: rollout local thử (pilot) trước khi tốn 4 token Scope Gate, vì similar_idea cao.
+
+### [R1] stage 4b Local rollout (pilot, trước Scope Gate) — v1 (platform v0) — 2026-12-10
+- Result: FAIL
+- Inputs: model `sonnet[1m]` (Claude Code 2.1.340), image `olympus-task-pkl-recursive-typealias:01466721d6ff` (b53d8267f5ae), run `pkl-recursive-typealias/rollouts/20261210-050044/` (`evaluation.md`).
+- Số liệu: sequence length 78.211 (ngưỡng 500.000), cửa sổ [78211], 0 compact, 23 request, 8 phút, $0,60.
+- Findings:
+  - [HIGH] quá ngắn — 16% ngưỡng — evidence: `summary.txt` "KẾT QUẢ: FAIL"; `analysis.md` SHORT.
+  - [HIGH] agent giải bằng một bộ đếm độ sâu type-argument trong VmContext rồi tự dừng sau một lần chạy full test xanh — evidence: `analysis.md` STOPPED_EARLY; lời cuối "Recursive type aliases now work as you described, and the full `pkl-core` test suite passes."
+- Counts: HIGH 2, MEDIUM 0, LOW 0
+- Next: quay về task-generator, Mode A. Không chạy Scope Gate (đỡ 4 token).
+- Reference result:
+- Agreement:
