@@ -44,7 +44,6 @@ Chỉ những việc cần đọc code mới giao cho subagent (công cụ Agent
 Gửi cho subagent: repo, SHA, đường dẫn clone, việc cần làm, và yêu cầu trả về đúng phần kết quả.
 
 **1. Chọn repo trong danh sách đã kiểm slot.** Mỗi repo có 50 slot cho toàn platform; repo đã có nhiều task thì task mới dễ bị Scope Gate đánh trùng. Đọc danh sách bằng script:
-
 ```bash
 bash .claude/skills/slot-check/scripts/slots.sh usable
 ```
@@ -52,7 +51,7 @@ bash .claude/skills/slot-check/scripts/slots.sh usable
 Kết quả là CSV các repo đạt (eligible, toàn platform đã dùng ≤ 5/50, bạn còn slot) và kiểm trong 5 ngày gần nhất. Chỉ chọn repo trong danh sách này, và ưu tiên repo dùng ít slot nhất (cột `all_used`).
 
 Nếu danh sách trống hoặc không có repo hợp ngôn ngữ, tìm thêm ứng viên:
-- dùng `gh search repos` và hiểu biết sẵn có; chọn repo có chiều sâu như bản cài đặt ngôn ngữ, query engine, compiler, bundler, thư viện schema và validation, serializer, bản cài đặt giao thức;
+- dùng `node .claude/skills/task-generator/scripts/scout.mjs funnel --lang <ngôn ngữ> --topic "<chủ đề>" --out scout.json` (tìm repo, lọc điều kiện, chấm độ sâu, loại issue đã có PR; cần `gh`; kết quả chỉ là bằng chứng sơ bộ) hoặc `gh search repos` và hiểu biết sẵn có; chọn repo có chiều sâu như bản cài đặt ngôn ngữ, query engine, compiler, bundler, thư viện schema và validation, serializer, bản cài đặt giao thức;
 - chạy `.claude/skills/task-generator/scripts/repo_check.sh owner/repo ...` và bỏ repo bị `DROP` (license không được phép) hoặc không đạt mức tối thiểu: từ 500 stars, có commit trong 12 tháng gần nhất, ngôn ngữ được hỗ trợ, không bị archive;
 - chạy skill `slot-check` cho các repo còn lại, rồi đọc lại `slots.sh usable`.
 
@@ -118,7 +117,7 @@ Chuyển mỗi finding thành một thay đổi, nhưng giữ nguyên repo, comm
 ## Viết description
 
 1. Viết `description_vi.md` bằng tiếng Việt.
-2. Dịch và chạy bước kiểm tra tự động: `python3 .claude/skills/task-generator/scripts/make_description.py description_vi.md --out description.md --title "<title>"`.
+2. Dịch và chạy bước kiểm tra tự động: `uv run --no-project .claude/skills/task-generator/scripts/make_description.py description_vi.md --out description.md --title "<title>"`.
 3. Đọc bản tiếng Anh để tìm lỗi nghĩa. Sửa ở bản tiếng Việt rồi dịch lại; không sửa tay bản tiếng Anh.
 4. Liệt kê các mệnh đề yêu cầu (tối đa khoảng 15). Giữ tổng số từ, tính cả title, dưới 1.000 khá xa.
 5. Đọc lại với vai người giải chỉ có repo: có làm được mà không phải đoán không?
