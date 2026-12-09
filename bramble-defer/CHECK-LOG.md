@@ -12,6 +12,7 @@ Mức độ: HIGH (chặn, phải sửa) / MEDIUM (reviewer có thể bắt, nê
 | R1 | platform prechecks | 2026-12-09 | v1 (platform v0) | PASS (1 WARN) | 1 | 0 | 1 | |
 | R1 | quyết định sau prechecks | 2026-12-09 | v1 (platform v0, kh74j10v2fjt9ek3s8ndj2wh8x8krj54) | FAIL | 1 | 0 | 0 | |
 | R1 | stage 4 Scope Gate | 2026-12-09 | v1 (platform v0) | PASS | 0 | 0 | 0 | |
+| R1 | stage 4b local rollout | 2026-12-10 | v1 (platform v0) | FAIL (170K) | 2 | 1 | 1 | |
 
 ## Entries
 
@@ -85,5 +86,19 @@ Mức độ: HIGH (chặn, phải sửa) / MEDIUM (reviewer có thể bắt, nê
 - Findings: không có.
 - Counts: HIGH 0, MEDIUM 0, LOW 0
 - Next: stage 4b local rollout (cần người dùng đồng ý). Cảnh báo test.sh mode 100644 (prechecks) chưa sửa; sửa sẽ làm prechecks/Scope Gate stale.
+- Reference result:
+- Agreement:
+
+### [R1] stage 4b Local rollout — v1 (platform v0) — 2026-12-10
+- Result: FAIL
+- Inputs: model `sonnet[1m]` (Claude Code 2.1.340), image `olympus-task-bramble-defer:c4142ad7b15f` (id fa57b84c1aa2), thư mục run `bramble-defer/rollouts/20261209-225233/`, chi tiết ở `evaluation.md`.
+- Số liệu: sequence length 170.125 (ngưỡng 500.000), cửa sổ [170125], 0 compact, 36 request, 15 phút, $1,86.
+- Findings:
+  - [HIGH] quá ngắn — 170K, chỉ 34% ngưỡng, dưới mốc 250K của bảng quyết định — evidence: `summary.txt` "KẾT QUẢ: FAIL", `analysis.md` tín hiệu SHORT.
+  - [HIGH] agent tự dừng vì task không đủ việc — evidence: `analysis.md` tín hiệu STOPPED_EARLY; lời cuối "The full test suite passes under `-race`", mọi ca trong spec được phủ.
+  - [MEDIUM] đường tắt — dùng lại transport `MultipartMixed` có sẵn của gqlgen cho phần multipart — evidence: `analysis.md` "Kết thúc", lời cuối của agent; khớp Scope Gate summary.
+  - [LOW] không có số liệu bị thổi lên — `egress.log` không có request bị chặn, không có lỗi môi trường.
+- Counts: HIGH 2, MEDIUM 1, LOW 1
+- Next: quay về task-generator, **Mode A** (ý tưởng nhỏ, agent làm đủ phạm vi mà chỉ 170K). Đưa kèm `evaluation.md`. Không cần sửa Dockerfile.
 - Reference result:
 - Agreement:
