@@ -12,6 +12,7 @@ Mức độ: HIGH (chặn, phải sửa) / MEDIUM (reviewer có thể bắt, nê
 | R1 | stage 2 verify (lượt 2) + stage 3 platform prechecks | 2026-12-09 | v1 (platform v0) | FAIL | 2 | 1 | 2 | |
 | R1 | sửa prechecks + stage 3 platform prechecks (lượt 2) | 2026-12-09 | v1.1 (platform v0) | PASS | 1 | 0 | 0 | |
 | R1 | stage 4 Scope Gate | 2026-12-09 | v1.1 (platform v0) | PASS | 0 | 0 | 0 | |
+| R1 | stage 4b local rollout | 2026-12-10 | v1.1 (platform v0) | FAIL (56K) | 2 | 1 | 0 | |
 
 ## Entries
 
@@ -80,5 +81,19 @@ Mức độ: HIGH (chặn, phải sửa) / MEDIUM (reviewer có thể bắt, nê
 - Findings: không có.
 - Counts: HIGH 0, MEDIUM 0, LOW 0
 - Next: dừng theo quyết định người dùng (không chạy rollout local). Rủi ro còn mở: dự đoán Orion ~195K ở prechecks.
+- Reference result:
+- Agreement:
+
+### [R1] stage 4b Local rollout — v1.1 (platform v0) — 2026-12-10
+- Result: FAIL
+- Inputs: model `sonnet[1m]` (Claude Code 2.1.340), image `olympus-task-globstar-module-resolution:abe005aafb3b` (14e493027cee
+b1c10a363737), run `globstar-module-resolution/rollouts/20261210-005315/` (`evaluation.md`).
+- Số liệu: sequence length 56.021 (ngưỡng 500.000), cửa sổ [56021], 0 compact, 16 request, $0,43.
+- Findings:
+  - [HIGH] quá ngắn — 11% ngưỡng — evidence: `summary.txt` "KẾT QUẢ: FAIL"; `analysis.md` SHORT.
+  - [HIGH] agent tự dừng sau 15 tool call — evidence: `analysis.md` STOPPED_EARLY; lời cuối "The `analysis` package builds and its tests pass."
+  - [MEDIUM] task là một module mới độc lập, API đã nêu tên trong description, không buộc đọc codebase — evidence: `analysis.md` diễn tiến (1 search, sửa từ call 7); lời cuối "I added the module graph in `analysis/module_graph.go`".
+- Counts: HIGH 2, MEDIUM 1, LOW 0
+- Next: quay về task-generator, Mode A.
 - Reference result:
 - Agreement:

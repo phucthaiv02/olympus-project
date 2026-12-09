@@ -13,6 +13,7 @@ Mức độ: HIGH (chặn, phải sửa) / MEDIUM (reviewer có thể bắt, nê
 | R1 | stage 3 platform prechecks (lượt 2) | 2026-12-09 | v1 (platform v0) | PASS | 1 | 1 | 0 | |
 | R1 | quyết định sau prechecks | 2026-12-09 | v1 (platform v0, kh72jdv7wv3bafq3j4ntfwcqq98krsbh) | FAIL | 1 | 0 | 0 | |
 | R1 | stage 4 Scope Gate | 2026-12-09 | v1 (platform v0) | PASS | 0 | 1 | 0 | |
+| R1 | stage 4b local rollout | 2026-12-10 | v1 (platform v0) | FAIL (135K) | 2 | 1 | 0 | |
 
 ## Entries
 
@@ -97,5 +98,18 @@ Mức độ: HIGH (chặn, phải sửa) / MEDIUM (reviewer có thể bắt, nê
   - [MEDIUM] Một bài cũ trùng một phần — evidence: "[another submission] shares 65/378 (17.2%; candidate side 65/276, 23.6%): observance onsets, UTC UNTIL handling, some transition operations, and generation … That is borderline, not a derivative."
 - Counts: HIGH 0, MEDIUM 1, LOW 0
 - Next: stage 4b local rollout (cần người dùng đồng ý). Prechecks dự đoán Orion ~199K (xem entry stage 3) — rollout local sẽ cho biết độ dài thật.
+- Reference result:
+- Agreement:
+
+### [R1] stage 4b Local rollout — v1 (platform v0) — 2026-12-10
+- Result: FAIL
+- Inputs: model `sonnet[1m]` (Claude Code 2.1.340), image `olympus-task-icalendar-vtimezone-resolution:6a4ad9806fdd` (af4c0731757b), run `icalendar-vtimezone-resolution/rollouts/20261210-000232/` (`evaluation.md`).
+- Số liệu: sequence length 135.444 (ngưỡng 500.000), cửa sổ [135444], 0 compact, 43 request, $1,53.
+- Findings:
+  - [HIGH] quá ngắn — 27% ngưỡng, dưới 250K — evidence: `summary.txt` "KẾT QUẢ: FAIL"; `analysis.md` SHORT.
+  - [HIGH] agent làm đủ phạm vi rồi tự dừng — evidence: `analysis.md` STOPPED_EARLY; 6 file sửa trùng tập file của `solution.patch`; lời cuối "The package suite passes (22470 passed…)".
+  - [MEDIUM] phạm vi kiến trúc hẹp — mọi thay đổi nằm trong package `src/icalendar/timezone/` và có oracle `zoneinfo` của stdlib để tự kiểm — evidence: `analysis.md` "File agent sửa".
+- Counts: HIGH 2, MEDIUM 1, LOW 0
+- Next: quay về task-generator, Mode A.
 - Reference result:
 - Agreement:

@@ -131,6 +131,8 @@ Rút từ `CHECKLIST.md` mục 1, 2 và 6 (các lỗi thật của những task 
 | pkl-codegen-self-types | 109K | chép từ phần Java sang Kotlin |
 | networknt-draft3 | 126K | chép Draft 4 |
 | bramble-defer | 170K | gqlgen có sẵn transport; luồng boundary step chỉ đường |
+| icalendar-vtimezone-resolution | 135K | gói trong một package `timezone/`, có oracle `zoneinfo` của stdlib để tự kiểm |
+| globstar-module-resolution | 56K | module mới độc lập, API đã nêu tên trong description, không phải đọc codebase |
 
 Mẫu chung: agent tìm được mẫu sẵn, sửa ít file, tự chạy test của mình và dừng. Cả 4 task đều đã tốn đủ test, solution, prechecks và Scope Gate trước khi biết điều này.
 
