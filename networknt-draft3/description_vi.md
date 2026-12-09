@@ -1,0 +1,7 @@
+Thêm hỗ trợ dialect JSON Schema Draft 3 như một dialect chuẩn, giống các draft từ 4 đến 2020-12. Dialect id là IRI của meta-schema Draft 3 trên json-schema.org (`draft-03/schema#`), viết cùng dạng với id của Draft 4. Chúng tôi còn nhiều schema cũ khai báo `$schema` này, và hiện tại không nạp được schema nào trong số đó.
+
+Phiên bản mới là `SpecificationVersion.DRAFT_3`, xếp trước Draft 4. `SpecificationVersion.fromDialectId` và `Specification.getDialect` phải nhận ra nó, registry mặc định phải nạp được schema khai báo IRI này, và `SchemaRegistry.withDefaultDialect(SpecificationVersion.DRAFT_3)` dùng Draft 3 cho schema không có `$schema`. Meta-schema của Draft 3 phải đi kèm thư viện, để một `$ref` tới IRI đó chạy được mà không cần mạng.
+
+Schema Draft 3 phải được kiểm tra đúng theo spec Draft 3. Ví dụ, với schema `{"properties": {"name": {"type": "string", "required": true}}, "disallow": "array"}`, object `{}` không hợp lệ vì thiếu `name`, và `[]` không hợp lệ vì mảng bị cấm. Tương tự, `extends` nhận một schema hoặc một mảng schema, `divisibleBy` là tên cũ của `multipleOf`, `type` nhận cả schema lẫn `"any"`, `exclusiveMinimum` và `exclusiveMaximum` là boolean, một dependency có thể chỉ là một tên thuộc tính, và `id` đổi base URI cho `$ref`. Các keyword chỉ xuất hiện từ Draft 4 trở đi, như `allOf`, `not`, `required` dạng mảng, `minProperties` hay `multipleOf`, không có tác dụng trong schema Draft 3.
+
+Khi bật format assertion, schema Draft 3 dùng tên format của Draft 3, ví dụ `host-name` và `ip-address`, và `time` là giờ dạng `hh:mm:ss` không có múi giờ.
