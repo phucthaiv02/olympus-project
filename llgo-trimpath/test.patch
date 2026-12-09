@@ -1,0 +1,728 @@
+diff --git a/cmd/internal/flags/native_test.go b/cmd/internal/flags/native_test.go
+index 4d49c49e8..8d09097fb 100644
+--- a/cmd/internal/flags/native_test.go
++++ b/cmd/internal/flags/native_test.go
+@@ -248,7 +248,7 @@ func TestDefaultsApplyOnlyToRelevantCommands(t *testing.T) {
+ }
+ 
+ func TestUnsupportedBuildFlagsHaveHelpAndFail(t *testing.T) {
+-	for _, arg := range []string{"-race", "-race=false", "-msan", "-asan", "-asmflags=-S", "-compiler=gc", "-gccgoflags=-O2", "-installsuffix=other", "-pkgdir=tmp", "-toolexec=wrapper", "-buildvcs=false", "-linkshared", "-n", "-work", "-trimpath"} {
++	for _, arg := range []string{"-race", "-race=false", "-msan", "-asan", "-asmflags=-S", "-compiler=gc", "-gccgoflags=-O2", "-installsuffix=other", "-pkgdir=tmp", "-toolexec=wrapper", "-buildvcs=false", "-linkshared", "-n", "-work"} {
+ 		t.Run(arg, func(t *testing.T) {
+ 			cmd := &base.Command{}
+ 			CaptureGoBuildFlags(cmd)
+diff --git a/cmd/llgo/native_cmd_test.go b/cmd/llgo/native_cmd_test.go
+index 8a92bf759..e43aa19d2 100644
+--- a/cmd/llgo/native_cmd_test.go
++++ b/cmd/llgo/native_cmd_test.go
+@@ -132,7 +132,7 @@ func main() {
+ func TestNativeUnsupportedControlsFailBeforeLoading(t *testing.T) {
+ 	dir := t.TempDir()
+ 	for _, command := range []string{"build", "install", "run", "cmptest", "test"} {
+-		for _, control := range []string{"-race", "-msan", "-asan", "-trimpath", "-work", "-n", "-gcflags=-live", "-ldflags=-X main.Version=1"} {
++		for _, control := range []string{"-race", "-msan", "-asan", "-work", "-n", "-gcflags=-live", "-ldflags=-X main.Version=1"} {
+ 			t.Run(command+control, func(t *testing.T) {
+ 				out, code := nativeCommand(t, dir, nil, command, control, "./nonexistent-package")
+ 				if code == 0 || !strings.Contains(out, "unsupported") || strings.Contains(out, "nonexistent-package") {
+diff --git a/cmd/llgo/trimpath_8d41ce_test.go b/cmd/llgo/trimpath_8d41ce_test.go
+new file mode 100644
+index 000000000..010d4cb6b
+--- /dev/null
++++ b/cmd/llgo/trimpath_8d41ce_test.go
+@@ -0,0 +1,544 @@
++//go:build !llgo
++
++/*
++ * Copyright (c) 2026 The XGo Authors (xgo.dev). All rights reserved.
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ * http://www.apache.org/licenses/LICENSE-2.0
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package main
++
++import (
++	"archive/zip"
++	"bytes"
++	"debug/dwarf"
++	"debug/elf"
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"strings"
++	"testing"
++)
++
++// The fixture is a main module with a nested package and a command that
++// panics, a dependency selected by version from a module proxy, and a
++// dependency replaced by a directory inside the main module.
++const trimMainSource = `package main
++
++import (
++	"fmt"
++	"os"
++	"reflect"
++	"runtime"
++	"strings"
++
++	"example.com/trimapp/inner"
++	"example.com/trimdep"
++	"example.com/trimdep/sub"
++	"example.com/trimrep/nested"
++)
++
++func here() string {
++	_, file, line, _ := runtime.Caller(0) // here
++	return fmt.Sprintf("%s:%d", file, line)
++}
++
++func fileOf(f any) string {
++	fn := runtime.FuncForPC(reflect.ValueOf(f).Pointer())
++	if fn == nil {
++		return "<nil>"
++	}
++	file, _ := fn.FileLine(fn.Entry())
++	return file
++}
++
++func main() {
++	fmt.Println("main", here())
++	fmt.Println("inner", inner.Where())
++	fmt.Println("dep", trimdep.Where())
++	fmt.Println("depsub", sub.Where())
++	fmt.Println("rep", nested.Where())
++	fmt.Println("func", fileOf(inner.Where))
++	fmt.Println("depfunc", fileOf(sub.Where))
++	fmt.Println("std", fileOf(strings.ToUpper))
++	fmt.Println("patched", fileOf(reflect.ValueOf))
++	fmt.Println("frames", inner.Frames())
++	fmt.Printf("goroot %q\n", runtime.GOROOT())
++	if len(os.Args) > 1 {
++		inner.Boom()
++	}
++}
++`
++
++const trimInnerSource = `package inner
++
++import (
++	"fmt"
++	"runtime"
++	"strings"
++)
++
++func Where() string {
++	_, file, line, _ := runtime.Caller(0) // here
++	return fmt.Sprintf("%s:%d", file, line)
++}
++
++func Frames() string {
++	pcs := make([]uintptr, 8)
++	n := runtime.Callers(1, pcs) // here
++	frames := runtime.CallersFrames(pcs[:n])
++	var files []string
++	for {
++		frame, more := frames.Next()
++		if strings.HasPrefix(frame.Function, "example.com/trimapp/") || frame.Function == "main.main" {
++			files = append(files, fmt.Sprintf("%s:%d", frame.File, frame.Line))
++		}
++		if !more {
++			break
++		}
++	}
++	return strings.Join(files, ",")
++}
++
++var values []int
++
++func Boom() {
++	fmt.Println(values[len(values)+3]) // boom
++}
++`
++
++const trimInnerTestSource = `package inner
++
++import (
++	"fmt"
++	"runtime"
++	"testing"
++)
++
++func TestWhere(t *testing.T) {
++	_, file, line, _ := runtime.Caller(0) // here
++	fmt.Printf("testfile %s:%d\n", file, line)
++	fmt.Println("testinner", Where())
++}
++`
++
++const trimDepSource = `package trimdep
++
++import (
++	"fmt"
++	"runtime"
++)
++
++func Where() string {
++	_, file, line, _ := runtime.Caller(0) // here
++	return fmt.Sprintf("%s:%d", file, line)
++}
++`
++
++const trimDepSubSource = `package sub
++
++import (
++	"fmt"
++	"runtime"
++)
++
++// Where reports its own position.
++func Where() string {
++	_, file, line, _ := runtime.Caller(0) // here
++	return fmt.Sprintf("%s:%d", file, line)
++}
++`
++
++const trimRepSource = `package nested
++
++import (
++	"fmt"
++	"runtime"
++)
++
++func Where() string {
++	_, file, line, _ := runtime.Caller(0) // here
++	return fmt.Sprintf("%s:%d", file, line)
++}
++`
++
++// trimLine returns the 1-based line of the first line of src containing marker.
++func trimLine(t *testing.T, src, marker string) int {
++	t.Helper()
++	for i, line := range strings.Split(src, "\n") {
++		if strings.Contains(line, marker) {
++			return i + 1
++		}
++	}
++	t.Fatalf("marker %q not found", marker)
++	return 0
++}
++
++type trimFixture struct {
++	dir      string // main module directory
++	modCache string
++	env      []string
++}
++
++var trimDepArchive = trimDepModuleZip()
++
++func trimDepModuleZip() []byte {
++	var archive bytes.Buffer
++	zw := zip.NewWriter(&archive)
++	for _, file := range []struct{ name, data string }{
++		{"go.mod", "module example.com/trimdep\n\ngo 1.24\n"},
++		{"dep.go", trimDepSource},
++		{"sub/sub.go", trimDepSubSource},
++	} {
++		w, err := zw.Create("example.com/trimdep@v1.2.0/" + file.name)
++		if err != nil {
++			panic(err)
++		}
++		if _, err := io.WriteString(w, file.data); err != nil {
++			panic(err)
++		}
++	}
++	if err := zw.Close(); err != nil {
++		panic(err)
++	}
++	return archive.Bytes()
++}
++
++func newTrimFixture(t *testing.T) *trimFixture {
++	t.Helper()
++	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		switch r.URL.Path {
++		case "/example.com/trimdep/@v/list":
++			fmt.Fprintln(w, "v1.2.0")
++		case "/example.com/trimdep/@v/v1.2.0.mod":
++			fmt.Fprint(w, "module example.com/trimdep\n\ngo 1.24\n")
++		case "/example.com/trimdep/@v/v1.2.0.info":
++			fmt.Fprint(w, `{"Version":"v1.2.0","Time":"2026-01-01T00:00:00Z"}`)
++		case "/example.com/trimdep/@v/v1.2.0.zip":
++			w.Write(trimDepArchive)
++		default:
++			http.NotFound(w, r)
++		}
++	}))
++	t.Cleanup(proxy.Close)
++
++	root := t.TempDir()
++	dir := filepath.Join(root, "workspace", "trimapp")
++	modCache := filepath.Join(root, "modcache")
++	files := map[string]string{
++		"go.mod": `module example.com/trimapp
++
++go 1.24
++
++require (
++	example.com/trimdep v1.2.0
++	example.com/trimrep v0.0.0
++)
++
++replace example.com/trimrep => ./third_party/trimrep
++`,
++		"main.go":                           trimMainSource,
++		"inner/inner.go":                    trimInnerSource,
++		"inner/inner_test.go":               trimInnerTestSource,
++		"third_party/trimrep/go.mod":        "module example.com/trimrep\n\ngo 1.24\n",
++		"third_party/trimrep/nested/rep.go": trimRepSource,
++	}
++	for name, data := range files {
++		path := filepath.Join(dir, filepath.FromSlash(name))
++		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
++			t.Fatal(err)
++		}
++		nativeFile(t, path, data)
++	}
++	return &trimFixture{
++		dir:      dir,
++		modCache: modCache,
++		env: []string{
++			"GOMODCACHE=" + modCache,
++			"GOPROXY=" + proxy.URL,
++			"GOSUMDB=off",
++			"GONOSUMDB=*",
++			"GOFLAGS=-mod=mod -modcacherw",
++		},
++	}
++}
++
++// llgo runs the llgo command in the main module directory.
++func (f *trimFixture) llgo(t *testing.T, env []string, args ...string) string {
++	t.Helper()
++	out, code := nativeCommand(t, f.dir, append(append([]string(nil), f.env...), env...), args...)
++	if code != 0 {
++		t.Fatalf("llgo %s: exit=%d\n%s", strings.Join(args, " "), code, out)
++	}
++	return out
++}
++
++// build builds the main package into the fixture's bin directory.
++func (f *trimFixture) build(t *testing.T, name string, flags ...string) string {
++	t.Helper()
++	bin := filepath.Join(f.dir, "bin", name)
++	args := append([]string{"build"}, flags...)
++	args = append(args, "-o", bin, ".")
++	f.llgo(t, nil, args...)
++	return bin
++}
++
++// run runs a built program without GOROOT in its environment.
++func trimRunProgram(t *testing.T, bin string, args ...string) (string, error) {
++	t.Helper()
++	cmd := exec.Command(bin, args...)
++	cmd.Dir = filepath.Dir(bin)
++	for _, kv := range os.Environ() {
++		if !strings.HasPrefix(kv, "GOROOT=") {
++			cmd.Env = append(cmd.Env, kv)
++		}
++	}
++	out, err := cmd.CombinedOutput()
++	return string(out), err
++}
++
++// trimReport parses the "key value" lines that the fixture prints.
++func trimReport(out string) map[string]string {
++	report := make(map[string]string)
++	for _, line := range strings.Split(out, "\n") {
++		key, value, ok := strings.Cut(strings.TrimSpace(line), " ")
++		if ok {
++			if _, seen := report[key]; !seen {
++				report[key] = value
++			}
++		}
++	}
++	return report
++}
++
++func (f *trimFixture) wantTrimmed(t *testing.T) map[string]string {
++	return map[string]string{
++		"main":    fmt.Sprintf("example.com/trimapp/main.go:%d", trimLine(t, trimMainSource, "// here")),
++		"inner":   fmt.Sprintf("example.com/trimapp/inner/inner.go:%d", trimLine(t, trimInnerSource, "Caller(0) // here")),
++		"dep":     fmt.Sprintf("example.com/trimdep@v1.2.0/dep.go:%d", trimLine(t, trimDepSource, "// here")),
++		"depsub":  fmt.Sprintf("example.com/trimdep@v1.2.0/sub/sub.go:%d", trimLine(t, trimDepSubSource, "// here")),
++		"rep":     fmt.Sprintf("example.com/trimrep/nested/rep.go:%d", trimLine(t, trimRepSource, "// here")),
++		"func":    "example.com/trimapp/inner/inner.go",
++		"depfunc": "example.com/trimdep@v1.2.0/sub/sub.go",
++		"goroot":  `""`,
++		"frames": fmt.Sprintf("example.com/trimapp/inner/inner.go:%d,example.com/trimapp/main.go:%d",
++			trimLine(t, trimInnerSource, "runtime.Callers(1, pcs) // here"),
++			trimLine(t, trimMainSource, "inner.Frames()")),
++	}
++}
++
++func (f *trimFixture) checkTrimmedReport(t *testing.T, out string) {
++	t.Helper()
++	report := trimReport(out)
++	for key, want := range f.wantTrimmed(t) {
++		if got := report[key]; got != want {
++			t.Errorf("%s = %q, want %q\noutput:\n%s", key, got, want, out)
++		}
++	}
++	if got, want := report["std"], "strings/strings.go"; got != want {
++		t.Errorf("std = %q, want %q", got, want)
++	}
++	// reflect.ValueOf comes from LLGo's own source for the reflect package,
++	// which is reported under the standard package's import path.
++	if got, want := report["patched"], "reflect/value.go"; got != want {
++		t.Errorf("patched = %q, want %q", got, want)
++	}
++}
++
++func TestTrimPathSourcePositions(t *testing.T) {
++	f := newTrimFixture(t)
++	bin := f.build(t, "trimmed", "-trimpath")
++	out, err := trimRunProgram(t, bin)
++	if err != nil {
++		t.Fatalf("run: %v\n%s", err, out)
++	}
++	f.checkTrimmedReport(t, out)
++}
++
++func TestTrimPathPanicTraceback(t *testing.T) {
++	f := newTrimFixture(t)
++	bin := f.build(t, "trimmed", "-trimpath")
++	out, err := trimRunProgram(t, bin, "boom")
++	if err == nil {
++		t.Fatalf("program did not panic:\n%s", out)
++	}
++	want := fmt.Sprintf("example.com/trimapp/inner/inner.go:%d", trimLine(t, trimInnerSource, "// boom"))
++	if !strings.Contains(out, want) {
++		t.Errorf("traceback does not report %s:\n%s", want, out)
++	}
++	if strings.Contains(out, f.dir) {
++		t.Errorf("traceback reports the module directory %s:\n%s", f.dir, out)
++	}
++}
++
++func TestTrimPathUntrimmedBuildKeepsPaths(t *testing.T) {
++	f := newTrimFixture(t)
++	for _, flags := range [][]string{nil, {"-trimpath=false"}} {
++		bin := f.build(t, "untrimmed", flags...)
++		out, err := trimRunProgram(t, bin)
++		if err != nil {
++			t.Fatalf("run: %v\n%s", err, out)
++		}
++		report := trimReport(out)
++		want := fmt.Sprintf("%s:%d", filepath.Join(f.dir, "main.go"), trimLine(t, trimMainSource, "// here"))
++		if report["main"] != want {
++			t.Errorf("%v: main = %q, want %q", flags, report["main"], want)
++		}
++	}
++}
++
++// Trimmed and untrimmed builds share the build cache but not its objects:
++// each build reports the paths of its own mode, whichever mode was built
++// before it.
++func TestTrimPathCacheSeparation(t *testing.T) {
++	f := newTrimFixture(t)
++	untrimmedMain := fmt.Sprintf("%s:%d", filepath.Join(f.dir, "main.go"), trimLine(t, trimMainSource, "// here"))
++	steps := []struct {
++		name  string
++		flags []string
++		want  string
++	}{
++		{"untrimmed-first", nil, untrimmedMain},
++		{"trimmed", []string{"-trimpath"}, f.wantTrimmed(t)["main"]},
++		{"untrimmed-again", nil, untrimmedMain},
++		{"trimmed-again", []string{"-trimpath"}, f.wantTrimmed(t)["main"]},
++	}
++	for _, step := range steps {
++		bin := f.build(t, step.name, step.flags...)
++		out, err := trimRunProgram(t, bin)
++		if err != nil {
++			t.Fatalf("%s: run: %v\n%s", step.name, err, out)
++		}
++		report := trimReport(out)
++		if report["main"] != step.want {
++			t.Errorf("%s: main = %q, want %q", step.name, report["main"], step.want)
++		}
++		wantInner := fmt.Sprintf("example.com/trimapp/inner/inner.go:%d", trimLine(t, trimInnerSource, "Caller(0) // here"))
++		if step.flags == nil {
++			wantInner = fmt.Sprintf("%s:%d", filepath.Join(f.dir, "inner", "inner.go"), trimLine(t, trimInnerSource, "Caller(0) // here"))
++		}
++		if report["inner"] != wantInner {
++			t.Errorf("%s: inner = %q, want %q", step.name, report["inner"], wantInner)
++		}
++	}
++}
++
++func trimGOROOT(t *testing.T) string {
++	t.Helper()
++	out, err := exec.Command("go", "env", "GOROOT").Output()
++	if err != nil {
++		t.Fatal(err)
++	}
++	return strings.TrimSpace(string(out))
++}
++
++func TestTrimPathBinaryHasNoBuildPaths(t *testing.T) {
++	f := newTrimFixture(t)
++	bin := f.build(t, "trimmed", "-trimpath")
++	data, err := os.ReadFile(bin)
++	if err != nil {
++		t.Fatal(err)
++	}
++	goroot := trimGOROOT(t)
++	llgoRoot, err := filepath.Abs("../..")
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, path := range []string{
++		f.dir,
++		filepath.Dir(f.dir),
++		f.modCache,
++		filepath.Join(goroot, "src"),
++		filepath.Join(llgoRoot, "runtime") + string(filepath.Separator),
++	} {
++		if bytes.Contains(data, []byte(path)) {
++			t.Errorf("binary contains %s", path)
++		}
++	}
++
++	// The debug information names the sources with the trimmed paths too.
++	ef, err := elf.Open(bin)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ef.Close()
++	d, err := ef.DWARF()
++	if err != nil {
++		t.Fatal(err)
++	}
++	found := map[string]bool{
++		"example.com/trimapp/main.go":           false,
++		"example.com/trimapp/inner/inner.go":    false,
++		"example.com/trimdep@v1.2.0/sub/sub.go": false,
++		"example.com/trimrep/nested/rep.go":     false,
++	}
++	r := d.Reader()
++	for {
++		entry, err := r.Next()
++		if err != nil {
++			t.Fatal(err)
++		}
++		if entry == nil {
++			break
++		}
++		if entry.Tag != dwarf.TagCompileUnit {
++			continue
++		}
++		lr, err := d.LineReader(entry)
++		if err != nil || lr == nil {
++			continue
++		}
++		for _, file := range lr.Files() {
++			if file == nil {
++				continue
++			}
++			for name := range found {
++				if strings.HasSuffix(file.Name, "/"+name) || file.Name == name {
++					found[name] = true
++				}
++			}
++			if strings.HasPrefix(file.Name, f.dir) || strings.HasPrefix(file.Name, f.modCache) {
++				t.Errorf("debug information names %s", file.Name)
++			}
++		}
++	}
++	for name, ok := range found {
++		if !ok {
++			t.Errorf("debug information has no line table file for %s", name)
++		}
++	}
++}
++
++func TestTrimPathRunAndTestCommands(t *testing.T) {
++	f := newTrimFixture(t)
++	want := f.wantTrimmed(t)
++
++	out := f.llgo(t, nil, "run", "-trimpath", ".")
++	f.checkTrimmedReport(t, out)
++
++	// GOFLAGS carries -trimpath like the command line does.
++	out = f.llgo(t, []string{"GOFLAGS=-mod=mod -modcacherw -trimpath"}, "run", ".")
++	if got := trimReport(out)["main"]; got != want["main"] {
++		t.Errorf("GOFLAGS=-trimpath: main = %q, want %q", got, want["main"])
++	}
++
++	out = f.llgo(t, nil, "test", "-trimpath", "-v", "./inner")
++	report := trimReport(out)
++	if got, wantFile := report["testfile"], fmt.Sprintf("example.com/trimapp/inner/inner_test.go:%d", trimLine(t, trimInnerTestSource, "// here")); got != wantFile {
++		t.Errorf("test file = %q, want %q\n%s", got, wantFile, out)
++	}
++	if got := report["testinner"]; got != want["inner"] {
++		t.Errorf("test inner = %q, want %q\n%s", got, want["inner"], out)
++	}
++}
+diff --git a/internal/goflags/native_test.go b/internal/goflags/native_test.go
+index d036362b7..e77fd86b0 100644
+--- a/internal/goflags/native_test.go
++++ b/internal/goflags/native_test.go
+@@ -103,7 +103,7 @@ func TestNativeOverlayDuplicatePathsAreAtomic(t *testing.T) {
+ 
+ func TestUnsupportedNativeFlagsAreAtomic(t *testing.T) {
+ 	args := []string{
+-		"-race", "--asan=false", "-msan", "-pgo=off", "-linkshared", "-compiler=gc", "-asmflags=-S", "-gccgoflags=-O2", "-installsuffix=test", "-pkgdir=tmp", "-toolexec=wrapper", "-trimpath", "-buildvcs=false", "-n", "-work",
++		"-race", "--asan=false", "-msan", "-pgo=off", "-linkshared", "-compiler=gc", "-asmflags=-S", "-gccgoflags=-O2", "-installsuffix=test", "-pkgdir=tmp", "-toolexec=wrapper", "-buildvcs=false", "-n", "-work",
+ 		"-gcflags=-live", "-gcflags=-S", "-gcflags=-wb=false", "-gcflags=-smallframes", "-gcflags=-d=maymorestack=hook", "-gcflags=fmt=-N", "-gcflags=-lang=bad", "-gcflags=-N=bad", "-gcflags=-l=4", "-gcflags=-N=TRUE", "-gcflags=-l=T", "-gcflags=-l -l", "-gcflags=-lang", "-gcflags=-lang=go1.22 operand", "-gcflags=broken", "-gcflags=-d=converthash=01", "-ldflags=-X main.version=v1",
+ 	}
+ 	for _, arg := range args {
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 000000000..c3aeb82b8
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,133 @@
++#!/usr/bin/env bash
++# Usage: ./test.sh [--output_path <junit.xml>] <base|new>
++#
++#   base  the unit tests of the build flags, the build driver, the SSA and
++#         debug information builders, and the runtime position metadata of
++#         the compiler.
++#   new   the -trimpath tests of the llgo command.
++set -uo pipefail
++
++# The report path is relative to the directory the script is called from.
++OUTPUT_PATH=""
++if [ "${1:-}" = "--output_path" ]; then
++  OUTPUT_PATH="$2"
++  case "$OUTPUT_PATH" in
++    /*) ;;
++    *) OUTPUT_PATH="$PWD/$OUTPUT_PATH" ;;
++  esac
++  shift 2
++fi
++
++MODE="${1:-new}"
++
++cd "$(dirname "$0")"
++export LLGO_ROOT="$PWD"
++
++# Every temporary file and directory of the run goes under one directory,
++# which is removed when the script exits.
++TMP_ROOT="$(mktemp -d)"
++trap 'chmod -R u+w "$TMP_ROOT" 2>/dev/null; rm -rf "$TMP_ROOT"' EXIT
++export TMPDIR="$TMP_ROOT"
++
++# The checkout may belong to another user. git then refuses to read it, and
++# go and llgo fail to stamp the VCS status into the binaries they build.
++export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$PWD"
++
++# Keep the Go build cache when it is writable. llgo keeps its own cache under
++# the user cache directory; start that one empty so every package is compiled
++# by the llgo of this checkout.
++GOCACHE_DIR="$(go env GOCACHE)"
++if ! mkdir -p "$GOCACHE_DIR" 2>/dev/null || [ ! -w "$GOCACHE_DIR" ]; then
++  export GOCACHE="$TMP_ROOT/go-build"
++else
++  export GOCACHE="$GOCACHE_DIR"
++fi
++export XDG_CACHE_HOME="$TMP_ROOT/cache"
++mkdir -p "$XDG_CACHE_HOME"
++
++TEST_LOG="$(mktemp)"
++STATUS=0
++
++# Commands that failed without reporting a failed test, with the file holding
++# each one's output.
++SILENT_FAILURES=()
++
++run() {
++  local out
++  out="$(mktemp)"
++  "$@" 2>&1 | tee "$out" | tee -a "$TEST_LOG"
++  status=${PIPESTATUS[0]}
++  if [ "$status" -ne 0 ]; then
++    STATUS=$status
++    if ! grep -q -- '--- FAIL' "$out"; then
++      SILENT_FAILURES+=("$out")
++    fi
++  fi
++}
++
++case "$MODE" in
++  base)
++    run go test -count=1 -v -timeout=30m -p 1 \
++      ./cmd/internal/flags/... ./cmd/internal/compat/... ./internal/goflags/... \
++      ./internal/debuginfo/...
++    # The cache identity and runtime globals tests of the build driver; most
++    # of ./internal/build builds and runs whole programs and isn't part of
++    # this check.
++    build_tests="$(grep -ho '^func Test[A-Za-z0-9_]*' internal/build/fingerprint_test.go \
++      internal/build/collect_test.go internal/build/cache_test.go | cut -c6- | sort -u | paste -sd'|')"
++    build_tests="${build_tests}|TestAddDefaultRuntimeGlobals.*|TestLdFlagsRewriteVars.*"
++    # TestBuildDo_DepFingerprintAndVersion resolves modules through the
++    # network.
++    run go test -count=1 -v -timeout=30m -run "^(${build_tests})\$" \
++      -skip '^TestBuildDo_DepFingerprintAndVersion$' ./internal/build
++    # The runtime position metadata tests of the compiler; the rest of ./cl
++    # compiles and runs many programs and isn't part of this check.
++    cl_tests='TestFilesUseRuntimeCaller|TestRuntimeCaller.*|TestCompileRuntimeCaller.*|TestCallerFrameTrackingEligibility|TestRuntimeFrameNameNormalization|TestDebuggerCallerFramesAreOptIn|TestFuncInfoDisplayName|TestDirectiveFilename.*|TestPrecedingLineDirectiveFilename|TestParseLineDirectiveFilename|TestRuntimeSourceFilename'
++    run go test -count=1 -v -timeout=30m -run "^(${cl_tests})\$" ./cl
++    # The flag handling tests of the llgo command.
++    cmd_tests='TestNativeUnsupportedControlsFailBeforeLoading|TestNativeGOFLAGSCannotBypassUnsupportedControls|TestNativeModCacheWritable|TestNativeCompilerLanguageFlagSpellings'
++    run go test -count=1 -v -timeout=30m -run "^(${cmd_tests})\$" ./cmd/llgo
++    ;;
++  new)
++    run go test -count=1 -v -timeout=60m -p 1 -run '^TestTrimPath' ./cmd/llgo
++    ;;
++  *)
++    echo "unknown mode: $MODE (expected base or new)" >&2
++    exit 2
++    ;;
++esac
++
++# The output in the file $1, as XML text.
++xml_text() {
++  iconv -f UTF-8 -t UTF-8 -c < "$1" | tr -d '\000-\010\013\014\016-\037' \
++    | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
++}
++
++if [ -n "$OUTPUT_PATH" ]; then
++  # The report must exist for the results to count, so failing to write it
++  # fails the run.
++  if ! go-junit-report < "$TEST_LOG" > "$OUTPUT_PATH"; then
++    echo "test.sh: can't write the JUnit report to $OUTPUT_PATH" >&2
++    exit 1
++  fi
++  # Commands that failed without reporting a failed test, as when a package
++  # fails to compile.
++  cases=""
++  count=0
++  for out in "${SILENT_FAILURES[@]}"; do
++    count=$((count + 1))
++    cases="${cases}<testcase name=\"TestHarness_${MODE}_${count}\" classname=\"test.sh\"><failure message=\"a command failed without reporting a failed test\">$(xml_text "$out")</failure></testcase>"
++  done
++  if [ "$count" -gt 0 ]; then
++    suite="<testsuite name=\"test.sh\" tests=\"${count}\" failures=\"${count}\" errors=\"0\">${cases}</testsuite>"
++    if grep -q '<testcase' "$OUTPUT_PATH"; then
++      # The totals of the root element don't count the suite added here.
++      report="$(grep -v '</testsuites>' "$OUTPUT_PATH" | sed 's/^<testsuites [^>]*>$/<testsuites>/')"
++      printf '%s\n%s\n</testsuites>\n' "$report" "$suite" > "$OUTPUT_PATH" || exit 1
++    else
++      printf '<?xml version="1.0" encoding="UTF-8"?>\n<testsuites>\n%s\n</testsuites>\n' "$suite" > "$OUTPUT_PATH" || exit 1
++    fi
++  fi
++fi
++
++exit "$STATUS"

@@ -1,0 +1,440 @@
+diff --git a/cl/compile.go b/cl/compile.go
+index 029dd7674..ab6280f9c 100644
+--- a/cl/compile.go
++++ b/cl/compile.go
+@@ -1148,11 +1148,17 @@ func (p *context) funcInfoPosition(f *ssa.Function) token.Position {
+ 		}
+ 	}
+ 	position := p.goProg.Fset.Position(pos)
+-	position.Filename = runtimeSourceFilename(
++	position.Filename = p.runtimeFilename(p.goProg.Fset, pos, position.Filename)
++	return position
++}
++
++// runtimeFilename returns the file name that runtime position metadata
++// records for pos, whose adjusted file name is filename.
++func (p *context) runtimeFilename(fset *token.FileSet, pos token.Pos, filename string) string {
++	return runtimeSourceFilename(
+ 		p.prog.Target(),
+-		directiveFilename(p.goProg.Fset, pos, position.Filename, p.sourceLine),
++		p.prog.SourceFilename(directiveFilename(fset, pos, filename, p.sourceLine)),
+ 	)
+-	return position
+ }
+ 
+ // runtimeSourceFilename uses the slash-separated spelling emitted by the Go
+diff --git a/cl/instr.go b/cl/instr.go
+index 6d39e0577..235fea37b 100644
+--- a/cl/instr.go
++++ b/cl/instr.go
+@@ -2014,10 +2014,7 @@ func (p *context) pushCallerLocationFrame(b llssa.Builder, fn *ssa.Function) {
+ 		return
+ 	}
+ 	pos := p.fset.Position(fn.Pos())
+-	pos.Filename = runtimeSourceFilename(
+-		p.prog.Target(),
+-		directiveFilename(p.fset, fn.Pos(), pos.Filename, p.sourceLine),
+-	)
++	pos.Filename = p.runtimeFilename(p.fset, fn.Pos(), pos.Filename)
+ 	entry := b.Convert(p.prog.Uintptr(), p.fn.Expr)
+ 	if p.options.CompactCallerLocations {
+ 		p.callerFrameMark = p.callRuntimeLocationID(b, "PushCallerLocationFrame", entry, pos)
+@@ -2071,10 +2068,7 @@ func (p *context) recordRuntimeLocation(b llssa.Builder, pos token.Pos, fn strin
+ 		return
+ 	}
+ 	position := p.fset.Position(pos)
+-	position.Filename = runtimeSourceFilename(
+-		p.prog.Target(),
+-		directiveFilename(p.fset, pos, position.Filename, p.sourceLine),
+-	)
++	position.Filename = p.runtimeFilename(p.fset, pos, position.Filename)
+ 	if position.Line <= 0 || position.Filename == "" {
+ 		return
+ 	}
+@@ -2169,10 +2163,7 @@ func (p *context) emitPCLineLabel(b llssa.Builder, pos token.Pos) {
+ 	position := p.fset.Position(pos)
+ 	// Normalize before the emptiness check: an empty //line directive
+ 	// filename must anchor as "??" (gc's spelling), not lose its anchor.
+-	position.Filename = runtimeSourceFilename(
+-		target,
+-		directiveFilename(p.fset, pos, position.Filename, p.sourceLine),
+-	)
++	position.Filename = p.runtimeFilename(p.fset, pos, position.Filename)
+ 	if position.Line <= 0 || position.Filename == "" {
+ 		return
+ 	}
+diff --git a/cmd/internal/compat/manifest.go b/cmd/internal/compat/manifest.go
+index 172988773..d70b42705 100644
+--- a/cmd/internal/compat/manifest.go
++++ b/cmd/internal/compat/manifest.go
+@@ -130,7 +130,7 @@ func Flag(command, name string) Record {
+ 	if !in(command, "build install run test cmptest") {
+ 		return rejected
+ 	}
+-	if in(name, "C a p v x tags mod modfile modcacherw") {
++	if in(name, "C a p v x tags mod modfile modcacherw trimpath") {
+ 		return Record{"native", "cmd/internal/flags", "Typed native build configuration or source graph selection"}
+ 	}
+ 	if name == "pgo" {
+diff --git a/cmd/internal/flags/gobuild.go b/cmd/internal/flags/gobuild.go
+index 308e15c92..6d2aa0f50 100644
+--- a/cmd/internal/flags/gobuild.go
++++ b/cmd/internal/flags/gobuild.go
+@@ -28,9 +28,9 @@ import (
+ func CaptureGoBuildFlags(cmd *base.Command) *base.PassArgs {
+ 	p := base.NewPassArgs(&cmd.Flag)
+ 	p.Help = buildFlagHelp
+-	p.Bool("modcacherw")
++	p.Bool("modcacherw", "trimpath")
+ 	p.Var("p", "gcflags", "ldflags", "mod", "modfile", "overlay")
+-	for _, name := range []string{"n", "linkshared", "race", "msan", "asan", "trimpath", "work"} {
++	for _, name := range []string{"n", "linkshared", "race", "msan", "asan", "work"} {
+ 		rejectBool(&cmd.Flag, name, buildFlagHelp(name))
+ 	}
+ 	for _, name := range []string{"asmflags", "compiler", "gccgoflags", "installsuffix", "pkgdir", "toolexec", "buildvcs"} {
+diff --git a/cmd/internal/flags/native.go b/cmd/internal/flags/native.go
+index eeacf105d..8a420dd37 100644
+--- a/cmd/internal/flags/native.go
++++ b/cmd/internal/flags/native.go
+@@ -78,7 +78,7 @@ var buildFlagDescriptions = map[string]string{
+ 	"overlay":       "Read Go source replacements from an overlay JSON file (non-Go replacements are unsupported)",
+ 	"n":             "LLGo does not implement a build dry run",
+ 	"work":          "LLGo does not implement retained work directories",
+-	"trimpath":      "LLGo does not implement artifact path trimming",
++	"trimpath":      "Remove file system paths from the resulting executable",
+ 	"buildvcs":      "LLGo does not implement VCS stamping",
+ 	"race":          "LLGo race instrumentation is not implemented",
+ 	"msan":          "LLGo memory sanitizer instrumentation is not implemented",
+@@ -108,7 +108,7 @@ func FinalizeNativeFlags(command string, fs *flag.FlagSet) {
+ 			reason = specific
+ 		}
+ 		switch name {
+-		case "a", "asan", "msan", "race", "linkshared", "n", "work", "trimpath", "json", "cover", "r", "i", "cache", "testcache", "modcache", "fuzzcache", "artifacts", "v", "m", "x":
++		case "a", "asan", "msan", "race", "linkshared", "n", "work", "json", "cover", "r", "i", "cache", "testcache", "modcache", "fuzzcache", "artifacts", "v", "m", "x":
+ 			rejectBool(fs, name, reason)
+ 		default:
+ 			rejectValue(fs, name, reason)
+diff --git a/doc/command-line/compatibility.md b/doc/command-line/compatibility.md
+index 99dd3e96d..3fa0a3c06 100644
+--- a/doc/command-line/compatibility.md
++++ b/doc/command-line/compatibility.md
+@@ -38,6 +38,12 @@ backing paths are resolved after `-C`; runtime loads and the LLGo parser share
+ that source view. Non-Go replacements (including embedded data and C headers)
+ are rejected until all native consumers support them. Runtime file operations
+ see the ordinary filesystem, as with Go's build overlay.
++
++`-trimpath` records source files as Go does: under the package import path for
++the main module, directory replacements and the standard library (including
++LLGo's own sources for standard packages), and under `module@version` for other
++dependencies. `runtime.GOROOT` then reports an empty string, and trimmed and
++untrimmed builds keep separate cache entries.
+ Empty replacement maps are valid. Logical paths that resolve to the same
+ absolute path are rejected, as in Go.
+ 
+@@ -80,7 +86,7 @@ the command line nor `GOFLAGS` specifies a profile, PGO is off. A command-line
+ 
+ `-race`, `-msan`, `-asan`, `-linkshared`, compiler selection and gc object
+ archive controls have no implemented LLGo backend contract. `-n`, `-work`,
+-`-trimpath`, `-buildvcs` and build JSON are also rejected pending native artifact
++`-buildvcs` and build JSON are also rejected pending native artifact
+ support. `-buildmode` supports `exe`, `c-archive` and `c-shared`; gc shared-package,
+ plugin, PIE and other modes are rejected. `-buildenv` has been removed because it
+ had no consumer. `clean` exposes
+diff --git a/internal/build/build.go b/internal/build/build.go
+index 21b641cb8..2cb58e67b 100644
+--- a/internal/build/build.go
++++ b/internal/build/build.go
+@@ -204,6 +204,7 @@ type Config struct {
+ 	CompilerHash  string // content hash for the running compiler (development builds only)
+ 	GoVersion     string // Go language version accepted by the frontend (for example, "go1.22")
+ 	NoErrorColumn bool   // omit source columns from frontend diagnostics
++	TrimPath      bool   // remove file system paths from the resulting artifacts
+ 
+ 	EscapeDiagnostics           int // -m count for explicitly selected packages
+ 	DependencyEscapeDiagnostics int // -m count for dependencies selected by all=
+@@ -1092,6 +1093,9 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package,
+ 	}
+ 
+ 	prog.SetRuntime(altPkgs[0].Types)
++	if conf.TrimPath {
++		prog.SetTrimPath(newTrimPathRewriter(env.LLGoRuntimeDir(), initial, altPkgs))
++	}
+ 	var pythonPackage *types.Package
+ 	if python := dedup.Check(llssa.PkgPython); python != nil {
+ 		pythonPackage = python.Types
+@@ -1202,7 +1206,12 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package,
+ 	// default runtime globals must be registered before packages are built
+ 	// The generated program must report the GOROOT whose standard library is
+ 	// being compiled, which may differ from the toolchain used to build llgo.
+-	addDefaultRuntimeGlobals(conf, sourcePatchGOROOT, sourcePatchGoVersion)
++	// With -trimpath, as with the Go command, it reports no GOROOT at all.
++	defaultGOROOT := sourcePatchGOROOT
++	if conf.TrimPath {
++		defaultGOROOT = ""
++	}
++	addDefaultRuntimeGlobals(conf, defaultGOROOT, sourcePatchGoVersion)
+ 	pkgs, pkgEntries, err := registerSSAPkgs(ctx, initial, verbose)
+ 	if err != nil {
+ 		return nil, err
+diff --git a/internal/build/collect.go b/internal/build/collect.go
+index 076775d91..f78810d82 100644
+--- a/internal/build/collect.go
++++ b/internal/build/collect.go
+@@ -182,6 +182,7 @@ func (c *context) collectCommonInputs(m *manifestBuilder) {
+ 	m.common.DeadcodeDrop = c.buildConf.deadcodeDropEnabled()
+ 	m.common.EnableLTOPlugin = c.buildConf.LTOPlugin.Enabled()
+ 	m.common.EmitDWARF = shouldEmitDebugInfo(c.buildConf, &c.crossCompile)
++	m.common.TrimPath = c.buildConf.TrimPath
+ 	m.common.EmitCodeView = shouldEmitCodeView(c.buildConf, &c.crossCompile)
+ 	m.common.DarwinSymbolEntries = darwinSymbolEntries(c)
+ 	m.common.PCLNMode = effectivePCLNMode(c.buildConf).String()
+diff --git a/internal/build/fingerprint.go b/internal/build/fingerprint.go
+index 4387b2656..dc4cd4dce 100644
+--- a/internal/build/fingerprint.go
++++ b/internal/build/fingerprint.go
+@@ -147,6 +147,7 @@ type commonSection struct {
+ 	DeadcodeDrop         bool         `yaml:"DEADCODE_DROP,omitempty"`
+ 	EnableLTOPlugin      bool         `yaml:"ENABLE_LTO_PLUGIN,omitempty"`
+ 	EmitDWARF            bool         `yaml:"EMIT_DWARF,omitempty"`
++	TrimPath             bool         `yaml:"TRIMPATH,omitempty"`
+ 	EmitCodeView         bool         `yaml:"EMIT_CODEVIEW,omitempty"`
+ 	DarwinSymbolEntries  bool         `yaml:"DARWIN_SYMBOL_ENTRIES,omitempty"`
+ 	PCLNMode             string       `yaml:"PCLN_MODE,omitempty"`
+@@ -173,7 +174,7 @@ func (s *commonSection) empty() bool {
+ 		!s.WasmReflectBridges && !s.WasmFuncInfoEntries && !s.WasmRuntimeFree && s.PlatformABI == "" && s.ObjectFormat == "" && s.DriverFlavor == "" && s.LinkerFlavor == "" &&
+ 		s.TargetTriple == "" && s.CRTFlavor == "" && s.CXXRuntime == "" &&
+ 		s.SDKVersion == "" && s.CRTVersion == "" && s.ToolsetVersion == "" &&
+-		!s.GoGlobalDCE && !s.DeadcodeDrop && !s.EnableLTOPlugin && !s.EmitDWARF && !s.EmitCodeView && !s.DarwinSymbolEntries && s.PCLNMode == "" &&
++		!s.GoGlobalDCE && !s.DeadcodeDrop && !s.EnableLTOPlugin && !s.EmitDWARF && !s.TrimPath && !s.EmitCodeView && !s.DarwinSymbolEntries && s.PCLNMode == "" &&
+ 		!s.DisableBoundsChecks && !s.SaturatingFloatToInt && !s.LocalContext &&
+ 		s.CC == "" && len(s.CCArgs) == 0 && s.CCIdentity == "" && s.CXX == "" &&
+ 		len(s.CXXArgs) == 0 && s.CXXIdentity == "" && len(s.CCFlags) == 0 &&
+diff --git a/internal/build/trimpath.go b/internal/build/trimpath.go
+new file mode 100644
+index 000000000..adf6c8adb
+--- /dev/null
++++ b/internal/build/trimpath.go
+@@ -0,0 +1,92 @@
++/*
++ * Copyright (c) 2026 The XGo Authors (xgo.dev). All rights reserved.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package build
++
++import (
++	"path"
++	"path/filepath"
++	"slices"
++	"strings"
++
++	"github.com/xgo-dev/llgo/internal/packages"
++)
++
++// newTrimPathRewriter returns the -trimpath rewrite of source file names.
++// As with the Go command, a file in the directory of a package is recorded
++// under the package's import path, or under module@version followed by the
++// package's subdirectory for a dependency selected by version. LLGo's own
++// sources for a standard package, whether a replacement package or source
++// patches under runtimeDir, are recorded under the standard package.
++func newTrimPathRewriter(runtimeDir string, pkgSets ...[]*packages.Package) func(string) string {
++	dirs := make(map[string]string)
++	packages.Visit(slices.Concat(pkgSets...), nil, func(p *packages.Package) {
++		if p.Module == nil && runtimeDir != "" {
++			dirs[filepath.Join(runtimeDir, "_patch", filepath.FromSlash(p.PkgPath))] = p.PkgPath
++		}
++		dir := packageSourceDir(p)
++		if dir == "" {
++			return
++		}
++		if _, ok := dirs[dir]; !ok {
++			dirs[dir] = trimmedPackageDir(p)
++		}
++	})
++	return func(filename string) string {
++		if !filepath.IsAbs(filename) {
++			return filename
++		}
++		for dir, rest := filepath.Dir(filename), filepath.Base(filename); ; {
++			if trimmed, ok := dirs[dir]; ok {
++				return path.Join(trimmed, filepath.ToSlash(rest))
++			}
++			parent := filepath.Dir(dir)
++			if parent == dir {
++				return filename
++			}
++			rest = filepath.Join(filepath.Base(dir), rest)
++			dir = parent
++		}
++	}
++}
++
++func packageSourceDir(p *packages.Package) string {
++	for _, files := range [][]string{p.GoFiles, p.OtherFiles, p.IgnoredFiles} {
++		if len(files) != 0 {
++			return filepath.Dir(files[0])
++		}
++	}
++	return p.Dir
++}
++
++func trimmedPackageDir(p *packages.Package) string {
++	if pkgPath, ok := strings.CutPrefix(p.PkgPath, altPkgPathPrefix); ok {
++		return pkgPath
++	}
++	if m := p.Module; m != nil {
++		version := m.Version
++		if r := m.Replace; r != nil {
++			if r.Version == "" {
++				return p.PkgPath
++			}
++			version = r.Version
++		}
++		if version != "" && !m.Main {
++			return m.Path + "@" + version + strings.TrimPrefix(p.PkgPath, m.Path)
++		}
++	}
++	return p.PkgPath
++}
+diff --git a/internal/goflags/gobuild.go b/internal/goflags/gobuild.go
+index c00d514db..ac7f4d8b8 100644
+--- a/internal/goflags/gobuild.go
++++ b/internal/goflags/gobuild.go
+@@ -18,6 +18,8 @@ package goflags
+ 
+ import (
+ 	"fmt"
++	"strconv"
++	"strings"
+ 
+ 	"github.com/xgo-dev/llgo/internal/build"
+ )
+@@ -42,6 +44,10 @@ func ApplyBuildFlags(conf *build.Config, args []string) error {
+ 	if err != nil {
+ 		return err
+ 	}
++	trimPath, err := parseTrimPath(all)
++	if err != nil {
++		return err
++	}
+ 	linkFlags, err := ParseLinkFlags(all)
+ 	if err != nil {
+ 		return err
+@@ -56,6 +62,7 @@ func ApplyBuildFlags(conf *build.Config, args []string) error {
+ 		return err
+ 	}
+ 	compilerFlags.apply(&next)
++	next.TrimPath = trimPath
+ 	if parallelismPresent {
+ 		next.BuildParallelism = parallelism
+ 	}
+@@ -65,3 +72,27 @@ func ApplyBuildFlags(conf *build.Config, args []string) error {
+ 	*conf = next
+ 	return nil
+ }
++
++// parseTrimPath returns the last -trimpath setting, as the Go flag parser does.
++func parseTrimPath(args []string) (bool, error) {
++	trimPath := false
++	for _, arg := range args {
++		if !strings.HasPrefix(arg, "-") {
++			continue
++		}
++		name, value, hasValue := strings.Cut(strings.TrimLeft(arg, "-"), "=")
++		if name != "trimpath" {
++			continue
++		}
++		if !hasValue {
++			trimPath = true
++			continue
++		}
++		v, err := strconv.ParseBool(value)
++		if err != nil {
++			return false, fmt.Errorf("invalid boolean value %q for -trimpath", value)
++		}
++		trimPath = v
++	}
++	return trimPath, nil
++}
+diff --git a/internal/goflags/native.go b/internal/goflags/native.go
+index 430c30bc7..91a60946e 100644
+--- a/internal/goflags/native.go
++++ b/internal/goflags/native.go
+@@ -39,7 +39,7 @@ func parseNativeFlags(args []string) (*frontendGCFlags, error) {
+ 		arg := args[i]
+ 		name, value, _ := strings.Cut(strings.TrimLeft(arg, "-"), "=")
+ 		switch name {
+-		case "n", "work", "trimpath", "buildvcs", "race", "msan", "asan", "linkshared", "compiler", "asmflags", "gccgoflags", "installsuffix", "pkgdir", "toolexec", "pgo":
++		case "n", "work", "buildvcs", "race", "msan", "asan", "linkshared", "compiler", "asmflags", "gccgoflags", "installsuffix", "pkgdir", "toolexec", "pgo":
+ 			return nil, fmt.Errorf("-%s is unsupported by the LLGo backend", name)
+ 		case "gcflags":
+ 			pattern, fields, err := splitPerPackageArgumentList(value)
+diff --git a/ssa/di.go b/ssa/di.go
+index ac9cc5cf8..76762e365 100644
+--- a/ssa/di.go
++++ b/ssa/di.go
+@@ -873,7 +873,7 @@ func (b diBuilder) varAuto(scope DIScope, pos token.Position, varName string, vt
+ }
+ 
+ func (b diBuilder) file(filename string) DIFile {
+-	return b.createFile(filename)
++	return b.createFile(b.prog.SourceFilename(filename))
+ }
+ 
+ // ----------------------------------------------------------------------------
+diff --git a/ssa/package.go b/ssa/package.go
+index 54fbb8d23..1422f8a0b 100644
+--- a/ssa/package.go
++++ b/ssa/package.go
+@@ -127,6 +127,10 @@ type aProgram struct {
+ 
+ 	patchType func(types.Type) types.Type
+ 
++	// trimPath rewrites source file names recorded in the generated code;
++	// nil keeps them unchanged.
++	trimPath func(string) string
++
+ 	compileMethods func(Package, types.Type)
+ 
+ 	rt    *types.Package
+@@ -394,6 +398,7 @@ func (p Program) NewBackendProgram() Program {
+ 	backend := NewProgram(target)
+ 	backend.sizes = p.sizes
+ 	backend.rt, backend.rtget = p.rt, p.rtget
++	backend.trimPath = p.trimPath
+ 	backend.py, backend.pyget = p.py, p.pyget
+ 	backend.packageSyntax = p.packageSyntax
+ 	backend.gocvt.packageSyntax = p.packageSyntax
+@@ -519,6 +524,21 @@ func (p Program) isNoInterfaceMethod(fn *types.Func) bool {
+ 	return ok
+ }
+ 
++// SetTrimPath sets the rewrite applied to every source file name recorded in
++// runtime position metadata and debug information.
++func (p Program) SetTrimPath(rewrite func(string) string) {
++	p.trimPath = rewrite
++}
++
++// SourceFilename returns the spelling of a source file name recorded in the
++// generated code.
++func (p Program) SourceFilename(filename string) string {
++	if p.trimPath == nil || filename == "" {
++		return filename
++	}
++	return p.trimPath(filename)
++}
++
+ // SetRuntime sets the runtime.
+ // Its type can be *types.Package or func() *types.Package.
+ func (p Program) SetRuntime(runtime any) {
