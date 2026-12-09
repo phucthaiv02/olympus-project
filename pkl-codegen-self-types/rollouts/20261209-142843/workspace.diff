@@ -1,0 +1,782 @@
+ .../org/pkl/codegen/java/JavaCodeGenerator.kt      | 150 +++++++++++++++++----
+ .../org/pkl/codegen/java/JavaCodeGeneratorTest.kt  |  43 ++++++
+ .../org/pkl/codegen/kotlin/KotlinCodeGenerator.kt  | 129 ++++++++++++++----
+ .../pkl/codegen/kotlin/KotlinCodeGeneratorTest.kt  |  41 ++++++
+ .../mapper/PObjectToDataObjectSelfTypeTest.java    |  41 ++++++
+ .../src/test/resources/codegenPkl/SelfType.pkl     |  40 ++++++
+ 6 files changed, 387 insertions(+), 57 deletions(-)
+diff --git a/pkl-codegen-java/src/main/kotlin/org/pkl/codegen/java/JavaCodeGenerator.kt b/pkl-codegen-java/src/main/kotlin/org/pkl/codegen/java/JavaCodeGenerator.kt
+index e7eaea10..ad3114d2 100644
+--- a/pkl-codegen-java/src/main/kotlin/org/pkl/codegen/java/JavaCodeGenerator.kt
++++ b/pkl-codegen-java/src/main/kotlin/org/pkl/codegen/java/JavaCodeGenerator.kt
+@@ -248,7 +248,12 @@ class JavaCodeGenerator(
+ 
+   private fun generateTypeSpec(pClass: PClass, schema: ModuleSchema): TypeSpec.Builder {
+     val isModuleClass = pClass == schema.moduleClass
+-    val javaPoetClassName = pClass.toJavaPoetName()
++    // raw name, e.g. `Foo`
++    val rawClassName = pClass.toJavaPoetName()
++    // name including self type parameter if any, e.g. `Foo<T>`
++    val javaPoetClassName: TypeName = pClass.selfTypeName()
++    // name usable from anywhere, e.g. `Foo<?>`
++    val wildcardClassName: TypeName = pClass.usageTypeName()
+     val superclass =
+       pClass.superclass?.takeIf { it.info != PClassInfo.Typed && it.info != PClassInfo.Module }
+     val superProperties =
+@@ -257,6 +262,9 @@ class JavaCodeGenerator(
+     val properties = renameIfReservedWord(pClass.properties).filterValues { !it.isHidden }
+     val allProperties = superProperties + properties
+ 
++    fun PClass.Property.javaType(): TypeName =
++      type.toJavaPoetName(ctx = SelfTypeContext(pClass, owner))
++
+     fun PClass.Property.isRegex(): Boolean =
+       (this.type as? PType.Class)?.pClass?.info == PClassInfo.Regex
+ 
+@@ -265,7 +273,7 @@ class JavaCodeGenerator(
+       propJavaName: String,
+       property: PClass.Property,
+     ) {
+-      val paramBuilder = ParameterSpec.builder(property.type.toJavaPoetName(), propJavaName)
++      val paramBuilder = ParameterSpec.builder(property.javaType(), propJavaName)
+       if (paramsAnnotationName != null) {
+         paramBuilder.addAnnotation(
+           AnnotationSpec.builder(paramsAnnotationName)
+@@ -319,7 +327,7 @@ class JavaCodeGenerator(
+           .addStatement("if (obj == null) return false")
+           // generating this.getClass() instead of class literal avoids a SpotBugs warning
+           .addStatement("if (this.getClass() != obj.getClass()) return false")
+-          .addStatement("\$T other = (\$T) obj", javaPoetClassName, javaPoetClassName)
++          .addStatement("\$T other = (\$T) obj", wildcardClassName, wildcardClassName)
+ 
+       for ((propertyName, property) in allProperties) {
+         val accessor = if (property.isRegex()) "\$N.pattern()" else "\$N"
+@@ -390,7 +398,7 @@ class JavaCodeGenerator(
+           StringBuilder::class.java,
+           builderSize,
+         )
+-        .addStatement("builder.append(\$T.class.getSimpleName()).append(\" {\")", javaPoetClassName)
++        .addStatement("builder.append(\$T.class.getSimpleName()).append(\" {\")", rawClassName)
+         .addCode(appendBuilder.build())
+         // not using $S here because it generates `"\n" + "{"`
+         // with a line break in the generated code after `+`
+@@ -430,7 +438,7 @@ class JavaCodeGenerator(
+     }
+ 
+     fun generateField(propertyName: String, property: PClass.Property): FieldSpec {
+-      val builder = FieldSpec.builder(property.type.toJavaPoetName(), propertyName)
++      val builder = FieldSpec.builder(property.javaType(), propertyName)
+ 
+       val docComment = property.docComment
+       val hasJavadoc =
+@@ -475,7 +483,7 @@ class JavaCodeGenerator(
+       val builder =
+         MethodSpec.methodBuilder(methodName)
+           .addModifiers(Modifier.PUBLIC)
+-          .returns(propertyType.toJavaPoetName())
++          .returns(property.javaType())
+           .addStatement("return \$N", propertyName)
+       if (isOverridden) {
+         builder.addAnnotation(Override::class.java)
+@@ -503,7 +511,7 @@ class JavaCodeGenerator(
+       val methodBuilder =
+         MethodSpec.methodBuilder(methodName)
+           .addModifiers(Modifier.PUBLIC)
+-          .addParameter(property.type.toJavaPoetName(), propertyName)
++          .addParameter(property.javaType(), propertyName)
+           .returns(javaPoetClassName)
+ 
+       generateDeprecation(
+@@ -604,7 +612,7 @@ class JavaCodeGenerator(
+     @Suppress("DuplicatedCode")
+     fun generateClass(): TypeSpec.Builder {
+       val builder =
+-        TypeSpec.classBuilder(javaPoetClassName.simpleName()).addModifiers(Modifier.PUBLIC)
++        TypeSpec.classBuilder(rawClassName.simpleName()).addModifiers(Modifier.PUBLIC)
+       if (codegenOptions.addGeneratedAnnotation) {
+         val name = ClassName.get("org.pkl.config.java", "Generated")
+         val generated = AnnotationSpec.builder(name).build()
+@@ -649,7 +657,22 @@ class JavaCodeGenerator(
+ 
+       builder.addMethod(generateConstructor(isInstantiable))
+ 
+-      superclass?.let { builder.superclass(it.toJavaPoetName()) }
++      if (pClass.hasSelfTypeParameter()) {
++        builder.addTypeVariable(pClass.selfTypeVariable())
++      }
++
++      superclass?.let {
++        val superName = it.toJavaPoetName()
++        builder.superclass(
++          if (it.hasSelfTypeParameter()) {
++            // a non-open class passes itself, an open class passes its own type parameter
++            ParameterizedTypeName.get(
++              superName,
++              if (pClass.hasSelfTypeParameter()) TypeVariableName.get("T") else rawClassName,
++            )
++          } else superName
++        )
++      }
+ 
+       // generate fields, plus getter methods and either setters or `with` methods in alternating
+       // order
+@@ -774,10 +797,70 @@ class JavaCodeGenerator(
+     return ClassName.get(packageName, moduleClassName, simpleName)
+   }
+ 
++  private val selfTypeParameterCache = mutableMapOf<PClass, Boolean>()
++
++  private fun PType.usesSelfType(isModuleClass: Boolean): Boolean =
++    when (this) {
++      PType.THIS -> true
++      PType.MODULE -> isModuleClass
++      is PType.Nullable -> baseType.usesSelfType(isModuleClass)
++      is PType.Constrained -> baseType.usesSelfType(isModuleClass)
++      is PType.Class -> typeArguments.any { it.usesSelfType(isModuleClass) }
++      is PType.Union -> elementTypes.any { it.usesSelfType(isModuleClass) }
++      else -> false
++    }
++
++  /**
++   * Whether the generated class has a self-bounded type parameter. This is the case for open or
++   * abstract classes whose own properties, or those of a superclass, use `this` (or `module`).
++   */
++  private fun PClass.hasSelfTypeParameter(): Boolean =
++    selfTypeParameterCache.getOrPut(this) {
++      (isOpen || isAbstract) &&
++        generateSequence(this) { it.superclass }
++          .filter { !it.info.isStandardLibraryClass }
++          .any { c ->
++            c.properties.values.any { !it.isHidden && it.type.usesSelfType(this.isModuleClass) }
++          }
++    }
++
++  private fun PClass.selfTypeVariable(): TypeVariableName =
++    TypeVariableName.get("T", ParameterizedTypeName.get(toJavaPoetName(), TypeVariableName.get("T")))
++
++  /** What `this` means inside the generated class: its type parameter, or the class itself. */
++  private fun PClass.thisTypeName(): TypeName =
++    if (hasSelfTypeParameter()) TypeVariableName.get("T") else toJavaPoetName()
++
++  /** The type that `this` refers to inside the generated class. */
++  private fun PClass.selfTypeName(): TypeName =
++    if (hasSelfTypeParameter()) {
++      ParameterizedTypeName.get(toJavaPoetName(), TypeVariableName.get("T"))
++    } else toJavaPoetName()
++
++  /** The type to use for this class everywhere outside its own self type. */
++  private fun PClass.usageTypeName(): TypeName =
++    if (hasSelfTypeParameter()) {
++      ParameterizedTypeName.get(toJavaPoetName(), WildcardTypeName.subtypeOf(OBJECT))
++    } else toJavaPoetName()
++
++  /**
++   * For `module` type: the module class it refers to, or `null` if it refers to the class being
++   * generated.
++   */
++  private fun SelfTypeContext.resolveModule(): PClass? {
++    val module = owner.moduleClass
++    return if (current.isModuleClass && (current == module || current.isSubclassOf(module))) null
++    else module
++  }
++
+   /** Generate `List<? extends Foo>` if `Foo` is `abstract` or `open`, to allow subclassing. */
+-  private fun PType.toJavaPoetTypeArgumentName(): TypeName {
+-    val baseName = toJavaPoetName(boxed = true)
+-    return if (this is PType.Class && (pClass.isAbstract || pClass.isOpen)) {
++  private fun PType.toJavaPoetTypeArgumentName(ctx: SelfTypeContext?): TypeName {
++    val baseName = toJavaPoetName(boxed = true, ctx = ctx)
++    val module = if (this == PType.MODULE) ctx?.resolveModule() else null
++    return if (
++      (this is PType.Class && (pClass.isAbstract || pClass.isOpen)) ||
++        (module != null && (module.isAbstract || module.isOpen))
++    ) {
+       WildcardTypeName.subtypeOf(baseName)
+     } else {
+       baseName
+@@ -787,16 +870,26 @@ class JavaCodeGenerator(
+   private val PType.isBytesClass: Boolean
+     get() = this is PType.Class && this.pClass.info == PClassInfo.Bytes
+ 
+-  private fun PType.toJavaPoetName(nullable: Boolean = false, boxed: Boolean = false): TypeName =
++  private class SelfTypeContext(val current: PClass, val owner: PClass)
++
++  private fun PType.toJavaPoetName(
++    nullable: Boolean = false,
++    boxed: Boolean = false,
++    ctx: SelfTypeContext? = null,
++  ): TypeName =
+     when (this) {
+       PType.UNKNOWN -> OBJECT.nullableIf(nullable)
+       PType.NOTHING -> TypeName.VOID
+-      PType.MODULE,
+       PType.THIS ->
+-        // TODO: support self types: `class Foo<T extends Foo<T>>`
+-        throw JavaCodeGeneratorException(
+-          "Pkl `${this}` types are not supported by the Java code generator."
++        (ctx ?: throw AssertionError("`this` type outside of class"))
++          .current.thisTypeName()
++          .nullableIf(nullable)
++      PType.MODULE -> {
++        val context = ctx ?: throw AssertionError("`module` type outside of class")
++        (context.resolveModule()?.usageTypeName() ?: context.current.thisTypeName()).nullableIf(
++          nullable
+         )
++      }
+       is PType.StringLiteral -> STRING.nullableIf(nullable)
+       is PType.Class -> {
+         // if in doubt, spell it out
+@@ -819,12 +912,12 @@ class JavaCodeGenerator(
+                 if (typeArguments.isEmpty()) {
+                   OBJECT
+                 } else {
+-                  typeArguments[0].toJavaPoetTypeArgumentName()
++                  typeArguments[0].toJavaPoetTypeArgumentName(ctx)
+                 },
+                 if (typeArguments.isEmpty()) {
+                   OBJECT
+                 } else {
+-                  typeArguments[1].toJavaPoetTypeArgumentName()
++                  typeArguments[1].toJavaPoetTypeArgumentName(ctx)
+                 },
+               )
+               .nullableIf(nullable)
+@@ -834,7 +927,7 @@ class JavaCodeGenerator(
+                 if (typeArguments.isEmpty()) {
+                   OBJECT
+                 } else {
+-                  typeArguments[0].toJavaPoetTypeArgumentName()
++                  typeArguments[0].toJavaPoetTypeArgumentName(ctx)
+                 },
+               )
+               .nullableIf(nullable)
+@@ -845,7 +938,7 @@ class JavaCodeGenerator(
+                 if (typeArguments.isEmpty()) {
+                   OBJECT
+                 } else {
+-                  typeArguments[0].toJavaPoetTypeArgumentName()
++                  typeArguments[0].toJavaPoetTypeArgumentName(ctx)
+                 },
+               )
+               .nullableIf(nullable)
+@@ -856,7 +949,7 @@ class JavaCodeGenerator(
+                 if (typeArguments.isEmpty()) {
+                   OBJECT
+                 } else {
+-                  typeArguments[0].toJavaPoetTypeArgumentName()
++                  typeArguments[0].toJavaPoetTypeArgumentName(ctx)
+                 },
+               )
+               .nullableIf(nullable)
+@@ -867,12 +960,12 @@ class JavaCodeGenerator(
+                 if (typeArguments.isEmpty()) {
+                   OBJECT
+                 } else {
+-                  typeArguments[0].toJavaPoetTypeArgumentName()
++                  typeArguments[0].toJavaPoetTypeArgumentName(ctx)
+                 },
+                 if (typeArguments.isEmpty()) {
+                   OBJECT
+                 } else {
+-                  typeArguments[1].toJavaPoetTypeArgumentName()
++                  typeArguments[1].toJavaPoetTypeArgumentName(ctx)
+                 },
+               )
+               .nullableIf(nullable)
+@@ -883,7 +976,7 @@ class JavaCodeGenerator(
+           PClassInfo.Url -> URI.nullableIf(nullable)
+           else ->
+             when {
+-              !classInfo.isStandardLibraryClass -> pClass.toJavaPoetName().nullableIf(nullable)
++              !classInfo.isStandardLibraryClass -> pClass.usageTypeName().nullableIf(nullable)
+               else ->
+                 throw JavaCodeGeneratorException(
+                   "Standard library class `${pClass.qualifiedName}` is not supported by Java code generator. " +
+@@ -892,8 +985,9 @@ class JavaCodeGenerator(
+             }
+         }
+       }
+-      is PType.Nullable -> baseType.toJavaPoetName(nullable = true, boxed = true)
+-      is PType.Constrained -> baseType.toJavaPoetName(nullable = nullable, boxed = boxed)
++      is PType.Nullable -> baseType.toJavaPoetName(nullable = true, boxed = true, ctx = ctx)
++      is PType.Constrained ->
++        baseType.toJavaPoetName(nullable = nullable, boxed = boxed, ctx = ctx)
+       is PType.Alias ->
+         when (typeAlias.qualifiedName) {
+           "pkl.base#NonNull" -> OBJECT.nullableIf(nullable)
+@@ -920,7 +1014,7 @@ class JavaCodeGenerator(
+               }
+             } else {
+               // inline type alias
+-              aliasedType.toJavaPoetName(nullable)
++              aliasedType.toJavaPoetName(nullable, ctx = ctx)
+             }
+           }
+         }
+diff --git a/pkl-codegen-java/src/test/kotlin/org/pkl/codegen/java/JavaCodeGeneratorTest.kt b/pkl-codegen-java/src/test/kotlin/org/pkl/codegen/java/JavaCodeGeneratorTest.kt
+index 5c11f7cc..5de3f2ed 100644
+--- a/pkl-codegen-java/src/test/kotlin/org/pkl/codegen/java/JavaCodeGeneratorTest.kt
++++ b/pkl-codegen-java/src/test/kotlin/org/pkl/codegen/java/JavaCodeGeneratorTest.kt
+@@ -2416,6 +2416,49 @@ class JavaCodeGeneratorTest {
+       )
+   }
+ 
++  @Test
++  fun `self types`() {
++    val code =
++      generateJavaCode(
++        """
++        module my.mod
++
++        abstract class Base {
++          id: String
++          parent: this?
++        }
++
++        open class Node extends Base {
++          children: List<this>
++          byName: Mapping<String, this>
++        }
++
++        class Leaf extends Node {
++          weight: Int
++        }
++
++        open class Plain {
++          name: String
++        }
++
++        anyNode: Node
++        nodes: List<Node>
++        self: module?
++
++        """
++          .trimIndent()
++      )
++
++    assertThat(code)
++      .contains("public abstract static class Base<T extends Base<T>>")
++      .contains("public static class Node<T extends Node<T>> extends Base<T>")
++      .contains("public static final class Leaf extends Node<Leaf>")
++      .contains("public final T parent;")
++      .contains("public final @NonNull List<@NonNull T> children;")
++      .contains("Node<?>")
++      .compilesSuccessfully()
++  }
++
+   @Test
+   fun `block comment escaping in doc comments`() {
+     val javaCode =
+diff --git a/pkl-codegen-kotlin/src/main/kotlin/org/pkl/codegen/kotlin/KotlinCodeGenerator.kt b/pkl-codegen-kotlin/src/main/kotlin/org/pkl/codegen/kotlin/KotlinCodeGenerator.kt
+index 10f84c0e..decc5ee9 100644
+--- a/pkl-codegen-kotlin/src/main/kotlin/org/pkl/codegen/kotlin/KotlinCodeGenerator.kt
++++ b/pkl-codegen-kotlin/src/main/kotlin/org/pkl/codegen/kotlin/KotlinCodeGenerator.kt
+@@ -245,13 +245,21 @@ class KotlinCodeGenerator(
+ 
+   private fun generateTypeSpec(pClass: PClass, schema: ModuleSchema): TypeSpec.Builder {
+     val isModuleClass = pClass == schema.moduleClass
+-    val kotlinPoetClassName = pClass.toKotlinPoetName()
++    // raw name, e.g. `Foo`
++    val rawClassName = pClass.toKotlinPoetName()
++    // name including self type parameter if any, e.g. `Foo<T>`
++    val kotlinPoetClassName: TypeName = pClass.selfTypeName()
++    // name usable from anywhere, e.g. `Foo<*>`
++    val starClassName: TypeName = pClass.usageTypeName()
+     val superclass =
+       pClass.superclass?.takeIf { it.info != PClassInfo.Typed && it.info != PClassInfo.Module }
+     val superProperties = superclass?.allProperties?.filterValues { !it.isHidden } ?: mapOf()
+     val properties = pClass.properties.filterValues { !it.isHidden }
+     val allProperties = superProperties + properties
+ 
++    fun PClass.Property.kotlinType(): TypeName =
++      type.toKotlinPoetName(SelfTypeContext(pClass, owner))
++
+     fun PClass.Property.isRegex(): Boolean =
+       (this.type as? PType.Class)?.pClass?.info == PClassInfo.Regex
+ 
+@@ -261,7 +269,7 @@ class KotlinCodeGenerator(
+     fun generateConstructor(): FunSpec {
+       val builder = FunSpec.constructorBuilder()
+       for ((name, property) in allProperties) {
+-        builder.addParameter(name, property.type.toKotlinPoetName())
++        builder.addParameter(name, property.kotlinType())
+       }
+       return builder.build()
+     }
+@@ -277,7 +285,7 @@ class KotlinCodeGenerator(
+       }
+ 
+       for ((name, property) in parameters) {
+-        val paramBuilder = ParameterSpec.builder(name, property.type.toKotlinPoetName())
++        val paramBuilder = ParameterSpec.builder(name, property.kotlinType())
+         if (!isOverride) {
+           paramBuilder.defaultValue("this.%N", name)
+         }
+@@ -331,7 +339,7 @@ class KotlinCodeGenerator(
+           .addStatement("if (this === other) return true")
+           // generating this.javaClass instead of class literal avoids a SpotBugs warning
+           .addStatement("if (this.javaClass != other?.javaClass) return false")
+-          .addStatement("other as %T", kotlinPoetClassName)
++          .addStatement("other as %T", starClassName)
+ 
+       for ((propertyName, property) in allProperties) {
+         if (property.isByteArray()) {
+@@ -389,7 +397,7 @@ class KotlinCodeGenerator(
+           "return %P",
+           CodeBlock.builder()
+             .apply {
+-              add("%L", pClass.toKotlinPoetName().simpleName)
++              add("%L", rawClassName.simpleName)
+               add("(")
+               for ((index, entry) in allProperties.entries.withIndex()) {
+                 val (propertyName, property) = entry
+@@ -422,7 +430,7 @@ class KotlinCodeGenerator(
+     }
+ 
+     fun generateProperty(propertyName: String, property: PClass.Property): PropertySpec {
+-      val typeName = property.type.toKotlinPoetName()
++      val typeName = property.kotlinType()
+       val builder = PropertySpec.builder(propertyName, typeName).initializer("%L", propertyName)
+ 
+       generateDeprecation(property.annotations) { builder.addAnnotation(it) }
+@@ -496,7 +504,7 @@ class KotlinCodeGenerator(
+     }
+ 
+     fun generateRegularClass(): TypeSpec.Builder {
+-      val builder = TypeSpec.classBuilder(kotlinPoetClassName)
++      val builder = TypeSpec.classBuilder(rawClassName)
+ 
+       if (options.generateSpringBootConfig) {
+         generateSpringBootAnnotations(builder)
+@@ -506,6 +514,9 @@ class KotlinCodeGenerator(
+       }
+ 
+       builder.primaryConstructor(generateConstructor())
++      if (pClass.hasSelfTypeParameter()) {
++        builder.addTypeVariable(pClass.selfTypeVariable())
++      }
+ 
+       val docComment = pClass.docComment
+       if (docComment != null && options.generateKdoc) {
+@@ -519,7 +530,15 @@ class KotlinCodeGenerator(
+       }
+ 
+       superclass?.let { superclass ->
+-        val superclassName = superclass.toKotlinPoetName()
++        val superclassName =
++          if (superclass.hasSelfTypeParameter()) {
++            // a non-open class passes itself, an open class passes its own type parameter
++            superclass
++              .toKotlinPoetName()
++              .parameterizedBy(
++                if (pClass.hasSelfTypeParameter()) TypeVariableName("T") else rawClassName
++              )
++          } else superclass.toKotlinPoetName()
+         builder.superclass(superclassName)
+         for (propertyName in superProperties.keys) {
+           builder.addSuperclassConstructorParameter(propertyName)
+@@ -542,7 +561,7 @@ class KotlinCodeGenerator(
+     }
+ 
+     fun generateDataClass(): TypeSpec.Builder {
+-      val builder = TypeSpec.classBuilder(kotlinPoetClassName).addModifiers(KModifier.DATA)
++      val builder = TypeSpec.classBuilder(rawClassName).addModifiers(KModifier.DATA)
+ 
+       if (options.generateSpringBootConfig) {
+         generateSpringBootAnnotations(builder)
+@@ -685,16 +704,68 @@ class KotlinCodeGenerator(
+     }
+   }
+ 
+-  private fun PType.toKotlinPoetName(): TypeName =
++  private class SelfTypeContext(val current: PClass, val owner: PClass)
++
++  private val selfTypeParameterCache = mutableMapOf<PClass, Boolean>()
++
++  private fun PType.usesSelfType(isModuleClass: Boolean): Boolean =
++    when (this) {
++      PType.THIS -> true
++      PType.MODULE -> isModuleClass
++      is PType.Nullable -> baseType.usesSelfType(isModuleClass)
++      is PType.Constrained -> baseType.usesSelfType(isModuleClass)
++      is PType.Class -> typeArguments.any { it.usesSelfType(isModuleClass) }
++      is PType.Union -> elementTypes.any { it.usesSelfType(isModuleClass) }
++      else -> false
++    }
++
++  /**
++   * Whether the generated class has a self-bounded type parameter. This is the case for open or
++   * abstract classes whose own properties, or those of a superclass, use `this` (or `module`).
++   */
++  private fun PClass.hasSelfTypeParameter(): Boolean =
++    selfTypeParameterCache.getOrPut(this) {
++      (isOpen || isAbstract) &&
++        generateSequence(this) { it.superclass }
++          .filter { !it.info.isStandardLibraryClass }
++          .any { c ->
++            c.properties.values.any { !it.isHidden && it.type.usesSelfType(this.isModuleClass) }
++          }
++    }
++
++  private fun PClass.selfTypeVariable(): TypeVariableName =
++    TypeVariableName("T", toKotlinPoetName().parameterizedBy(TypeVariableName("T")))
++
++  /** What `this` means inside the generated class: its type parameter, or the class itself. */
++  private fun PClass.thisTypeName(): TypeName =
++    if (hasSelfTypeParameter()) TypeVariableName("T") else toKotlinPoetName()
++
++  /** The type that `this` refers to inside the generated class. */
++  private fun PClass.selfTypeName(): TypeName =
++    if (hasSelfTypeParameter()) toKotlinPoetName().parameterizedBy(TypeVariableName("T"))
++    else toKotlinPoetName()
++
++  /** The type to use for this class everywhere outside its own self type. */
++  private fun PClass.usageTypeName(): TypeName =
++    if (hasSelfTypeParameter()) toKotlinPoetName().parameterizedBy(STAR) else toKotlinPoetName()
++
++  private fun PType.toKotlinPoetName(ctx: SelfTypeContext? = null): TypeName =
+     when (this) {
+       PType.UNKNOWN -> ANY_NULL
+       PType.NOTHING -> NOTHING
+-      PType.MODULE,
+-      PType.THIS ->
+-        // TODO: support self types: `class Foo<T extends Foo<T>>`
+-        throw KotlinCodeGeneratorException(
+-          "Pkl `${this}` types are not supported by the Kotlin code generator."
+-        )
++      PType.THIS -> (ctx ?: throw AssertionError("`this` type outside of class")).current.thisTypeName()
++      PType.MODULE -> {
++        val context = ctx ?: throw AssertionError("`module` type outside of class")
++        val module = context.owner.moduleClass
++        if (
++          context.current.isModuleClass &&
++            (context.current == module || context.current.isSubclassOf(module))
++        ) {
++          context.current.thisTypeName()
++        } else {
++          module.usageTypeName()
++        }
++      }
+       is PType.StringLiteral -> STRING
+       is PType.Class -> {
+         // if in doubt, spell it out
+@@ -713,27 +784,27 @@ class KotlinCodeGenerator(
+           PClassInfo.Bytes -> BYTE_ARRAY
+           PClassInfo.Pair ->
+             KOTLIN_PAIR.parameterizedBy(
+-              if (typeArguments.isEmpty()) ANY_NULL else typeArguments[0].toKotlinPoetName(),
+-              if (typeArguments.isEmpty()) ANY_NULL else typeArguments[1].toKotlinPoetName(),
++              if (typeArguments.isEmpty()) ANY_NULL else typeArguments[0].toKotlinPoetName(ctx),
++              if (typeArguments.isEmpty()) ANY_NULL else typeArguments[1].toKotlinPoetName(ctx),
+             )
+           PClassInfo.Collection ->
+             COLLECTION.parameterizedBy(
+-              if (typeArguments.isEmpty()) ANY_NULL else typeArguments[0].toKotlinPoetName()
++              if (typeArguments.isEmpty()) ANY_NULL else typeArguments[0].toKotlinPoetName(ctx)
+             )
+           PClassInfo.List,
+           PClassInfo.Listing ->
+             LIST.parameterizedBy(
+-              if (typeArguments.isEmpty()) ANY_NULL else typeArguments[0].toKotlinPoetName()
++              if (typeArguments.isEmpty()) ANY_NULL else typeArguments[0].toKotlinPoetName(ctx)
+             )
+           PClassInfo.Set ->
+             SET.parameterizedBy(
+-              if (typeArguments.isEmpty()) ANY_NULL else typeArguments[0].toKotlinPoetName()
++              if (typeArguments.isEmpty()) ANY_NULL else typeArguments[0].toKotlinPoetName(ctx)
+             )
+           PClassInfo.Map,
+           PClassInfo.Mapping ->
+             MAP.parameterizedBy(
+-              if (typeArguments.isEmpty()) ANY_NULL else typeArguments[0].toKotlinPoetName(),
+-              if (typeArguments.isEmpty()) ANY_NULL else typeArguments[1].toKotlinPoetName(),
++              if (typeArguments.isEmpty()) ANY_NULL else typeArguments[0].toKotlinPoetName(ctx),
++              if (typeArguments.isEmpty()) ANY_NULL else typeArguments[1].toKotlinPoetName(ctx),
+             )
+           PClassInfo.Module -> PMODULE
+           PClassInfo.Class -> PCLASS
+@@ -742,7 +813,7 @@ class KotlinCodeGenerator(
+           PClassInfo.Url -> URI
+           else ->
+             when {
+-              !classInfo.isStandardLibraryClass -> pClass.toKotlinPoetName()
++              !classInfo.isStandardLibraryClass -> pClass.usageTypeName()
+               else ->
+                 throw KotlinCodeGeneratorException(
+                   "Standard library class `${pClass.qualifiedName}` is not supported by Kotlin code generator. " +
+@@ -751,8 +822,8 @@ class KotlinCodeGenerator(
+             }
+         }
+       }
+-      is PType.Nullable -> baseType.toKotlinPoetName().copy(nullable = true)
+-      is PType.Constrained -> baseType.toKotlinPoetName()
++      is PType.Nullable -> baseType.toKotlinPoetName(ctx).copy(nullable = true)
++      is PType.Constrained -> baseType.toKotlinPoetName(ctx)
+       is PType.Alias ->
+         when (typeAlias.qualifiedName) {
+           "pkl.base#NonNull" -> ANY
+@@ -784,7 +855,7 @@ class KotlinCodeGenerator(
+                 val typeArgs = Array(typeAlias.typeParameters.size) { ANY_NULL }
+                 className.parameterizedBy(*typeArgs)
+               }
+-              else -> className.parameterizedBy(*typeArguments.toKotlinPoet())
++              else -> className.parameterizedBy(*typeArguments.toKotlinPoet(ctx))
+             }
+           }
+         }
+@@ -804,8 +875,8 @@ class KotlinCodeGenerator(
+       else -> throw AssertionError("Encountered unexpected PType subclass: $this")
+     }
+ 
+-  private fun List<PType>.toKotlinPoet(): Array<TypeName> =
+-    map { it.toKotlinPoetName() }.toTypedArray()
++  private fun List<PType>.toKotlinPoet(ctx: SelfTypeContext? = null): Array<TypeName> =
++    map { it.toKotlinPoetName(ctx) }.toTypedArray()
+ 
+   private val nameMapper = NameMapper(options.renames)
+ }
+diff --git a/pkl-codegen-kotlin/src/test/kotlin/org/pkl/codegen/kotlin/KotlinCodeGeneratorTest.kt b/pkl-codegen-kotlin/src/test/kotlin/org/pkl/codegen/kotlin/KotlinCodeGeneratorTest.kt
+index 755cc317..9bb2174f 100644
+--- a/pkl-codegen-kotlin/src/test/kotlin/org/pkl/codegen/kotlin/KotlinCodeGeneratorTest.kt
++++ b/pkl-codegen-kotlin/src/test/kotlin/org/pkl/codegen/kotlin/KotlinCodeGeneratorTest.kt
+@@ -2205,6 +2205,47 @@ class KotlinCodeGeneratorTest {
+     assertThat(kotlinCode).compilesSuccessfully().contains("*&#47;")
+   }
+ 
++  @Test
++  fun `self types`() {
++    val code =
++      generateKotlinCode(
++        """
++        module my.mod
++
++        abstract class Base {
++          id: String
++          parent: this?
++        }
++
++        open class Node extends Base {
++          children: List<this>
++          byName: Mapping<String, this>
++        }
++
++        class Leaf extends Node {
++          weight: Int
++        }
++
++        open class Plain {
++          name: String
++        }
++
++        anyNode: Node
++        nodes: List<Node>
++        self: module?
++
++        """
++          .trimIndent()
++      )
++
++    assertThat(code)
++      .contains("abstract class Base<T : Base<T>>")
++      .contains("open class Node<T : Node<T>>")
++      .contains("class Leaf")
++      .contains("Node<*>")
++      .compilesSuccessfully()
++  }
++
+   private fun Map<String, String>.validateContents(
+     @Suppress("RemoveRedundantQualifierName") vararg assertions: kotlin.Pair<String, List<String>>
+   ) {
+diff --git a/pkl-config-java/src/test/java/org/pkl/config/java/mapper/PObjectToDataObjectSelfTypeTest.java b/pkl-config-java/src/test/java/org/pkl/config/java/mapper/PObjectToDataObjectSelfTypeTest.java
+new file mode 100644
+index 00000000..c031d0b0
+--- /dev/null
++++ b/pkl-config-java/src/test/java/org/pkl/config/java/mapper/PObjectToDataObjectSelfTypeTest.java
+@@ -0,0 +1,41 @@
++/*
++ * Copyright © 2026 Apple Inc. and the Pkl project authors. All rights reserved.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     https://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.pkl.config.java.mapper;
++
++import static org.assertj.core.api.Assertions.assertThat;
++
++import com.example.SelfType;
++import org.junit.jupiter.api.Test;
++import org.pkl.config.java.ConfigEvaluator;
++import org.pkl.core.ModuleSource;
++
++class PObjectToDataObjectSelfTypeTest {
++  @Test
++  void selfTypes() {
++    try (var evaluator = ConfigEvaluator.preconfigured()) {
++      var result =
++          evaluator.evaluate(ModuleSource.modulePath("/codegenPkl/SelfType.pkl")).as(SelfType.class);
++      assertThat(result.anyNode.id).isEqualTo("root");
++      assertThat(result.anyNode.parent).isNull();
++      assertThat(result.anyNode.children).hasSize(1);
++      assertThat(result.anyNode.children.get(0).id).isEqualTo("child");
++      assertThat(result.leaf.weight).isEqualTo(3);
++      assertThat(result.leaf.children).isEmpty();
++      assertThat(result.nodeOfLeaf).isInstanceOf(SelfType.Leaf.class);
++      assertThat(result.self).isNull();
++    }
++  }
++}
+diff --git a/pkl-config-java/src/test/resources/codegenPkl/SelfType.pkl b/pkl-config-java/src/test/resources/codegenPkl/SelfType.pkl
+new file mode 100644
+index 00000000..25c8599f
+--- /dev/null
++++ b/pkl-config-java/src/test/resources/codegenPkl/SelfType.pkl
+@@ -0,0 +1,40 @@
++module com.example.SelfType
++
++abstract class Base {
++  id: String
++  parent: this?
++}
++
++open class Node extends Base {
++  children: List<this>
++}
++
++class Leaf extends Node {
++  weight: Int
++}
++
++class Plain {
++  name: String
++}
++
++anyNode: Node = new Node {
++  id = "root"
++  parent = null
++  children = List(new Node { id = "child"; parent = null; children = List() })
++}
++
++leaf: Leaf = new Leaf {
++  id = "leaf"
++  parent = null
++  children = List()
++  weight = 3
++}
++
++nodeOfLeaf: Node = new Leaf {
++  id = "l2"
++  parent = null
++  children = List()
++  weight = 4
++}
++
++self: module?

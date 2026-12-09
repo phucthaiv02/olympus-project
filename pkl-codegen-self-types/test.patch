@@ -1,0 +1,862 @@
+diff --git a/pkl-codegen-java/src/test/kotlin/org/pkl/codegen/java/JavaSelfTypes3b8e41Test.kt b/pkl-codegen-java/src/test/kotlin/org/pkl/codegen/java/JavaSelfTypes3b8e41Test.kt
+new file mode 100644
+index 00000000..dd5f2233
+--- /dev/null
++++ b/pkl-codegen-java/src/test/kotlin/org/pkl/codegen/java/JavaSelfTypes3b8e41Test.kt
+@@ -0,0 +1,424 @@
++/*
++ * Copyright © 2026 Apple Inc. and the Pkl project authors. All rights reserved.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     https://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.pkl.codegen.java
++
++import java.lang.reflect.ParameterizedType
++import java.lang.reflect.Type
++import java.lang.reflect.TypeVariable
++import java.lang.reflect.WildcardType
++import java.nio.file.Path
++import org.assertj.core.api.Assertions.assertThat
++import org.junit.jupiter.api.Test
++import org.junit.jupiter.api.io.TempDir
++import org.pkl.config.java.mapper.ValueMapperBuilder
++import org.pkl.core.Evaluator
++import org.pkl.core.ModuleSource.path
++import org.pkl.core.PModule
++
++class JavaSelfTypes3b8e41Test {
++  companion object {
++    private val people =
++      """
++      module my.people
++
++      class Person {
++        name: String
++        friend: this?
++        friends: List<this>
++        byName: Mapping<String, this>
++      }
++
++      leader: Person = new Person {
++        name = "ada"
++        friend = new Person { name = "bob" }
++        friends = List(new Person { name = "cy" }, new Person { name = "di" })
++        byName { ["eve"] = new Person { name = "eve" } }
++      }
++      me: module?
++      others: List<module>
++      """
++        .trimIndent()
++
++    private val nodes =
++      """
++      module my.nodes
++
++      abstract class Base {
++        id: String
++        parent: this?
++      }
++
++      open class Node extends Base {
++        children: List<this>
++      }
++
++      class Leaf extends Node {
++        weight: Int
++      }
++
++      class Plain extends Base {}
++
++      open class Unrelated {
++        name: String
++        other: Unrelated?
++      }
++
++      root: Leaf = new Leaf {
++        id = "r"
++        weight = 1
++        parent = new Leaf { id = "p"; weight = 2 }
++        children = List(new Leaf { id = "c"; weight = 3 })
++      }
++      anyNode: Node = new Node {
++        id = "n"
++        parent = new Node { id = "m" }
++        children = List(new Node { id = "k" })
++      }
++      maybeBase: Base?
++      nodes: List<Node> = List(new Node { id = "x" })
++      nodesByName: Mapping<String, Node>
++      unrelated: Unrelated = new Unrelated { name = "u" }
++      """
++        .trimIndent()
++
++    private val baseModule =
++      """
++      open module my.base
++
++      name: String
++      parent: module?
++      family: List<module>
++      """
++        .trimIndent()
++
++    private val derivedModule =
++      """
++      module my.derived
++
++      extends "base.pkl"
++
++      name = "d"
++      age: Int = 3
++      """
++        .trimIndent()
++
++    private val userModule =
++      """
++      module my.user
++
++      import "base.pkl"
++
++      someBase: base?
++      """
++        .trimIndent()
++  }
++
++  @TempDir lateinit var tempDir: Path
++
++  private fun writeModules(vararg modules: kotlin.Pair<String, String>) {
++    for ((name, text) in modules) {
++      PklModule(name, text).writeToDisk(tempDir.resolve("$name.pkl"))
++    }
++  }
++
++  private fun compile(
++    vararg modules: kotlin.Pair<String, String>,
++    options: JavaCodeGeneratorOptions = JavaCodeGeneratorOptions(),
++  ): Map<String, Class<*>> {
++    writeModules(*modules)
++    val sources =
++      Evaluator.preconfigured().use { evaluator ->
++        modules.fold(mapOf<String, String>()) { acc, (name, _) ->
++          val schema = evaluator.evaluateSchema(path(tempDir.resolve("$name.pkl")))
++          acc + JavaCodeGenerator(schema, options).output
++        }
++      }
++    return InMemoryJavaCompiler.compile(sources)
++  }
++
++  private fun evaluate(name: String): PModule =
++    Evaluator.preconfigured().use { it.evaluate(path(tempDir.resolve("$name.pkl"))) }
++
++  private fun decode(module: PModule, clazz: Class<*>): Any =
++    ValueMapperBuilder.preconfigured().build().map(module, clazz)
++
++  /** Decodes a single module property into the type of the corresponding field. */
++  private fun decodeProperty(module: PModule, moduleClass: Class<*>, property: String): Any? =
++    ValueMapperBuilder.preconfigured()
++      .build()
++      .map(module.getProperty(property), moduleClass.getField(property).genericType)
++
++  private fun Any.read(property: String): Any? = javaClass.getField(property).get(this)
++
++  /** Asserts that [clazz] declares a single type parameter `T` bounded by `clazz<T>`. */
++  private fun assertSelfTypeParameter(clazz: Class<*>): TypeVariable<*> {
++    assertThat(clazz.typeParameters).describedAs("type parameters of $clazz").hasSize(1)
++    val typeVariable = clazz.typeParameters[0]
++    assertThat(typeVariable.bounds).hasSize(1)
++    assertParameterized(typeVariable.bounds[0], clazz, typeVariable)
++    return typeVariable
++  }
++
++  private fun assertParameterized(type: Type, rawType: Class<*>, vararg typeArguments: Type) {
++    assertThat(type).describedAs("$type").isInstanceOf(ParameterizedType::class.java)
++    type as ParameterizedType
++    assertThat(type.rawType).isEqualTo(rawType)
++    assertThat(type.actualTypeArguments).containsExactly(*typeArguments)
++  }
++
++  /** Asserts that [type] is `rawType<?>`. */
++  private fun assertWildcard(type: Type, rawType: Class<*>) {
++    assertThat(type).describedAs("$type").isInstanceOf(ParameterizedType::class.java)
++    type as ParameterizedType
++    assertThat(type.rawType).isEqualTo(rawType)
++    assertThat(type.actualTypeArguments).hasSize(1)
++    val argument = type.actualTypeArguments[0]
++    assertThat(argument).describedAs("$argument").isInstanceOf(WildcardType::class.java)
++    argument as WildcardType
++    assertThat(argument.lowerBounds).isEmpty()
++    assertThat(argument.upperBounds).containsExactly(Any::class.java)
++  }
++
++  /** Returns the `index`th type argument of [type], looking through `? extends X` wildcards. */
++  private fun typeArgument(type: Type, rawType: Class<*>, index: Int): Type {
++    assertThat(type).describedAs("$type").isInstanceOf(ParameterizedType::class.java)
++    type as ParameterizedType
++    assertThat(type.rawType).isEqualTo(rawType)
++    val argument = type.actualTypeArguments[index]
++    if (argument is WildcardType && argument.lowerBounds.isEmpty()) {
++      assertThat(argument.upperBounds).hasSize(1)
++      return argument.upperBounds[0]
++    }
++    return argument
++  }
++
++  private fun Class<*>.fieldType(name: String): Type = getField(name).genericType
++
++  private fun Class<*>.constructorParameterTypes(): List<Type> {
++    assertThat(constructors).hasSize(1)
++    return constructors[0].genericParameterTypes.toList()
++  }
++
++  @Test
++  fun `this type in a final class is the class itself`() {
++    val classes = compile("people" to people)
++    val person = classes.getValue("my.People\$Person")
++
++    assertThat(person.typeParameters).isEmpty()
++    assertThat(person.fieldType("friend")).isEqualTo(person)
++    assertThat(typeArgument(person.fieldType("friends"), List::class.java, 0)).isEqualTo(person)
++    assertThat(typeArgument(person.fieldType("byName"), Map::class.java, 0))
++      .isEqualTo(String::class.java)
++    assertThat(typeArgument(person.fieldType("byName"), Map::class.java, 1)).isEqualTo(person)
++    assertThat(person.constructorParameterTypes())
++      .containsExactly(
++        String::class.java,
++        person,
++        person.fieldType("friends"),
++        person.fieldType("byName"),
++      )
++    assertThat(person.getMethod("withFriend", person).returnType).isEqualTo(person)
++  }
++
++  @Test
++  fun `module type in a final module is the module class itself`() {
++    val classes = compile("people" to people)
++    val module = classes.getValue("my.People")
++
++    assertThat(module.typeParameters).isEmpty()
++    assertThat(module.fieldType("me")).isEqualTo(module)
++    assertThat(typeArgument(module.fieldType("others"), List::class.java, 0)).isEqualTo(module)
++  }
++
++  @Test
++  fun `open and abstract classes using this get a self type parameter`() {
++    val classes = compile("nodes" to nodes)
++    val base = classes.getValue("my.Nodes\$Base")
++    val node = classes.getValue("my.Nodes\$Node")
++
++    val baseSelf = assertSelfTypeParameter(base)
++    assertThat(base.fieldType("parent")).isEqualTo(baseSelf)
++
++    val nodeSelf = assertSelfTypeParameter(node)
++    assertThat(typeArgument(node.fieldType("children"), List::class.java, 0)).isEqualTo(nodeSelf)
++  }
++
++  @Test
++  fun `open subclass forwards its own type parameter to its superclass`() {
++    val classes = compile("nodes" to nodes)
++    val base = classes.getValue("my.Nodes\$Base")
++    val node = classes.getValue("my.Nodes\$Node")
++
++    val nodeSelf = assertSelfTypeParameter(node)
++    assertParameterized(node.genericSuperclass, base, nodeSelf)
++    assertThat(node.constructorParameterTypes()[1]).isEqualTo(nodeSelf)
++  }
++
++  @Test
++  fun `final subclass binds the self type parameter to itself`() {
++    val classes = compile("nodes" to nodes)
++    val base = classes.getValue("my.Nodes\$Base")
++    val node = classes.getValue("my.Nodes\$Node")
++    val leaf = classes.getValue("my.Nodes\$Leaf")
++    val plain = classes.getValue("my.Nodes\$Plain")
++
++    assertThat(leaf.typeParameters).isEmpty()
++    assertParameterized(leaf.genericSuperclass, node, leaf)
++    val leafParams = leaf.constructorParameterTypes()
++    assertThat(leafParams).hasSize(4)
++    assertThat(leafParams[0]).isEqualTo(String::class.java)
++    assertThat(leafParams[1]).isEqualTo(leaf)
++    assertThat(typeArgument(leafParams[2], List::class.java, 0)).isEqualTo(leaf)
++    assertThat(leafParams[3]).isEqualTo(Long::class.javaPrimitiveType)
++    assertThat(leaf.getMethod("withParent", leaf).returnType).isEqualTo(leaf)
++
++    assertThat(plain.typeParameters).isEmpty()
++    assertParameterized(plain.genericSuperclass, base, plain)
++    assertThat(plain.constructorParameterTypes()).containsExactly(String::class.java, plain)
++  }
++
++  @Test
++  fun `classes that do not use this have no type parameter`() {
++    val classes = compile("nodes" to nodes)
++    val unrelated = classes.getValue("my.Nodes\$Unrelated")
++
++    assertThat(unrelated.typeParameters).isEmpty()
++    assertThat(unrelated.fieldType("other")).isEqualTo(unrelated)
++    assertThat(classes.getValue("my.Nodes").fieldType("unrelated")).isEqualTo(unrelated)
++  }
++
++  @Test
++  fun `other references to a class with a self type parameter use a wildcard`() {
++    val classes = compile("nodes" to nodes)
++    val module = classes.getValue("my.Nodes")
++    val base = classes.getValue("my.Nodes\$Base")
++    val node = classes.getValue("my.Nodes\$Node")
++    val leaf = classes.getValue("my.Nodes\$Leaf")
++
++    assertWildcard(module.fieldType("anyNode"), node)
++    assertWildcard(module.fieldType("maybeBase"), base)
++    assertWildcard(typeArgument(module.fieldType("nodes"), List::class.java, 0), node)
++    assertWildcard(typeArgument(module.fieldType("nodesByName"), Map::class.java, 1), node)
++    assertThat(module.fieldType("root")).isEqualTo(leaf)
++  }
++
++  @Test
++  fun `open module using module type gets a self type parameter`() {
++    val classes =
++      compile("base" to baseModule, "derived" to derivedModule, "user" to userModule)
++    val base = classes.getValue("my.Base")
++    val derived = classes.getValue("my.Derived")
++    val user = classes.getValue("my.User")
++
++    val baseSelf = assertSelfTypeParameter(base)
++    assertThat(base.fieldType("parent")).isEqualTo(baseSelf)
++    assertThat(typeArgument(base.fieldType("family"), List::class.java, 0)).isEqualTo(baseSelf)
++
++    assertThat(derived.typeParameters).isEmpty()
++    assertParameterized(derived.genericSuperclass, base, derived)
++    val derivedParams = derived.constructorParameterTypes()
++    assertThat(derivedParams).hasSize(4)
++    assertThat(derivedParams[1]).isEqualTo(derived)
++    assertThat(typeArgument(derivedParams[2], List::class.java, 0)).isEqualTo(derived)
++
++    assertWildcard(user.fieldType("someBase"), base)
++  }
++
++  @Test
++  fun `generated getters use the self type`() {
++    val classes =
++      compile("nodes" to nodes, options = JavaCodeGeneratorOptions(generateGetters = true))
++    val base = classes.getValue("my.Nodes\$Base")
++    val node = classes.getValue("my.Nodes\$Node")
++    val leaf = classes.getValue("my.Nodes\$Leaf")
++
++    val baseSelf = assertSelfTypeParameter(base)
++    assertThat(base.getMethod("getParent").genericReturnType).isEqualTo(baseSelf)
++    val nodeSelf = assertSelfTypeParameter(node)
++    assertThat(typeArgument(node.getMethod("getChildren").genericReturnType, List::class.java, 0))
++      .isEqualTo(nodeSelf)
++    assertThat(leaf.getMethod("withChildren", List::class.java).returnType).isEqualTo(leaf)
++  }
++
++  @Test
++  fun `decode values of a final class`() {
++    val classes = compile("people" to people)
++    val person = classes.getValue("my.People\$Person")
++    val module = decode(evaluate("people"), classes.getValue("my.People"))
++
++    val leader = module.read("leader")!!
++    assertThat(leader).isInstanceOf(person)
++    assertThat(leader.read("name")).isEqualTo("ada")
++    val friend = leader.read("friend")!!
++    assertThat(friend).isInstanceOf(person)
++    assertThat(friend.read("name")).isEqualTo("bob")
++    assertThat(friend.read("friend")).isNull()
++    val friends = leader.read("friends") as List<*>
++    assertThat(friends).hasSize(2).allSatisfy { assertThat(it).isInstanceOf(person) }
++    assertThat(friends.map { it!!.read("name") }).containsExactly("cy", "di")
++    val byName = leader.read("byName") as Map<*, *>
++    assertThat(byName.keys).containsExactly("eve")
++    assertThat(byName["eve"]).isInstanceOf(person)
++    assertThat(byName["eve"]!!.read("name")).isEqualTo("eve")
++    assertThat(module.read("me")).isNull()
++    assertThat(module.read("others") as List<*>).isEmpty()
++  }
++
++  @Test
++  fun `decode values of a final subclass`() {
++    val classes = compile("nodes" to nodes)
++    val leaf = classes.getValue("my.Nodes\$Leaf")
++    val root = decodeProperty(evaluate("nodes"), classes.getValue("my.Nodes"), "root")!!
++
++    assertThat(root).isInstanceOf(leaf)
++    assertThat(root.read("id")).isEqualTo("r")
++    assertThat(root.read("weight")).isEqualTo(1L)
++    val parent = root.read("parent")!!
++    assertThat(parent).isInstanceOf(leaf)
++    assertThat(parent.read("id")).isEqualTo("p")
++    assertThat(parent.read("weight")).isEqualTo(2L)
++    val children = root.read("children") as List<*>
++    assertThat(children).hasSize(1)
++    assertThat(children[0]).isInstanceOf(leaf)
++    assertThat(children[0]!!.read("weight")).isEqualTo(3L)
++  }
++
++  @Test
++  fun `decode values held by properties typed with a self-typed class`() {
++    val classes = compile("nodes" to nodes)
++    val node = classes.getValue("my.Nodes\$Node")
++    val module = decode(evaluate("nodes"), classes.getValue("my.Nodes"))
++
++    val anyNode = module.read("anyNode")!!
++    assertThat(anyNode).isInstanceOf(node)
++    assertThat(anyNode.read("id")).isEqualTo("n")
++    val parent = anyNode.read("parent")!!
++    assertThat(parent).isInstanceOf(node)
++    assertThat(parent.read("id")).isEqualTo("m")
++    assertThat(parent.read("parent")).isNull()
++    val children = anyNode.read("children") as List<*>
++    assertThat(children).hasSize(1)
++    assertThat(children[0]).isInstanceOf(node)
++    assertThat(children[0]!!.read("id")).isEqualTo("k")
++
++    val nodeList = module.read("nodes") as List<*>
++    assertThat(nodeList).hasSize(1)
++    assertThat(nodeList[0]).isInstanceOf(node)
++    assertThat(nodeList[0]!!.read("id")).isEqualTo("x")
++    assertThat(module.read("maybeBase")).isNull()
++    assertThat(module.read("nodesByName") as Map<*, *>).isEmpty()
++  }
++}
+diff --git a/pkl-codegen-kotlin/src/test/kotlin/org/pkl/codegen/kotlin/KotlinSelfTypes3b8e41Test.kt b/pkl-codegen-kotlin/src/test/kotlin/org/pkl/codegen/kotlin/KotlinSelfTypes3b8e41Test.kt
+new file mode 100644
+index 00000000..d4deb93c
+--- /dev/null
++++ b/pkl-codegen-kotlin/src/test/kotlin/org/pkl/codegen/kotlin/KotlinSelfTypes3b8e41Test.kt
+@@ -0,0 +1,319 @@
++/*
++ * Copyright © 2026 Apple Inc. and the Pkl project authors. All rights reserved.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     https://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.pkl.codegen.kotlin
++
++import java.nio.file.Path
++import kotlin.reflect.KClass
++import kotlin.reflect.KType
++import kotlin.reflect.KTypeParameter
++import kotlin.reflect.KTypeProjection
++import kotlin.reflect.full.memberFunctions
++import kotlin.reflect.full.memberProperties
++import kotlin.reflect.full.primaryConstructor
++import kotlin.reflect.full.superclasses
++import org.assertj.core.api.Assertions.assertThat
++import org.junit.jupiter.api.Test
++import org.junit.jupiter.api.io.TempDir
++import org.pkl.core.Evaluator
++import org.pkl.core.ModuleSource
++
++class KotlinSelfTypes3b8e41Test {
++  companion object {
++    private val people =
++      """
++      module my.people
++
++      class Person {
++        name: String
++        friend: this?
++        friends: List<this>
++        byName: Mapping<String, this>
++      }
++
++      leader: Person = new Person {
++        name = "ada"
++        friend = new Person { name = "bob" }
++        friends = List(new Person { name = "cy" }, new Person { name = "di" })
++        byName { ["eve"] = new Person { name = "eve" } }
++      }
++      me: module?
++      others: List<module>
++      """
++        .trimIndent()
++
++    private val nodes =
++      """
++      module my.nodes
++
++      abstract class Base {
++        id: String
++        parent: this?
++      }
++
++      open class Node extends Base {
++        children: List<this>
++      }
++
++      class Leaf extends Node {
++        weight: Int
++      }
++
++      class Plain extends Base {}
++
++      open class Unrelated {
++        name: String
++        other: Unrelated?
++      }
++
++      root: Leaf = new Leaf {
++        id = "r"
++        weight = 1
++        parent = new Leaf { id = "p"; weight = 2 }
++        children = List(new Leaf { id = "c"; weight = 3 })
++      }
++      anyNode: Node = new Node {
++        id = "n"
++        parent = new Node { id = "m" }
++        children = List(new Node { id = "k" })
++      }
++      maybeBase: Base?
++      nodes: List<Node> = List(new Node { id = "x" })
++      nodesByName: Mapping<String, Node>
++      unrelated: Unrelated = new Unrelated { name = "u" }
++      """
++        .trimIndent()
++
++    private val baseModule =
++      """
++      open module my.base
++
++      name: String
++      parent: module?
++      family: List<module>
++      """
++        .trimIndent()
++
++    private val derivedModule =
++      """
++      module my.derived
++
++      extends "base.pkl"
++
++      name = "d"
++      age: Int = 3
++      """
++        .trimIndent()
++
++    private val userModule =
++      """
++      module my.user
++
++      import "base.pkl"
++
++      someBase: base?
++      """
++        .trimIndent()
++  }
++
++  @TempDir lateinit var tempDir: Path
++
++  private fun compile(vararg modules: kotlin.Pair<String, String>): Map<String, KClass<*>> {
++    for ((name, text) in modules) {
++      PklModule(name, text).writeToDisk(tempDir.resolve("$name.pkl"))
++    }
++    val sources =
++      Evaluator.preconfigured().use { evaluator ->
++        modules.associate { (name, _) ->
++          val schema = evaluator.evaluateSchema(ModuleSource.path(tempDir.resolve("$name.pkl")))
++          "my/$name.kt" to KotlinCodeGenerator(schema, KotlinCodeGeneratorOptions()).kotlinFile
++        }
++      }
++    return InMemoryKotlinCompiler.compile(sources)
++  }
++
++  private fun KClass<*>.propertyType(name: String): KType =
++    memberProperties.single { it.name == name }.returnType
++
++  private fun KClass<*>.constructorParameterTypes(): List<KType> =
++    primaryConstructor!!.parameters.map { it.type }
++
++  private fun KClass<*>.superclassType(): KType =
++    supertypes.single { (it.classifier as KClass<*>).java.isInterface.not() }
++
++  /** Asserts that [clazz] declares a single type parameter `T` bounded by `clazz<T>`. */
++  private fun assertSelfTypeParameter(clazz: KClass<*>): KTypeParameter {
++    assertThat(clazz.typeParameters).describedAs("type parameters of $clazz").hasSize(1)
++    val typeParameter = clazz.typeParameters[0]
++    assertThat(typeParameter.upperBounds).hasSize(1)
++    val bound = typeParameter.upperBounds[0]
++    assertThat(bound.classifier).isEqualTo(clazz)
++    assertThat(bound.isMarkedNullable).isFalse()
++    assertThat(bound.arguments).hasSize(1)
++    assertThat(bound.arguments[0].type!!.classifier).isEqualTo(typeParameter)
++    return typeParameter
++  }
++
++  private fun assertType(type: KType, classifier: Any, nullable: Boolean = false) {
++    assertThat(type.classifier).describedAs("$type").isEqualTo(classifier)
++    assertThat(type.isMarkedNullable).describedAs("$type nullability").isEqualTo(nullable)
++  }
++
++  /** Asserts that [type] is `classifier<*>`. */
++  private fun assertStar(type: KType, classifier: KClass<*>, nullable: Boolean = false) {
++    assertType(type, classifier, nullable)
++    assertThat(type.arguments).describedAs("$type").containsExactly(KTypeProjection.STAR)
++  }
++
++  private fun typeArgument(type: KType, classifier: KClass<*>, index: Int): KType {
++    assertThat(type.classifier).describedAs("$type").isEqualTo(classifier)
++    return type.arguments[index].type!!
++  }
++
++  @Test
++  fun `this type in a final class is the class itself`() {
++    val classes = compile("people" to people)
++    val person = classes.getValue("Person")
++
++    assertThat(person.typeParameters).isEmpty()
++    assertType(person.propertyType("friend"), person, nullable = true)
++    assertType(typeArgument(person.propertyType("friends"), List::class, 0), person)
++    assertType(typeArgument(person.propertyType("byName"), Map::class, 0), String::class)
++    assertType(typeArgument(person.propertyType("byName"), Map::class, 1), person)
++    val params = person.constructorParameterTypes()
++    assertThat(params).hasSize(4)
++    assertType(params[1], person, nullable = true)
++    assertType(typeArgument(params[2], List::class, 0), person)
++  }
++
++  @Test
++  fun `module type in a final module is the module class itself`() {
++    val classes = compile("people" to people)
++    val module = classes.getValue("People")
++
++    assertThat(module.typeParameters).isEmpty()
++    assertType(module.propertyType("me"), module, nullable = true)
++    assertType(typeArgument(module.propertyType("others"), List::class, 0), module)
++  }
++
++  @Test
++  fun `open and abstract classes using this get a self type parameter`() {
++    val classes = compile("nodes" to nodes)
++    val node = classes.getValue("Node")
++    val base = node.superclasses.single { !it.java.isInterface }
++
++    val baseSelf = assertSelfTypeParameter(base)
++    assertType(base.propertyType("parent"), baseSelf, nullable = true)
++
++    val nodeSelf = assertSelfTypeParameter(node)
++    assertType(typeArgument(node.propertyType("children"), List::class, 0), nodeSelf)
++  }
++
++  @Test
++  fun `open subclass forwards its own type parameter to its superclass`() {
++    val classes = compile("nodes" to nodes)
++    val node = classes.getValue("Node")
++    val nodeSelf = assertSelfTypeParameter(node)
++
++    val superclass = node.superclassType()
++    assertThat((superclass.classifier as KClass<*>).simpleName).isEqualTo("Base")
++    assertThat(superclass.arguments).hasSize(1)
++    assertType(superclass.arguments[0].type!!, nodeSelf)
++    assertType(node.constructorParameterTypes()[1], nodeSelf, nullable = true)
++  }
++
++  @Test
++  fun `final subclass binds the self type parameter to itself`() {
++    val classes = compile("nodes" to nodes)
++    val node = classes.getValue("Node")
++    val leaf = classes.getValue("Leaf")
++    val plain = classes.getValue("Plain")
++
++    assertThat(leaf.typeParameters).isEmpty()
++    val leafSuper = leaf.superclassType()
++    assertThat(leafSuper.classifier).isEqualTo(node)
++    assertThat(leafSuper.arguments).hasSize(1)
++    assertType(leafSuper.arguments[0].type!!, leaf)
++    val params = leaf.constructorParameterTypes()
++    assertThat(params).hasSize(4)
++    assertType(params[1], leaf, nullable = true)
++    assertType(typeArgument(params[2], List::class, 0), leaf)
++    assertType(leaf.propertyType("parent"), leaf, nullable = true)
++
++    val copies = leaf.memberFunctions.filter { it.name == "copy" }
++    assertThat(copies).isNotEmpty()
++    for (copy in copies) {
++      assertType(copy.returnType, leaf)
++    }
++    val inheritedCopy = copies.single { it.parameters.size == 4 }
++    assertType(inheritedCopy.parameters[2].type, leaf, nullable = true)
++
++    assertThat(plain.typeParameters).isEmpty()
++    val plainSuper = plain.superclassType()
++    assertThat((plainSuper.classifier as KClass<*>).simpleName).isEqualTo("Base")
++    assertType(plainSuper.arguments[0].type!!, plain)
++    assertType(plain.constructorParameterTypes()[1], plain, nullable = true)
++  }
++
++  @Test
++  fun `classes that do not use this have no type parameter`() {
++    val classes = compile("nodes" to nodes)
++    val unrelated = classes.getValue("Unrelated")
++
++    assertThat(unrelated.typeParameters).isEmpty()
++    assertType(unrelated.propertyType("other"), unrelated, nullable = true)
++    assertThat(unrelated.propertyType("other").arguments).isEmpty()
++    assertType(classes.getValue("Nodes").propertyType("unrelated"), unrelated)
++  }
++
++  @Test
++  fun `other references to a class with a self type parameter use a star projection`() {
++    val classes = compile("nodes" to nodes)
++    val module = classes.getValue("Nodes")
++    val node = classes.getValue("Node")
++    val base = node.superclasses.single { !it.java.isInterface }
++    val leaf = classes.getValue("Leaf")
++
++    assertStar(module.propertyType("anyNode"), node)
++    assertStar(module.propertyType("maybeBase"), base, nullable = true)
++    assertStar(typeArgument(module.propertyType("nodes"), List::class, 0), node)
++    assertStar(typeArgument(module.propertyType("nodesByName"), Map::class, 1), node)
++    assertType(module.propertyType("root"), leaf)
++  }
++
++  @Test
++  fun `open module using module type gets a self type parameter`() {
++    val classes =
++      compile("base" to baseModule, "derived" to derivedModule, "user" to userModule)
++    val base = classes.getValue("Base")
++    val derived = classes.getValue("Derived")
++    val user = classes.getValue("User")
++
++    val baseSelf = assertSelfTypeParameter(base)
++    assertType(base.propertyType("parent"), baseSelf, nullable = true)
++    assertType(typeArgument(base.propertyType("family"), List::class, 0), baseSelf)
++
++    assertThat(derived.typeParameters).isEmpty()
++    val derivedSuper = derived.superclassType()
++    assertThat(derivedSuper.classifier).isEqualTo(base)
++    assertType(derivedSuper.arguments[0].type!!, derived)
++    val params = derived.constructorParameterTypes()
++    assertThat(params).hasSize(4)
++    assertType(params[1], derived, nullable = true)
++    assertType(typeArgument(params[2], List::class, 0), derived)
++
++    assertStar(user.propertyType("someBase"), base, nullable = true)
++  }
++}
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 00000000..b9f7ef37
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,101 @@
++#!/usr/bin/env bash
++# Runs the tests of the Java and Kotlin code generators.
++#
++# Usage: ./test.sh [--output_path <junit.xml>] <base|new>
++#
++#   base  the existing test classes of pkl-codegen-java and pkl-codegen-kotlin, and the tests of
++#         pkl-config-java and pkl-config-kotlin (which decode Pkl values into generated classes)
++#   new   the self type test classes of both code generators
++#
++# Gradle writes one JUnit XML report per test class; they are merged into the file given by
++# --output_path.
++set -uo pipefail
++
++OUTPUT_PATH=""
++if [ "${1:-}" = "--output_path" ]; then
++  OUTPUT_PATH="$2"
++  shift 2
++fi
++MODE="${1:-}"
++
++# resolve a relative output path before changing directories
++if [ -n "$OUTPUT_PATH" ] && [ "${OUTPUT_PATH#/}" = "$OUTPUT_PATH" ]; then
++  OUTPUT_PATH="$PWD/$OUTPUT_PATH"
++fi
++
++cd "$(dirname "$0")" || exit 1
++
++case "$MODE" in
++  base)
++    java_tests=(
++      org.pkl.codegen.java.JavaCodeGeneratorTest
++      org.pkl.codegen.java.CliJavaCodeGeneratorTest
++    )
++    kotlin_tests=(
++      org.pkl.codegen.kotlin.KotlinCodeGeneratorTest
++      org.pkl.codegen.kotlin.CliKotlinCodeGeneratorTest
++    )
++    ;;
++  new)
++    java_tests=(org.pkl.codegen.java.JavaSelfTypes3b8e41Test)
++    kotlin_tests=(org.pkl.codegen.kotlin.KotlinSelfTypes3b8e41Test)
++    ;;
++  *)
++    echo "usage: $0 [--output_path <junit.xml>] <base|new>" >&2
++    exit 2
++    ;;
++esac
++
++results_dirs=(
++  pkl-codegen-java/build/test-results/test
++  pkl-codegen-kotlin/build/test-results/test
++  pkl-config-java/build/test-results/test
++  pkl-config-kotlin/build/test-results/test
++)
++rm -rf "${results_dirs[@]}"
++
++args=(:pkl-codegen-java:test --rerun)
++for t in "${java_tests[@]}"; do args+=(--tests "$t"); done
++args+=(:pkl-codegen-kotlin:test --rerun)
++for t in "${kotlin_tests[@]}"; do args+=(--tests "$t"); done
++if [ "$MODE" = base ]; then
++  args+=(:pkl-config-java:test --rerun :pkl-config-kotlin:test --rerun)
++fi
++
++# --continue: keep running the remaining test tasks when one of them fails
++LOG="$(mktemp)"
++./gradlew --offline --no-build-cache --no-daemon --continue "${args[@]}" 2>&1 | tee "$LOG"
++status=${PIPESTATUS[0]}
++
++if [ -n "$OUTPUT_PATH" ]; then
++  mkdir -p "$(dirname "$OUTPUT_PATH")"
++  reports=()
++  for dir in "${results_dirs[@]}"; do
++    for f in "$dir"/TEST-*.xml; do
++      [ -f "$f" ] && reports+=("$f")
++    done
++  done
++  {
++    echo '<?xml version="1.0" encoding="UTF-8"?>'
++    echo '<testsuites>'
++    if [ "${#reports[@]}" -gt 0 ]; then
++      for f in "${reports[@]}"; do
++        sed '1{/^<?xml/d}' "$f"
++      done
++    else
++      # the build failed before any test ran (for example, a compilation error): report it as a
++      # failure together with the end of the Gradle output
++      echo '<testsuite name="gradle" tests="1" failures="1" errors="0" skipped="0">'
++      echo '<testcase classname="gradle" name="build">'
++      echo "<failure message=\"Gradle exited with status $status before running tests\"><![CDATA["
++      tail -n 200 "$LOG" | sed 's/]]>/]] >/g'
++      echo ']]></failure>'
++      echo '</testcase>'
++      echo '</testsuite>'
++    fi
++    echo '</testsuites>'
++  } > "$OUTPUT_PATH"
++fi
++
++rm -f "$LOG"
++exit "$status"
