@@ -1,0 +1,436 @@
+ .../org/thymeleaf/standard/StandardDialect.java    |   3 +
+ .../text/AbstractTextTemplateParser.java           |  10 +-
+ .../text/FragmentSelectorTextHandler.java          | 292 +++++++++++++++++++++
+ .../attrprocessors/include/include43.thtest        |   2 +-
+ .../attrprocessors/insert/insert125.thtest         |  16 ++
+ .../attrprocessors/insert/insert126.thtest         |  15 ++
+ .../attrprocessors/insert/insert127.thtest         |  13 +
+ 7 files changed, 347 insertions(+), 4 deletions(-)
+diff --git a/lib/thymeleaf/src/main/java/org/thymeleaf/standard/StandardDialect.java b/lib/thymeleaf/src/main/java/org/thymeleaf/standard/StandardDialect.java
+index 54845c887..a1771fbe6 100644
+--- a/lib/thymeleaf/src/main/java/org/thymeleaf/standard/StandardDialect.java
++++ b/lib/thymeleaf/src/main/java/org/thymeleaf/standard/StandardDialect.java
+@@ -642,6 +642,7 @@ public static Set<IProcessor> createStandardProcessorsSet(final String dialectPr
+         processors.add(new StandardIfTagProcessor(TemplateMode.TEXT, dialectPrefix));
+         // No th:include to be added here, as it is already deprecated since 3.0
+         processors.add(new StandardInlineTextualTagProcessor(TemplateMode.TEXT, dialectPrefix));
++        processors.add(new StandardFragmentTagProcessor(TemplateMode.TEXT, dialectPrefix));
+         processors.add(new StandardInsertTagProcessor(TemplateMode.TEXT, dialectPrefix));
+         processors.add(new StandardObjectTagProcessor(TemplateMode.TEXT, dialectPrefix));
+         processors.add(new StandardRemoveTagProcessor(TemplateMode.TEXT, dialectPrefix));
+@@ -694,6 +695,7 @@ public static Set<IProcessor> createStandardProcessorsSet(final String dialectPr
+         processors.add(new StandardIfTagProcessor(TemplateMode.JAVASCRIPT, dialectPrefix));
+         // No th:include to be added here, as it is already deprecated since 3.0
+         processors.add(new StandardInlineTextualTagProcessor(TemplateMode.JAVASCRIPT, dialectPrefix));
++        processors.add(new StandardFragmentTagProcessor(TemplateMode.JAVASCRIPT, dialectPrefix));
+         processors.add(new StandardInsertTagProcessor(TemplateMode.JAVASCRIPT, dialectPrefix));
+         processors.add(new StandardObjectTagProcessor(TemplateMode.JAVASCRIPT, dialectPrefix));
+         processors.add(new StandardRemoveTagProcessor(TemplateMode.JAVASCRIPT, dialectPrefix));
+@@ -746,6 +748,7 @@ public static Set<IProcessor> createStandardProcessorsSet(final String dialectPr
+         processors.add(new StandardIfTagProcessor(TemplateMode.CSS, dialectPrefix));
+         // No th:include to be added here, as it is already deprecated since 3.0
+         processors.add(new StandardInlineTextualTagProcessor(TemplateMode.CSS, dialectPrefix));
++        processors.add(new StandardFragmentTagProcessor(TemplateMode.CSS, dialectPrefix));
+         processors.add(new StandardInsertTagProcessor(TemplateMode.CSS, dialectPrefix));
+         processors.add(new StandardObjectTagProcessor(TemplateMode.CSS, dialectPrefix));
+         processors.add(new StandardRemoveTagProcessor(TemplateMode.CSS, dialectPrefix));
+diff --git a/lib/thymeleaf/src/main/java/org/thymeleaf/templateparser/text/AbstractTextTemplateParser.java b/lib/thymeleaf/src/main/java/org/thymeleaf/templateparser/text/AbstractTextTemplateParser.java
+index 4df741044..a4344d4a5 100644
+--- a/lib/thymeleaf/src/main/java/org/thymeleaf/templateparser/text/AbstractTextTemplateParser.java
++++ b/lib/thymeleaf/src/main/java/org/thymeleaf/templateparser/text/AbstractTextTemplateParser.java
+@@ -81,9 +81,7 @@ public void parseStandalone(
+         // ownerTemplate CAN be null if this is a first-level template
+         Validate.notNull(template, "Template cannot be null");
+         Validate.notNull(resource, "Template Resource cannot be null");
+-        Validate.isTrue(templateSelectors == null || templateSelectors.isEmpty(),
+-                        "Template selectors cannot be specified for a template using a TEXT template mode: template " +
+-                        "insertion operations must be always performed on whole template files, not fragments");
++        // templateSelectors CAN be null if we are going to render the entire template
+         Validate.notNull(templateMode, "Template Mode cannot be null");
+         Validate.isTrue(templateMode.isText(), "Template Mode has to be a text template mode");
+         Validate.isTrue(!useDecoupledLogic, "Cannot use decoupled logic in template mode " + templateMode);
+@@ -152,6 +150,12 @@ private void parse(
+                                 handler);
+             }
+ 
++            // If template selectors have been specified, only the matching th:fragment blocks will be let through
++            if (templateSelectors != null && !templateSelectors.isEmpty()) {
++                handler = new FragmentSelectorTextHandler(
++                                configuration.getStandardDialectPrefix(), templateSelectors, handler);
++            }
++
+             // Obtain the resource reader
+             Reader templateReader = (resource != null? resource.reader() : new StringReader(template));
+ 
+diff --git a/lib/thymeleaf/src/main/java/org/thymeleaf/templateparser/text/FragmentSelectorTextHandler.java b/lib/thymeleaf/src/main/java/org/thymeleaf/templateparser/text/FragmentSelectorTextHandler.java
+new file mode 100644
+index 000000000..016c29e2d
+--- /dev/null
++++ b/lib/thymeleaf/src/main/java/org/thymeleaf/templateparser/text/FragmentSelectorTextHandler.java
+@@ -0,0 +1,292 @@
++/*
++ * =============================================================================
++ *
++ *   Copyright (c) 2011-2026 Thymeleaf (http://www.thymeleaf.org)
++ *
++ *   Licensed under the Apache License, Version 2.0 (the "License");
++ *   you may not use this file except in compliance with the License.
++ *   You may obtain a copy of the License at
++ *
++ *       http://www.apache.org/licenses/LICENSE-2.0
++ *
++ *   Unless required by applicable law or agreed to in writing, software
++ *   distributed under the License is distributed on an "AS IS" BASIS,
++ *   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ *   See the License for the specific language governing permissions and
++ *   limitations under the License.
++ *
++ * =============================================================================
++ */
++package org.thymeleaf.templateparser.text;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Set;
++
++/*
++ * Handler in charge of selecting fragments (elements containing a th:fragment attribute whose name matches one of
++ * the specified selectors) in textual template modes. Everything outside the selected elements is discarded, and
++ * everything inside them (nested elements included) is forwarded. Only the document start/end events are always
++ * forwarded.
++ *
++ * Must be placed after comment unwrapping (so that /*[# th:fragment="x"]* / blocks are seen as elements) and
++ * before any handler that merges or processes text.
++ *
++ * @since 3.1.8
++ */
++final class FragmentSelectorTextHandler extends AbstractChainedTextHandler {
++
++    private final String[] attributeNames;
++    private final Set<String> selectors;
++
++    // Number of currently open (non-standalone) elements, selected or not
++    private int level = 0;
++    // Level of the open element that started the current selection, or -1 if not currently selecting
++    private int selectionLevel = -1;
++
++    // Start of the element currently being read (only buffered if we are not already inside a selection)
++    private PendingElement pending = null;
++
++
++    FragmentSelectorTextHandler(final String standardDialectPrefix, final Set<String> selectors, final ITextHandler next) {
++        super(next);
++        this.selectors = selectors;
++        if (standardDialectPrefix == null || standardDialectPrefix.length() == 0) {
++            this.attributeNames = new String[] { "fragment", "data-fragment" };
++        } else {
++            this.attributeNames = new String[] { standardDialectPrefix + ":fragment", "data-" + standardDialectPrefix + "-fragment" };
++        }
++    }
++
++
++    private boolean selecting() {
++        return this.selectionLevel >= 0;
++    }
++
++
++    private boolean matches(final String fragmentSpec) {
++        final int paren = fragmentSpec.indexOf('(');
++        final String name = (paren < 0 ? fragmentSpec : fragmentSpec.substring(0, paren)).trim();
++        return this.selectors.contains(name);
++    }
++
++
++
++    @Override
++    public void handleText(
++            final char[] buffer, final int offset, final int len, final int line, final int col)
++            throws TextParseException {
++        if (selecting()) {
++            super.handleText(buffer, offset, len, line, col);
++        }
++    }
++
++    @Override
++    public void handleComment(
++            final char[] buffer, final int contentOffset, final int contentLen,
++            final int outerOffset, final int outerLen, final int line, final int col)
++            throws TextParseException {
++        if (selecting()) {
++            super.handleComment(buffer, contentOffset, contentLen, outerOffset, outerLen, line, col);
++        }
++    }
++
++
++    @Override
++    public void handleStandaloneElementStart(
++            final char[] buffer, final int nameOffset, final int nameLen, final boolean minimized,
++            final int line, final int col) throws TextParseException {
++        if (selecting()) {
++            super.handleStandaloneElementStart(buffer, nameOffset, nameLen, minimized, line, col);
++        } else {
++            this.pending = new PendingElement(true, buffer, nameOffset, nameLen, minimized, line, col);
++        }
++    }
++
++    @Override
++    public void handleOpenElementStart(
++            final char[] buffer, final int nameOffset, final int nameLen, final int line, final int col)
++            throws TextParseException {
++        if (selecting()) {
++            super.handleOpenElementStart(buffer, nameOffset, nameLen, line, col);
++        } else {
++            this.pending = new PendingElement(false, buffer, nameOffset, nameLen, false, line, col);
++        }
++    }
++
++
++    @Override
++    public void handleAttribute(
++            final char[] buffer,
++            final int nameOffset, final int nameLen, final int nameLine, final int nameCol,
++            final int operatorOffset, final int operatorLen, final int operatorLine, final int operatorCol,
++            final int valueContentOffset, final int valueContentLen,
++            final int valueOuterOffset, final int valueOuterLen,
++            final int valueLine, final int valueCol) throws TextParseException {
++
++        if (selecting()) {
++            super.handleAttribute(
++                    buffer, nameOffset, nameLen, nameLine, nameCol, operatorOffset, operatorLen, operatorLine, operatorCol,
++                    valueContentOffset, valueContentLen, valueOuterOffset, valueOuterLen, valueLine, valueCol);
++            return;
++        }
++
++        if (this.pending == null) {
++            return;
++        }
++
++        if (valueContentOffset >= 0 && valueContentLen >= 0) {
++            final String name = new String(buffer, nameOffset, nameLen);
++            for (final String attributeName : this.attributeNames) {
++                if (attributeName.equals(name)) {
++                    if (matches(new String(buffer, valueContentOffset, valueContentLen))) {
++                        this.pending.matched = true;
++                    }
++                    break;
++                }
++            }
++        }
++
++        this.pending.addAttribute(
++                buffer, nameOffset, nameLen, nameLine, nameCol, operatorOffset, operatorLen, operatorLine, operatorCol,
++                valueContentOffset, valueContentLen, valueOuterOffset, valueOuterLen, valueLine, valueCol);
++
++    }
++
++
++    @Override
++    public void handleStandaloneElementEnd(
++            final char[] buffer, final int nameOffset, final int nameLen, final boolean minimized,
++            final int line, final int col) throws TextParseException {
++        if (selecting()) {
++            super.handleStandaloneElementEnd(buffer, nameOffset, nameLen, minimized, line, col);
++            return;
++        }
++        final PendingElement element = this.pending;
++        this.pending = null;
++        if (element != null && element.matched) {
++            element.replay(getNext());
++            getNext().handleStandaloneElementEnd(buffer, nameOffset, nameLen, minimized, line, col);
++        }
++    }
++
++    @Override
++    public void handleOpenElementEnd(
++            final char[] buffer, final int nameOffset, final int nameLen, final int line, final int col)
++            throws TextParseException {
++        this.level++;
++        if (selecting()) {
++            super.handleOpenElementEnd(buffer, nameOffset, nameLen, line, col);
++            return;
++        }
++        final PendingElement element = this.pending;
++        this.pending = null;
++        if (element != null && element.matched) {
++            this.selectionLevel = this.level;
++            element.replay(getNext());
++            getNext().handleOpenElementEnd(buffer, nameOffset, nameLen, line, col);
++        }
++    }
++
++
++    @Override
++    public void handleCloseElementStart(
++            final char[] buffer, final int nameOffset, final int nameLen, final int line, final int col)
++            throws TextParseException {
++        if (selecting()) {
++            super.handleCloseElementStart(buffer, nameOffset, nameLen, line, col);
++        }
++    }
++
++    @Override
++    public void handleCloseElementEnd(
++            final char[] buffer, final int nameOffset, final int nameLen, final int line, final int col)
++            throws TextParseException {
++        if (selecting()) {
++            super.handleCloseElementEnd(buffer, nameOffset, nameLen, line, col);
++            if (this.level == this.selectionLevel) {
++                this.selectionLevel = -1;
++            }
++        }
++        this.level--;
++    }
++
++
++
++    private static final class PendingElement {
++
++        private final boolean standalone;
++        private final char[] name;
++        private final boolean minimized;
++        private final int line;
++        private final int col;
++        private final List<Object[]> attributes = new ArrayList<Object[]>(3);
++        boolean matched = false;
++
++        PendingElement(
++                final boolean standalone, final char[] buffer, final int nameOffset, final int nameLen,
++                final boolean minimized, final int line, final int col) {
++            this.standalone = standalone;
++            this.name = new char[nameLen];
++            System.arraycopy(buffer, nameOffset, this.name, 0, nameLen);
++            this.minimized = minimized;
++            this.line = line;
++            this.col = col;
++        }
++
++        void addAttribute(
++                final char[] buffer,
++                final int nameOffset, final int nameLen, final int nameLine, final int nameCol,
++                final int operatorOffset, final int operatorLen, final int operatorLine, final int operatorCol,
++                final int valueContentOffset, final int valueContentLen,
++                final int valueOuterOffset, final int valueOuterLen, final int valueLine, final int valueCol) {
++
++            // Copy the contiguous region covering all the parts, and shift offsets accordingly
++            final int[] offsets = { nameOffset, operatorOffset, valueContentOffset, valueOuterOffset };
++            final int[] lens = { nameLen, operatorLen, valueContentLen, valueOuterLen };
++            int base = Integer.MAX_VALUE;
++            int end = -1;
++            for (int i = 0; i < offsets.length; i++) {
++                if (offsets[i] >= 0) {
++                    base = Math.min(base, offsets[i]);
++                    end = Math.max(end, offsets[i] + Math.max(lens[i], 0));
++                }
++            }
++            final char[] copy;
++            if (end < 0) {
++                copy = new char[0];
++                base = 0;
++            } else {
++                copy = new char[end - base];
++                System.arraycopy(buffer, base, copy, 0, end - base);
++            }
++            for (int i = 0; i < offsets.length; i++) {
++                if (offsets[i] >= 0) {
++                    offsets[i] -= base;
++                }
++            }
++            this.attributes.add(new Object[] {
++                    copy, offsets, lens, new int[] { nameLine, nameCol, operatorLine, operatorCol, valueLine, valueCol }
++            });
++        }
++
++        void replay(final ITextHandler handler) throws TextParseException {
++            if (this.standalone) {
++                handler.handleStandaloneElementStart(this.name, 0, this.name.length, this.minimized, this.line, this.col);
++            } else {
++                handler.handleOpenElementStart(this.name, 0, this.name.length, this.line, this.col);
++            }
++            for (final Object[] a : this.attributes) {
++                final char[] copy = (char[]) a[0];
++                final int[] o = (int[]) a[1];
++                final int[] l = (int[]) a[2];
++                final int[] p = (int[]) a[3];
++                handler.handleAttribute(
++                        copy, o[0], l[0], p[0], p[1], o[1], l[1], p[2], p[3],
++                        o[2], l[2], o[3], l[3], p[4], p[5]);
++            }
++        }
++
++    }
++
++}
+diff --git a/tests/thymeleaf-tests-core/src/test/resources/templateengine/attrprocessors/include/include43.thtest b/tests/thymeleaf-tests-core/src/test/resources/templateengine/attrprocessors/include/include43.thtest
+index 6effb9208..f49a28622 100644
+--- a/tests/thymeleaf-tests-core/src/test/resources/templateengine/attrprocessors/include/include43.thtest
++++ b/tests/thymeleaf-tests-core/src/test/resources/templateengine/attrprocessors/include/include43.thtest
+@@ -18,4 +18,4 @@ name = 'John Apricot'
+ 
+ # ------------------------------------------------------------
+ %EXCEPTION org.thymeleaf.exceptions.TemplateProcessingException
+-%EXCEPTION_MESSAGE_PATTERN (.*?)Template\ selectors\ cannot\ be\ specified(.*?)
+\ No newline at end of file
++%EXCEPTION_MESSAGE_PATTERN (.*?)Cross-template-mode\ fragment\ insertion\ is\ not\ allowed(.*?)
+\ No newline at end of file
+diff --git a/tests/thymeleaf-tests-core/src/test/resources/templateengine/attrprocessors/insert/insert125.thtest b/tests/thymeleaf-tests-core/src/test/resources/templateengine/attrprocessors/insert/insert125.thtest
+new file mode 100644
+index 000000000..96dc96caf
+--- /dev/null
++++ b/tests/thymeleaf-tests-core/src/test/resources/templateengine/attrprocessors/insert/insert125.thtest
+@@ -0,0 +1,16 @@
++%TEMPLATE_MODE TEXT
++%TEMPLATE_MODE[mail] TEXT
++# ------------------------------------------------------------
++%EXACT_MATCH true
++# ------------------------------------------------------------
++%CONTEXT
++name = 'John'
++# ------------------------------------------------------------
++%INPUT
++[# th:insert="~{mail :: greeting}"/]
++# ------------------------------------------------------------
++%INPUT[mail]
++Before [# th:fragment="greeting"]Hello, [[${name}]]![/] After
++# ------------------------------------------------------------
++%OUTPUT
++Hello, John!
+diff --git a/tests/thymeleaf-tests-core/src/test/resources/templateengine/attrprocessors/insert/insert126.thtest b/tests/thymeleaf-tests-core/src/test/resources/templateengine/attrprocessors/insert/insert126.thtest
+new file mode 100644
+index 000000000..7645ca8e0
+--- /dev/null
++++ b/tests/thymeleaf-tests-core/src/test/resources/templateengine/attrprocessors/insert/insert126.thtest
+@@ -0,0 +1,15 @@
++%TEMPLATE_MODE HTML
++%TEMPLATE_MODE[config] JAVASCRIPT
++# ------------------------------------------------------------
++%EXACT_MATCH true
++# ------------------------------------------------------------
++%INPUT
++<script th:insert="~{config :: settings}"></script>
++# ------------------------------------------------------------
++%INPUT[config]
++var a = 1;
++/*[# th:fragment="settings"]*/ var b = 2; /*[/]*/
++var c = 3;
++# ------------------------------------------------------------
++%OUTPUT
++<script> var b = 2; </script>
+diff --git a/tests/thymeleaf-tests-core/src/test/resources/templateengine/attrprocessors/insert/insert127.thtest b/tests/thymeleaf-tests-core/src/test/resources/templateengine/attrprocessors/insert/insert127.thtest
+new file mode 100644
+index 000000000..4b3ff294a
+--- /dev/null
++++ b/tests/thymeleaf-tests-core/src/test/resources/templateengine/attrprocessors/insert/insert127.thtest
+@@ -0,0 +1,13 @@
++%TEMPLATE_MODE TEXT
++%TEMPLATE_MODE[mail] TEXT
++# ------------------------------------------------------------
++%EXACT_MATCH true
++# ------------------------------------------------------------
++%INPUT
++[# th:insert="~{mail :: item}"/]|[# th:insert="~{mail :: greeting (message='Hi', person='Mary')}"/]|[# th:insert="~{mail :: nope} ?: ~{mail :: inner}"/]
++# ------------------------------------------------------------
++%INPUT[mail]
++[#th:block th:fragment="item"]A[#th:block th:fragment="inner"]B[/th:block][/th:block][# th:fragment="itemList"]X[/][# th:fragment="item"]C[/][# th:fragment="greeting (person, message)"][[${message}]], [[${person}]]![/]
++# ------------------------------------------------------------
++%OUTPUT
++ABC|Hi, Mary!|B
