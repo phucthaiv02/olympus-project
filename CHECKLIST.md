@@ -14,6 +14,13 @@ Tổng hợp từ **jsonnet `??`/`?.`** (`first_chall/`, accepted), **jedi overl
 - [ ] Plagiarism "derivative" với submission cũ cùng repo (xgo virtual fields, gopherjs evaluation order 0.81). Repo đã có submission khác thì liệt kê các ý tưởng gần đó trước khi build.
 - [ ] Check repo cap / blocked trước (`.claude/skills/olympus-task-finder/scripts/repo_cap.mjs`).
 
+- [ ] **PR mở trên fork của chính repo cũng tính là đã có lời giải công khai.** fastjsonschema `unevaluated*` (2026-12-09) bị Scope Gate drop "publicly-solved" (Blocker) vì PR mở vEpiphyte/python-fastjsonschema#1 trên fork, dù chưa merge upstream: "its code covers at least 43 of the hidden NEW mode's 63 graded tests". Kiểm trùng bước 7 (hệ sinh thái): fork có PR/branch làm cùng tính năng thì loại ý tưởng ngay, không chỉ ghi là rủi ro. Trước Scope Gate, rà fork mới push (networknt Draft 3: rà 32 fork + `gh search code`).
+- [ ] Repo nổi tiếng thường đã kín slot (lượt 2026-12-09: 22/30 repo phổ biến đã ≥ 15/50). Tìm ứng viên ở repo 500–3.000 stars thuộc mảng có chiều sâu (validator, template engine, ngôn ngữ cấu hình).
+- [ ] Ý tưởng "thêm một dialect/phiên bản spec" có bộ test chính thức sẵn trong repo thì dễ có lối tắt chép theo phiên bản kề bên: networknt Draft 3 chép từ Draft 4 đã pass 537/549 case. Kiểm độ khó bằng local rollout trước khi tốn rollout trên platform.
+- [ ] Ý tưởng mà repo đã có sẵn một bản "anh em" để chép theo đều quá ngắn khi rollout local (2026-12-09, Sonnet): networknt Draft 3 chép Draft 4 (126K), thymeleaf chọn fragment cho TEXT chép phần markup (81K), pkl self type ở generator Kotlin chép generator Java (109K). Trước khi viết v1, hỏi: phần lõi có mẫu sẵn ở tầng/định dạng/phiên bản bên cạnh không? Có thì bỏ.
+- [ ] Không để phiên khác sửa script skill trong lúc rollout đang chạy: bash đọc script từng đoạn nên run đang chạy sẽ crash. Chạy rollout từ một bản snapshot của script.
+- [ ] Slot "all_used" > 0 nghĩa là đã có bài nộp ẩn trên repo đó, và chúng thường nhắm đúng chỗ thiếu "hiển nhiên" nhất: bramble 4/50 thì cả 5 bài cũ đều làm `@defer` (Plagiarism Review trong prechecks liệt kê `isOlder: true`, similarity 0.50–0.74). Kiểm trùng trên GitHub không thấy được các bài này. Tuy vậy Scope Gate đo trùng theo dòng code: bramble-defer vẫn PASS (confidence high, "0 of 554 discounted subject solution lines (0%)"), nên danh sách isOlder chưa phải lý do để bỏ.
+
 ## 2. Description
 
 - [ ] Viết tiếng Việt rồi dịch qua API gtx. Description tự sinh bằng tiếng Anh bị nhận là AI (fractionAi = 1) hoặc quá prescriptive (jsonnet phải viết lại khoảng 6 lần).
@@ -96,6 +103,8 @@ Tổng hợp từ **jsonnet `??`/`?.`** (`first_chall/`, accepted), **jedi overl
 - [ ] Không sửa test có sẵn của repo.
 - [ ] Chuẩn hoá `--output_path` thành đường dẫn tuyệt đối trước khi `cd`. Kiểm tra bằng cách gọi với đường dẫn tương đối từ thư mục khác (gopherjs: report nằm trong thư mục tạm, exit 0).
 - [ ] Mở `<failure>` trong JUnit của một lần fail thật: Go example in got/want không thụt lề nên go-junit-report để `<failure>` rỗng, phải tự chèn từ raw log. Fallback không được chỉ giữ `tail`, vì lỗi gốc có thể nằm đầu output.
+
+- [ ] Tên test Java có identity hash (`DefaultNodeReader@77e5c765`) đổi mỗi lần chạy, làm tên base "biến mất" khi so trước/sau solution (networknt: 92 tên). `test.sh` phải bỏ phần hash khỏi tên trong junit.
 
 ## 4. Solution patch
 
@@ -273,3 +282,6 @@ Cách panel làm việc (rút ra từ report jsonnet pass và jedi fail ngày 20
 - [ ] Không lọc output của probe bằng `grep` khi chưa biết hết các dòng. Jedi v9 có một filter giấu mất case `{1: C, True: A}` sai, nên lỗi bool-for-int suýt bị bỏ sót. In toàn bộ output, hoặc in riêng các dòng không khớp.
 - [ ] Kiểm tra mọi expectation có thể đạt được với số overload đã khai báo. Ví dụ hai overload thì không thể ra `RC`. Chạy test trên reference trước khi tin vào kỳ vọng.
 - [ ] Task có ngữ nghĩa rộng (gộp alternatives, dict/sequence động) kéo reviewer người vào vô số edge case: jedi bị review 2 lần, lần sau có 8 lỗi mới. Khi chọn task mới, ưu tiên quy tắc hẹp và đóng.
+- [ ] `shipd` CLI 0.4.3: `task.json` phải dùng mã viết thường (`"language": "java"`/`"python"`, `"category": "feature_request"`). Giá trị "Java"/"Feature Request" (như skill platform-push và `local_prechecks.sh` đang ghi) làm `problems create`/`push` trả `Server Error`; lần create lỗi không tạo challenge (xác nhận bằng `shipd problems list`). `local_prechecks.sh` hiện báo FAIL giả với mã viết thường: bỏ qua dòng đó cho tới khi sửa script.
+- [ ] `verify.sh` của skill quality-check hỏng khi chạy trong Git Bash trên Windows: đường dẫn `-v "$OUT:/out"` bị đổi sai và checkout CRLF làm `git apply` lỗi. Chạy bản sao trong `work/` của task với `cygpath -w` cho volume và `core.autocrlf=false` (bản mẫu: `fastjsonschema-unevaluated/work/verify-win.sh`, `networknt-draft3/work/verify-win.sh`).
+- [ ] Kiểm slot song song nhiều tab không được: bản nháp kiểm slot tự lưu ô repo và đồng bộ giữa các tab, kết quả lẫn nhau. Chạy tuần tự một tab, script chạy nền (`window.__slot`) vì `javascript_tool` cắt sau 45 giây, và kiểm lại lần hai các repo đạt trước khi lưu.
