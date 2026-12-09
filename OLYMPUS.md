@@ -1,11 +1,14 @@
+Creating Olympus Challenges
+(Chép từ https://shipd.ai/quests/olympus/docs/problem ngày 2026-12-09.)
 01
 Welcome to Quest Olympus
-Expect to read this doc multiple times until you get your first one or two approvals. I really recommend having it open in a separate tab by your side.
+Expect to read this doc multiple times until your first one or two submissions are accepted. I really recommend having it open in a separate tab by your side.
 
 Submissions in Olympus are basically you: creating a task similar to a GitHub issue, writing its tests, and the solution that will pass all of these new tests.
 
 Note that the required submissions have to be really challenging to challenge SOTA models. If you think you know what “challenging” means, you'll probably need to bump it up a notch — you'll be surprised.
-This tab covers the submission itself. Its sibling, The Process, covers everything you'll run against it: the checks, the agent rollouts, and review. Read this one first, then that one before you spend tokens.
+
+This tab covers the submission itself. Its sibling, The Process, covers everything you'll run against it: the checks, the agent rollouts, and Trial QA. Read this one first, then that one before you spend tokens.
 
 02
 How a submission works
@@ -21,7 +24,7 @@ Tests — what defines success.
 A solution — the proof your task is solvable.
 05
 A Dockerfile — the environment everything runs in.
-The rest of this doc walks each one in detail, then ends with a complete approved example you can see in full.
+The rest of this doc walks each one in detail, then ends with a complete accepted example you can see in full.
 
 03
 Pick a repo
@@ -36,6 +39,13 @@ Language: TypeScript, JavaScript, Python, Go, Rust, C++, or Java
 Permissive open-source license (see allowed list below)
 Optional: a GitHub issue URL that describes the problem
 Allowed licenses
+MIT: MIT
+BSD: BSD-1-Clause, BSD-2-Clause, BSD-2-Clause-Flex, BSD-2-Clause-FreeBSD, BSD-2-Clause-Modification, BSD-2-Clause-Patent, BSD-2-Clause-Views, BSD-3-Clause, BSD-3-Clause-Attribution, BSD-3-Clause-EricHeitz, BSD-3-Clause-HealthLevelSeven, BSD-3-Clause-LBNL, BSD-3-Clause-Modification, BSD-3-Clause-OpenMPI, BSD-3-Clause-plus-CMU-Attribution, BSD-3-Clause-plus-Paul-Mackerras-Attribution, BSD-3-Clause-plus-Tommi-Komulainen-Attribution, BSD-4-Clause, BSD-4-Clause-Argonne, BSD-4-Clause-Atmel, BSD-4-Clause-Giffin, BSD-4-Clause-PC-SC-Lite, BSD-4-Clause-Plus-Modification-Notice, BSD-4-Clause-UC, BSD-4-Clause-Visigoth, BSD-4-Clause-Vocal, BSD-4-Clause-Wasabi, BSD-4.3TAHOE, BSD-5-Clause, BSD-FatFs, BSD-Mixed-2-Clause-And-3-Clause, BSD-Protection, BSD-Source-Code
+Boost: BSL-1.0
+Other: BLAS, GNU-All-permissive-Copying-License
+Apache: Apache-2.0, Apache-2.0-Modified, Apache-with-LLVM-Exception, Apache-with-Runtime-Exception
+Creative Commons: CC-BY-1.0, CC-BY-2.0, CC-BY-2.5, CC-BY-3.0, CC-BY-4.0
+(Danh sách lấy từ trang docs ngày 2026-12-09; nếu trang còn mục nào sau CC-BY-4.0 thì đối chiếu lại trên web.)
 What makes a repo good
 The requirements above are the floor, not the goal. What actually decides how far you can go is the repo's depth. A thin or flat repo caps your difficulty ceiling no matter how good your idea is. Some repos just make much better tasks than others, and it's worth spending real time on this choice before committing.
 
@@ -43,7 +53,7 @@ Take care
 R1
 Don't use inactive or abandoned repositories.
 R2
-No existing PR solves it: open, merged, or closed. A closed or unmerged PR that already implements your idea still rules it out; not landing doesn't make it fresh. (Saying it again, it's the #1 rejection reason.)
+No existing PR solves it: open, merged, or closed. A closed or unmerged PR that already implements your idea still rules it out; not landing doesn't make it fresh. (Saying it again, it's the #1 reason tasks get dropped.)
 R3
 The maintainers haven't declined it — check the issues and the GitHub Discussions, not just PRs; that's where design rulings tend to live. A declined feature counts as misalignment with the repo.
 R4
@@ -69,7 +79,7 @@ A note on how it should read: write it the way a maintainer writes an issue — 
 
 Keep it out of spec-sheet territory: no bulleted requirement lists, no headings, no code snippets doing the describing. And don't spell out what a developer in the repo would find on their own (internal class names, helpers, field names, the file layout); describe the behavior, not the implementation.
 
-Length is not graded below the hard cap of 1,000 words (title included), but scope is: the description quality check fails a task that asks for too many distinct things at once, and that failure can't be contested — cut the task down and re-run the check. One coherent change with a few load-bearing details beats a long list of small asks.
+Length is not graded below the hard cap of 1,000 words (title included), but scope is: the description quality check fails a task that asks for too many distinct things at once; cut the task down and rerun the check. One coherent change with a few load-bearing details beats a long list of small asks.
 
 That said, use your judgment: if a detail is genuinely part of the contract and the task can't be pinned down without it, state it. A task nobody can implement is worse than one that names a field.
 
@@ -103,6 +113,13 @@ If some existing repo tests are flaky, require network, or fail for existing iss
 base runs the real tests for the area you touched, not a token smoke test; it's a genuine regression check.
 No fail-fast flags — we need every test result, not just the first failure.
 JUnit XML setup by framework
+pytest — built-in: pytest tests/ -v --junitxml="$OUTPUT_PATH"
+vitest — built-in reporter: vitest run tests/ --reporter=junit --outputFile="$OUTPUT_PATH"
+jest — jest-junit is pre-installed in the base image. In test.sh: JEST_JUNIT_OUTPUT_DIR="$(dirname "$OUTPUT_PATH")" JEST_JUNIT_OUTPUT_NAME="$(basename "$OUTPUT_PATH")" npx jest tests/ --reporters=jest-junit
+go test — go-junit-report is pre-installed in the base image. In test.sh: go test -v -count=1 ./pkg/... -timeout 10m 2>&1 | go-junit-report -set-exit-code > "$OUTPUT_PATH". The -v flag is required — go-junit-report parses verbose output.
+mocha — mocha-junit-reporter is pre-installed in the base image. In test.sh: mocha tests/ --timeout 10000 --reporter mocha-junit-reporter --reporter-options mochaFile="$OUTPUT_PATH"
+deno — built-in: deno test tests/ --junit-path="$OUTPUT_PATH"
+(Các lệnh trên ghép lại từ bảng thu gọn trên trang docs; dấu "=" và cờ có thể khác chút, kiểm tra lại khi dùng.)
 Generating the test patch
 Generating a test patch
 # Make your test changes, then generate the patch:
@@ -112,7 +129,7 @@ git diff > test.patch
 git stash
 git apply test.patch
 git stash pop
-Common mistake: leaking the quest. Treat these files like a real PR. No directories or files named “challenge”, “quest”, or “olympus”, no test.sh comments referencing the challenge, and no “Shipd / Olympus / mars” anywhere in the patches. If it wouldn't show up in a normal PR to the repo, it shouldn't be here.
+Common mistake: leaking the quest. Treat these files like a real PR. No directories or files named “challenge”, “quest”, or “olympus”, no test.sh comments referencing the challenge, and no “Shipd / Olympus” anywhere in the patches. If it wouldn't show up in a normal PR to the repo, it shouldn't be here.
 06
 The solution
 That's the golden solution: the proof that your task is solvable and that we can pass the tests. The solution should follow these requirements:
@@ -172,20 +189,21 @@ When you submit on platform, each piece goes in its own field:
 The task prompt goes in as text.
 The test patch is a unified git diff containing your test.sh plus the new tests.
 The solution patch is a unified git diff with your reference implementation.
+Together the two patches must stay under 6 MB; the editor shows the size and refuses a save that goes over. Keep generated files, lockfiles, build output and vendored dependencies out of the patches.
 The Dockerfile is pasted in directly.
 Solvability
-One of the stronger agents (Orion or Vega) must solve your challenge before you can submit — but only occasionally, and no unhinted Nova run may solve it (see Submission criteria below). If no agent ever passes, your tests are probably too strict, your task prompt is missing something, or the task is unfair. Iterate before you submit.
+Orion or Vega must solve your challenge before you can submit; Orion only occasionally, in at most 25% of its runs, while Vega may solve it at any rate (see Submission criteria below). If neither ever passes, your tests are probably too strict, your task prompt is missing something, or the task is unfair. Iterate before you submit.
 
-Legitimate failures will be caught during review and sent back for revision.
+Trial QA checks every rollout's grade before you can submit: an unfair fail or a wrong pass blocks submitting until you fix the task.
 
-Be your own reviewer first
-Before you submit, go through your agent runs the way a reviewer will: see how the agents actually behaved against your task. The runs won't catch everything, but the issues they do surface are cheap to fix now and will save you the back-and-forth with reviewers.
+Read your runs before you submit
+Before you submit, go through your agent runs: see how the agents actually behaved against your task. The runs won't catch everything, but the issues they do surface are cheap to fix now, before they cost you another round of rollouts.
 
-Are the failures fair? An agent should fail because the task is genuinely hard — not because a sentence was ambiguous, a requirement was hidden, or a test asked for something the task prompt never stated. If the runs show agents tripping on something you didn't intend, fix it now; after submission it comes back as a revision.
-Did the agents really have to work for it? Open a Nova run and look at its sequence length (shown on every rollout). A short sequence means the agent found a shortcut, or the task only ever touches a couple of files, and in both cases the task isn't forcing the long exploration the bar asks for. If an agent solves it in noticeably fewer lines than your solution, your task is probably smaller than it looks; comments, blank lines, generated files and test code never count as solution.
+Are the failures fair? An agent should fail because the task is genuinely hard — not because a sentence was ambiguous, a requirement was hidden, or a test asked for something the task prompt never stated. If the runs show agents tripping on something you didn't intend, fix it now; Trial QA flags it otherwise, and fixing it then means editing the task and running agents again.
+Did the agents really have to work for it? Open an Orion run and look at its sequence length (shown on every rollout). A short sequence means the agent found a shortcut, or the task only ever touches a couple of files, and in both cases the task isn't forcing the long exploration the bar asks for. If an agent solves it in noticeably fewer lines than your solution, your task is probably smaller than it looks; comments, blank lines, generated files and test code never count as solution.
 09
 Review it locally first
-Before you click Submit and spend tokens running checks, I recommend doing exactly what our reviewers do, locally:
+Before you click Submit and spend tokens running checks, run what the checks run, locally:
 
 01
 Clone the repo and check out the exact commit.
@@ -212,22 +230,25 @@ git apply test.patch
 ./test.sh --output_path /tmp/new.xml new     # should fail
 10
 Submission criteria
-The “Submission criteria” panel inside the form always shows the exact bar for the assignment you're on, with live numbers from your rollouts. For the standard Olympus bar the agents themselves are the measure — three rows have to go green:
+The “Submission criteria” panel inside the form always shows the bar with live numbers from your rollouts. The agents themselves are the measure. Orion and Vega are each judged on their own runs, and four rows have to go green:
 
-Nova rollouts — at least 8 unhinted Nova runs must complete and none of them may solve the task (hinted runs never count toward the bar). Nova is the long-horizon agent; if it can solve your task, the task isn't hard enough.
-Long horizon — those Nova runs must average more than 256K tokens of sequence length. Sequence length is how much context the agent has to work through: its largest request (the whole prompt plus the model's output) plus everything its harness compacted or trimmed out of the context along the way. A task that forces real exploration of a large codebase, long test cycles and many iterations pushes it up; a task an agent can finish after reading two files does not. Averages above the bar also raise the payout — the scope share of the reward keeps growing up to 500K.
-Orion / Vega rollouts — at least 4 runs on Orion or 4 runs on Vega, the stronger agents, solved more than 0% and at most 25% of the time. One of them has to prove the task is solvable, but it must not be routine.
+Rollouts on Orion and Vega: at least 4 unhinted runs must complete on each of Orion and Vega (hinted runs never count toward the bar). Every run counts, including any you add later.
+Orion rarely solves it: Orion solves the task in at most 25% of runs. Above the cap the task is too easy, and more runs can still move the rate.
+Solvable: Orion or Vega solves the task in at least one run. One solve proves the task is solvable; more than one in four on Orion means it is too routine. Vega may solve it as often as it does.
+Long Orion runs: every Orion solve must be 256K tokens of sequence length. If there are no Orion solves, the shortest Orion run must be 256K. Sequence length is how much context the agent has to work through: the largest request (the whole prompt plus the model's output) in each stretch between compactions, added up. A run that never compacts counts its single largest request. A task that forces real exploration of a large codebase, long test cycles and many iterations pushes it up; a task an agent can finish after reading two files does not.
+The payout follows the same measure: the reward rises with the average sequence length of your solving Orion runs, from the range minimum at 256K to the maximum at 768K. When only Vega solves the task, your shortest Orion run is the measure instead.
+
 Only runs made against the current task and the current agent line-up count. Editing the task marks its runs stale; when we update the agents, runs made under the previous line-up stop counting toward the bar. In both cases they have to be re-run.
 
-The standard Olympus bar has no lines-of-code floor: the size of the diff is not a criterion, and review and payout don't price it — what counts is how hard the task is for the agents. Other submission types (Mars, Diamond) still have a minimum solution size; the Submission criteria panel always shows the exact bar for your assignment.
+The bar has no lines-of-code floor: the size of the diff is not a criterion, and payout doesn't price it: what counts is how hard the task is for the agents.
 
 11
-A complete approved example
-Here's a recently approved Olympus submission, as the reviewer saw it.
+A complete accepted example
+Here's a recently accepted Olympus submission, exactly as it was submitted.
 
 Example
 Go · frostdb
-Approved
+Accepted
 Task Prompt
 frostdb answers grouped aggregation queries by splitting a table into independent partitions, aggregating each partition on its own, and then combining those partial results into one row per group. The aggregations below must return the same answer no matter how the rows of a group are spread across partitions or how many partitions there are.
 
@@ -420,4 +441,4 @@ Understanding why something passed or failed is half the work. A 0% pass rate is
 
 05
 Expect to iterate.
-Refining until you've ruled out the obvious issues is the path to a clean approval with no back-and-forth from reviewers. Almost nobody nails it on the first try, and that's the system working: every loop you close yourself is one you don't pay for in revision cycles.
+Refining until you've ruled out the obvious issues is the path to clean checks and a Trial QA pass on the first try. Almost nobody nails it on the first attempt, and that's the system working: every loop you close yourself is one you don't pay for in re-runs.

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Translate a Vietnamese task description to English and run the description gate.
 
-usage: make_description.py description_vi.md [--out description.md] [--no-translate]
+usage: make_description.py description_vi.md [--out description.md] [--title "Task title"] [--no-translate]
 
 Inline code spans (`like this`) are replaced by placeholders before translation and restored afterwards,
 so identifiers and operators survive; paragraphs that are fenced code blocks are copied untranslated. After translating (or with --no-translate, on an existing English
@@ -22,6 +22,10 @@ FLAGS = [
     (r"(?i)(not part of this|out of scope|is not required)", "states what is out of scope"),
     (r"(?i)\b(hidden tests?|benchmark|agents?)\b", "mentions tests/benchmark/agents"),
     (r"(?i)\b(any|all|every) (form|way|kind)s? (that|which)", "possibly wider than the tests (check each claim has a test)"),
+    (r"(?m)^```", "code block (no code snippets doing the describing)"),
+    (r"(?i)\b(you can|you may|you could|may optionally|optionally|feel free|if you want|if desired)\b", "unclear instruction (state the requirement)"),
+    (r"(?i)\b(you should|we suggest|consider (adding|using)|one way to|the easiest way|start by)\b", "tells how to solve it (describe end behavior only)"),
+    (r"(?i)\b(challenge|quest|olympus|shipd)\b", "leaks the quest"),
 ]
 
 
@@ -38,10 +42,13 @@ def restore(text, spans):
     return text
 
 
-def gate(en):
+def gate(en, title=""):
     words = len(en.split())
+    total = words + len(title.split())
     sentences = [s for s in re.split(r"(?<=[.;:])\s+", en.replace("\n", " ")) if s.strip()]
-    print(f"words: {words} (limit about 330)" + ("  <-- OVER" if words > 330 else ""))
+    print(f"words: {words} (target about 330; length is not graded, scope is)" + ("  <-- long, check the scope" if words > 330 else ""))
+    print(f"words incl. title: {total} (hard cap 1000)" + ("  <-- OVER HARD CAP" if total > 1000 else "")
+          + ("" if title else "  [pass --title to count it]"))
     print(f"sentences/clauses (rough): {len(sentences)}; count real requirement clauses by hand, keep about 15 or fewer")
     for rx, msg in FLAGS:
         for m in re.finditer(rx, en):
@@ -52,9 +59,10 @@ def gate(en):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("vi"); ap.add_argument("--out", default="description.md"); ap.add_argument("--no-translate", action="store_true")
+    ap.add_argument("--title", default="", help="task title, counted toward the 1000-word hard cap")
     a = ap.parse_args()
     if a.no_translate:
-        gate(open(a.vi, encoding="utf-8").read()); return
+        gate(open(a.vi, encoding="utf-8").read(), a.title); return
     src = open(a.vi, encoding="utf-8").read()
     paras = [p.strip() for p in src.split("\n\n") if p.strip()]
     out = []
@@ -66,7 +74,7 @@ def main():
     en = "\n\n".join(out) + "\n"
     open(a.out, "w", encoding="utf-8").write(en)
     print(f"wrote {a.out}")
-    gate(en)
+    gate(en, a.title)
 
 
 main()

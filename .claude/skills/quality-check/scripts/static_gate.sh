@@ -14,7 +14,7 @@ if [ -n "$desc" ]; then
   words=$(wc -w < "$desc")
   # rough clause estimate: sentences plus semicolon/colon-separated parts
   clauses=$(tr '\n' ' ' < "$desc" | grep -oE '[.;:][ ]' | wc -l)
-  if [ "$words" -gt 330 ]; then f "$desc has $words words (limit 330; >330)"; else p "$desc has $words words"; fi
+  if [ "$words" -gt 1000 ]; then f "$desc has $words words (hard cap 1000 incl. title)"; elif [ "$words" -gt 330 ]; then w "$desc has $words words (target about 330; check the scope)"; else p "$desc has $words words"; fi
   echo "INFO  ~$clauses sentence/clause breaks in $desc; count requirement clauses by hand, keep <= 15"
   if grep -qiE 'other cases (keep|remain)|unchanged|currently (fails|returns|throws)|not part of this' "$desc"; then
     w "$desc contains phrasing commonly flagged by prompt reviewers (unchanged behavior / current bug / out-of-scope sentence)"

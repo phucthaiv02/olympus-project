@@ -1,151 +1,167 @@
 ---
 name: task-generator
-description: Generate a coding task from a real GitHub repo and open issue - repo, pinned commit, issue URL, title, category and a task description that is written in Vietnamese first and then translated to English through a translation API. Finds a new repo and issue only when the previous task was rejected (duplicate, already solved, declined, ineligible repo, too small); otherwise regenerates the task and its description from the findings of earlier checks and reviews. Use whenever the user wants to create a new task, asks to "tạo task", "generate task", "tìm repo", "tìm issue", "tìm kiếm repo phù hợp", "mô tả task", "viết task prompt", "viết description", "viết lại description", "task bị reject", "sửa task theo lỗi", wants task ideas hard enough for strong coding agents, or wants to check whether a repo or idea is eligible (stars, license, activity, existing PRs, duplicates) - even if they don't say "generate".
+description: Tạo task lập trình từ một repo GitHub thật và một issue do skill tự viết (không lấy từ GitHub) - gồm repo, commit được pin, ISSUE.md, title, category và description viết bằng tiếng Việt trước rồi dịch sang tiếng Anh qua API dịch. Chỉ tìm repo và ý tưởng mới khi task trước bị reject (trùng, đã có người làm, bị maintainer từ chối, repo không hợp lệ, quá nhỏ); còn lại thì sinh lại task và description theo findings của các bước check và review trước. Dùng khi người dùng muốn tạo task mới, nói "tạo task", "generate task", "tìm repo", "tìm issue", "tạo issue", "nghĩ ý tưởng task", "tìm kiếm repo phù hợp", "mô tả task", "viết task prompt", "viết description", "viết lại description", "task bị reject", "sửa task theo lỗi", muốn ý tưởng task đủ khó cho các coding agent mạnh, hoặc muốn kiểm tra một repo hay ý tưởng có hợp lệ không (stars, license, hoạt động, PR đã có, trùng lặp) - kể cả khi không nói "generate".
 ---
 
 # Task generator
 
-Produce a task: one pinned repo commit, one real open issue, a title, a category, and a task description. You stop before tests, solution and environment; the `quality-check` and `fp-check` skills review those afterwards, and their findings are the input for regenerating.
+Kết quả: một commit được pin của repo, một issue tự viết (`ISSUE.md`), title, category và description. Test, solution và môi trường làm sau. `quality-check` và `fp-check` sẽ soát các phần đó, và findings của chúng đưa task quay lại đây.
 
-## Where this sits in the pipeline
+Nói chuyện với người dùng bằng ngôn ngữ của họ. Description viết bằng tiếng Việt trước, rồi dịch sang tiếng Anh.
 
-This is the first stage of a pipeline: generate, then several automated and external checks, runs, reviews and finally submission. A failure at **any** later stage sends the task back here. So you are entered in two ways: with nothing (a new task), or with a task whose latest stage failed.
+## Task tốt là gì
 
-When entered with an existing task:
-1. Read the task's `CHECK-LOG.md` (in the task folder) completely. The newest round's entries are the findings to resolve; older rounds show what was already tried, so do not reintroduce a rejected idea or an earlier problem. Findings can come from any stage (automated checks, agent runs, false-positive checks, reviews by a tool or a person), each with a severity and evidence.
-2. Resolve every HIGH finding in the new version. Resolve MEDIUM findings unless they conflict with a stricter finding (say so). Touch LOW findings only where you are editing anyway.
-3. Choose Mode A or B (next section) from the findings, then write the result.
-4. Append your own entry to the log: round (previous + 1), stage "task-generator", the mode, each finding with the change made for it (or why it was not addressed), the new version id, and which tests or solution parts must change to match. The entry's Next line is "quality check, from the start": every earlier result is out of date once the description changes.
+Người giải chỉ có repo và description. Một task tốt phải:
+- **khó**: model mạnh nhất giải được nhiều nhất khoảng 1/4 số run, nhưng phải có model giải được ít nhất một lần;
+- **sâu**: người giải phải đọc nhiều phần của codebase lớn và nối nhiều tầng với nhau, nên run dài (khoảng 256K token context trở lên). Độ sâu phải đến từ chính thay đổi đó;
+- **một mục đích**: chỉ một thay đổi thống nhất. Không gộp các phần không liên quan, và không nhồi việc thừa để task khó hơn hay dài hơn;
+- **công bằng**: một developer chỉ đọc description và repo là làm được mà không phải đoán. Mọi hành vi test kiểm tra đều được nêu trong description hoặc suy ra được từ quy ước của repo;
+- **mới và hợp repo**: chưa ai làm, chưa bị từ chối, maintainer sẽ chấp nhận, và repo còn nhiều slot trên platform;
+- **test được offline**: không cần mạng, không phụ thuộc thời gian hay ngẫu nhiên.
 
-When entered with nothing, create the log with a first entry (round 1) after you finish.
+## Chọn mode
 
-Talk to the user in the language they use (often Vietnamese). The description is always written in Vietnamese first and then translated to English; all other text may be in the user's language.
-
-## Why the bar is high
-
-A good task is hard for strong coding agents and still fair. Hard means the change crosses several layers of a large codebase, so the solver has to explore a lot, and it has subtle semantics that a careless implementation gets wrong. Fair means a developer who reads only the description and the repo can implement it without guessing, and everything a test could check is stated or follows obvious repo conventions. Most bad tasks fail in one of two ways: someone already did the idea (a PR, a merged change, a declined request), or the change is too small or too broad. Spend effort on those two.
-
-## Decide the mode first
-
-Ask (or infer from what the user gave you) whether a task already exists.
-
-| Situation | Action |
+| Tình huống | Mode |
 |---|---|
-| No task yet | Mode A: find a repo and issue, then write the task |
-| A task exists and was **rejected** | Mode A again, with a different repo or idea |
-| A task exists and has **findings** (review notes, quality-check or fp-check output, a check log) but is not rejected | Mode B: regenerate the description (and, if needed, the scope) from the findings. Do not search for a new repo |
+| chưa có task | A |
+| task bị reject: trùng, đã có người làm, bị từ chối, từng bị gỡ có chủ đích, repo không hợp lệ, không hợp repo, hoặc quá nhỏ mà không có hướng làm sâu hơn | A, với repo hoặc ý tưởng khác |
+| task có findings nhưng ý tưởng vẫn giữ được | B |
 
-Rejected means the idea itself cannot be saved:
-- an existing PR (open, merged or closed) implements it, or the capability already ships;
-- maintainers declined it or called it out of scope;
-- the new task is a close variant of earlier work in the same repo, or its core can be ported line by line from a public reference implementation;
-- the repo is ineligible (inactive, archived, too small, non-permissive license) or the idea does not fit the project;
-- it is irreparably too small (lives in one or two files) with no deeper version of the same issue available.
+Nếu task đã có, đọc `CHECK-LOG.md` của task trước. Xử lý mọi finding HIGH. Xử lý cả MEDIUM, trừ khi nó mâu thuẫn với một finding chặt hơn. Không đưa lại thứ mà vòng trước đã bỏ. Nếu không chắc một finding có phải là reject hay không, chọn B và nói lý do.
 
-Everything else is fixable and goes to Mode B: a description that is too long, too prescriptive or has too many requirements; tests that assert something the description does not say (fix the description or the scope, not by adding sentences per edge case); a solution gap that exposes an unstated rule; a false positive that needs one more stated rule; a task that is too easy but can be made deeper within the same issue; too hard because the scope is broad.
+## Mode A: tạo task mới
 
-When unsure whether a finding is a rejection, say which reading you take and why, and go with the cheaper one (Mode B).
+**Phân công.** Việc máy móc chạy bằng script, đọc kết quả ở dạng CSV hoặc text, không cần suy luận:
+- danh sách repo dùng được;
+- kiểm tra repo;
+- kiểm slot;
+- các lệnh tìm trùng.
 
-## Mode A: find a repo, an issue and an idea
+Chỉ những việc cần đọc code mới giao cho subagent (công cụ Agent) với `model: "opus"`, hoặc `"sonnet"` khi người dùng muốn tiết kiệm:
+- bước 2: đọc repo để tìm chỗ thiếu và viết `ISSUE.md`;
+- kiểm tra trùng số 1 và số 4: đọc đường đi của code và đọc diff của PR.
 
-### A1. Constraints
-If the user hasn't said, ask briefly for the language (TypeScript, JavaScript, Python, Go, Rust, C++ or Java), a domain they know, and repos to avoid. A language is enough to start; don't over-interview.
+Gửi cho subagent: repo, SHA, đường dẫn clone, việc cần làm, và yêu cầu trả về đúng phần kết quả.
 
-### A2. Candidate repos
-Use `gh search repos` (for example `gh search repos --language=go --stars=">1500" --sort=updated --limit 40 "<topic>"`) together with your own knowledge of well-architected projects. Aim for **depth**: several layers that a single feature must flow through. Good shapes: language and DSL implementations (lexer, parser, analyzer, evaluator, formatter, linter); query engines (parser, planner, executor); compilers, bundlers, transpilers; schema and validation libraries; serializers with code generation; protocol implementations; CLI tools with config, core and output layers. Avoid thin repos (wrappers, UI kits, small utilities); they cap difficulty no matter how good the idea is.
-
-Run the eligibility script on every candidate:
+**1. Chọn repo trong danh sách đã kiểm slot.** Mỗi repo có 50 slot cho toàn platform; repo đã có nhiều task thì task mới dễ bị Scope Gate đánh trùng. Đọc danh sách bằng script:
 
 ```bash
-.claude/skills/task-generator/scripts/repo_check.sh owner/repo owner/repo2 ...
+bash .claude/skills/slot-check/scripts/slots.sh usable
 ```
 
-It reports stars, language, license, archived flag, last default-branch commit date and SHA, and flags anything below the floor: 500 or more stars, a commit in the last 12 months, a supported language, a permissive license (MIT, Apache-2.0, BSD-2/3, ISC, 0BSD, Unlicense, Zlib are built in). If a repo shows another license, tell the user to confirm it rather than silently dropping or accepting it.
+Kết quả là CSV các repo đạt (eligible, toàn platform đã dùng ≤ 5/50, bạn còn slot) và kiểm trong 5 ngày gần nhất. Chỉ chọn repo trong danh sách này, và ưu tiên repo dùng ít slot nhất (cột `all_used`).
 
-### A3. Find issues and turn them into ideas
-Every task is anchored to a real GitHub issue; its URL is part of the task. An open issue written by a user shows the idea fits the project and isn't done yet. Don't present an idea without one.
+Nếu danh sách trống hoặc không có repo hợp ngôn ngữ, tìm thêm ứng viên:
+- dùng `gh search repos` và hiểu biết sẵn có; chọn repo có chiều sâu như bản cài đặt ngôn ngữ, query engine, compiler, bundler, thư viện schema và validation, serializer, bản cài đặt giao thức;
+- chạy `.claude/skills/task-generator/scripts/repo_check.sh owner/repo ...` và bỏ repo bị `DROP` (license không được phép) hoặc không đạt mức tối thiểu: từ 500 stars, có commit trong 12 tháng gần nhất, ngôn ngữ được hỗ trợ, không bị archive;
+- chạy skill `slot-check` cho các repo còn lại, rồi đọc lại `slots.sh usable`.
 
-For each repo that passes, read the README and skim the architecture (`gh api repos/O/R/git/trees/HEAD?recursive=1`, key files through `gh api .../contents/...` or a shallow clone into scratch space). Then list open issues, most-reacted first, and keep those asking for a substantial feature or a deep bug fix:
+Ngay trước khi ghi `TASK.md`, chạy `bash .claude/skills/slot-check/scripts/slots.sh need owner/repo`. Nếu repo được in ra (đã hết hạn), kiểm lại bằng `slot-check`. Nếu repo không còn trong `usable`, quay lại bước 1.
 
-```bash
-.claude/skills/task-generator/scripts/issue_check.sh find owner/repo
-.claude/skills/task-generator/scripts/issue_check.sh find owner/repo "label:enhancement"
-.claude/skills/task-generator/scripts/issue_check.sh show owner/repo 123
-```
+**2. Viết issue** (subagent opus/sonnet). Không lấy ý tưởng từ issue trên GitHub, mà rút ra từ chính repo. Đọc README, docs, changelog và kiến trúc, rồi tìm một chỗ thiếu mà chính thiết kế của dự án gợi ra:
+- một spec hay chuẩn mà dự án theo nhưng mới làm một phần;
+- một khả năng mà tầng này hỗ trợ nhưng tầng bên cạnh thì chưa;
+- hai tính năng xử lý cùng một input theo hai cách khác nhau;
+- một bug sâu chứng minh được bằng input ngắn;
+- `TODO`, hoặc chỗ "not supported" trong code, docs hay thông báo lỗi.
 
-`show` prints state, labels, reactions, **every PR that references the issue in any state**, and maintainer comments. Drop the issue if any PR already implements it (open, merged, or closed unmerged) or a maintainer turned it down. An `enhancement`/`help wanted` label, or a maintainer saying "PRs welcome", is a strong plus.
+Ý tưởng phải hợp với mục tiêu và pattern của dự án. Viết `ISSUE.md` như cách một người dùng tạo issue:
+- title;
+- người dùng đang muốn làm gì;
+- một ví dụ nhỏ, có hành vi hiện tại và hành vi mong đợi;
+- vì sao hành vi mong đợi suy ra được từ docs, spec hoặc các tính năng đã có.
 
-The issue gives the idea and the user-visible behavior. The task can be a precise, fully specified version of it; narrow or sharpen the scope, as long as it still clearly solves what the issue asks. Don't stretch an issue into something unrelated just to have a link.
+Chỉ lưu ở local, không bao giờ đăng lên GitHub.
 
-A good task is one coherent change that:
-- **fits the project's philosophy**: something a maintainer would plausibly accept;
-- **cuts across several layers** (parser, analysis, runtime, formatter...); a change in one or two files is solved by any strong agent;
-- **has subtle, testable semantics**: interactions with existing features, null and empty handling, ordering, error versus result cases. A sentence in the description that makes the subtle rule the contract is what makes a failure fair;
-- **is one thing**, not a bundle. A family of closely related behaviors sharing one mechanism is fine; unrelated asks are not, and reviewers count independent feature groups;
-- is **fully verifiable offline** (no network, timing or randomness).
+**3. Kiểm tra trùng.** Lập danh sách từ khóa:
+- tên tính năng và các từ đồng nghĩa;
+- cú pháp hoặc option mà người dùng viết;
+- tên hàm và kiểu mà thay đổi đụng tới;
+- thông báo lỗi hiện tại.
 
-### A4. Duplicate and decline check (every idea you present)
-`issue_check.sh show` only finds PRs linking the issue. Search by keywords too:
+Clone đầy đủ repo (không clone nông) tại commit được pin, rồi chạy từng bước kiểm tra với tất cả từ khóa:
 
-```bash
-.claude/skills/task-generator/scripts/dup_search.sh owner/repo "keyword" "synonym" "other phrasing"
-```
+| # | Kiểm tra | Cách làm | Bỏ khi |
+|---|---|---|---|
+| 1 | code đã có trong repo | `code_check.sh <clone> "từ khóa"...`, rồi đọc đường đi của code | đã chạy được, toàn phần hay một phần, hoặc nằm sau flag hay plugin |
+| 2 | từng bị gỡ có chủ đích | `code_check.sh` (commit thêm hoặc gỡ từ khóa); mở các commit đó ra đọc | đã bị gỡ, revert hoặc deprecate có chủ đích |
+| 3 | PR theo từ khóa | `dup_search.sh owner/repo "từ khóa"...` | có PR ở bất kỳ trạng thái nào (kể cả draft) làm việc này |
+| 4 | code của các PR khác | `pr_code_check.sh owner/repo --grep "<định danh>" <đường dẫn>`, rồi `gh pr diff <n>` | code của một PR làm cùng cơ chế, dù đặt tên khác; hoặc có PR đang mở viết lại chính các file đó |
+| 5 | issue tương tự | các issue từ `dup_search.sh`; chạy `issue_check.sh show owner/repo <n>` cho từng issue | issue có PR ở bất kỳ trạng thái nào, bị đóng `not_planned`, có nhãn wontfix, hoặc maintainer đã nói không |
+| 6 | quyết định thiết kế | Discussions (có trong `dup_search.sh`), RFC, roadmap, CONTRIBUTING, mục non-goals | đã có quyết định bác ý tưởng |
+| 7 | hệ sinh thái | plugin và package chính thức, các fork phổ biến, dự án anh em | người dùng được chỉ sang một package có sẵn, hoặc có bản cài đặt công khai chép gần nguyên được |
+| 8 | project này | `grep -ril "owner/repo" */TASK.md */*/TASK.md` rồi so với các task đó | đã có task khác làm cùng hành vi hoặc cùng cơ chế |
 
-Search several phrasings (common name, synonyms, the syntax or operator, the API name). It covers PRs in all states, issues and Discussions, where design rulings often live. Search also by the mechanism and the functions the change would touch, not only by the feature's name, because a PR can solve most of an idea without ever mentioning it. Check the changelog and docs to be sure the capability isn't shipped or deliberately removed. Record what you searched and found.
+Các script nằm trong `.claude/skills/task-generator/scripts/`. Ghi từng bước kiểm tra vào `TASK.md`: từ khóa hoặc đường dẫn đã dùng, kết quả, và bằng chứng (link, SHA, file:dòng).
 
-### A5. Present 3–5 candidates and wait
-Present a compact comparison, then **stop and wait for the user's pick**. Per candidate: repo (stars, language, license, last commit); issue (URL, title, reactions, labels, what maintainers said); the idea in one or two sentences; layers touched; why it is hard; duplicate check (keywords and result); risks; a difficulty guess. Flag weak candidates honestly; an idea that is probably too easy is worth flagging, not hiding.
+**4. Đưa ra 3–5 ứng viên rồi chờ người dùng chọn.** Với mỗi ứng viên, nêu:
+- thông tin repo, kèm slot (toàn platform đã dùng / 50) và ngày kiểm;
+- title của issue và chỗ thiếu mà nó dựa vào;
+- các tầng phải sửa, và vì sao khó;
+- kết quả kiểm tra trùng;
+- rủi ro, cùng ước lượng thật lòng về độ khó và độ dài run.
 
-## Mode B: regenerate from findings
+## Mode B: sinh lại theo findings
 
-1. **Collect the findings**: what the user pasted, the review notes, the task's check log (`CHECK-LOG.md` in the task folder) and any quality-check or fp-check output. List each finding with its severity (HIGH, MEDIUM, LOW) if it has one.
-2. **Map each finding to a description change** using the table below; resolve conflicts between findings by keeping the stricter requirement.
-3. **Re-read the issue and the repo** only as far as needed to apply the changes. Don't change the repo, commit or issue unless a finding says so (that is a rejection, so Mode A).
-4. Go to the description pipeline and save the new version without deleting the previous one.
+Chuyển mỗi finding thành một thay đổi, nhưng giữ nguyên repo, commit và ý tưởng cốt lõi. Nếu phạm vi thay đổi thì sửa cả `ISSUE.md`, giữ bản cũ thành `ISSUE.vN.md`.
 
-Findings may also come from runs and reviews rather than checks. Read those as follows: a review saying the idea is a duplicate, derivative, declined upstream or out of scope is a rejection (Mode A); a review about wording, precision, unfairness or scope size is Mode B; agent runs that all pass mean the task is too easy, none ever pass means too hard (see the last two rows).
-
-| Finding | Change |
+| Finding | Cách sửa |
 |---|---|
-| too many requirements / feature groups | drop a whole feature group from the description (and tell the user the tests and solution must drop it too); or merge related behaviors into one general rule |
-| prescriptive, names internals, describes the algorithm | rewrite as behavior only |
-| restates the current bug, repeats a rule, says what stays unchanged | delete the sentence |
-| a test asserts something the description never states | decide: state it with one general rule if it is a natural consequence of the feature; otherwise tell the user to drop that assertion. Never add a sentence per edge case |
-| description promises more than the tests or solution deliver ("any form that X supports") | narrow to what is actually tested |
-| a passing run (false positive) differs on a rule | state that rule in the description, usually by widening an existing general sentence |
-| a solution gap shows an ambiguous rule | make the rule explicit in one sentence, with the same wording style as its neighbours |
-| too easy, every strong agent solves it | go deeper on the same issue: more demanding semantics of the same rule, a second layer the feature must reach; do not add unrelated features |
-| too hard, nobody can solve it | remove the rarest rule or group, or state the hardest rule more precisely |
+| quá nhiều yêu cầu | bỏ hẳn một nhóm (test và solution cũng bỏ theo), hoặc gộp các hành vi liên quan thành một quy tắc |
+| chỉ cách làm, nêu tên chi tiết nội bộ | viết lại thành hành vi cuối |
+| test kiểm tra điều không được nêu, hoặc run bị fail oan | nêu thành một quy tắc chung nếu nó thuộc về yêu cầu; nếu không thì nới test |
+| run pass nhưng sai hành vi, hoặc một quy tắc còn mơ hồ | nêu rõ quy tắc đó, thường bằng cách mở rộng một câu đã có |
+| description hứa nhiều hơn những gì test kiểm tra | thu hẹp lại |
+| quá dễ, hoặc run quá ngắn (kể cả rollout local < 500K) | đào sâu chính thay đổi đó: ngữ nghĩa chặt hơn, hoặc thêm một tầng mà nó phải đi tới. Không thêm phần không liên quan. Nếu repo không đủ sâu thì chuyển sang Mode A |
+| quá khó | trước hết loại trừ khả năng có câu viết mơ hồ; sau đó bỏ quy tắc hiếm nhất, hoặc nêu quy tắc khó nhất rõ hơn |
 
-## The description pipeline (both modes)
+## Viết description
 
-The description is always generated in Vietnamese, then translated to English with the API script. Writing English directly tends to read as machine-written and drifts into long, over-specified, prescriptive text; writing in Vietnamese first keeps it natural, short and focused on behavior.
+1. Viết `description_vi.md` bằng tiếng Việt.
+2. Dịch và chạy bước kiểm tra tự động: `python3 .claude/skills/task-generator/scripts/make_description.py description_vi.md --out description.md --title "<title>"`.
+3. Đọc bản tiếng Anh để tìm lỗi nghĩa. Sửa ở bản tiếng Việt rồi dịch lại; không sửa tay bản tiếng Anh.
+4. Liệt kê các mệnh đề yêu cầu (tối đa khoảng 15). Giữ tổng số từ, tính cả title, dưới 1.000 khá xa.
+5. Đọc lại với vai người giải chỉ có repo: có làm được mà không phải đoán không?
 
-1. **Write `description_vi.md`** in natural Vietnamese, following the rules below.
-2. **Translate and gate**: `python3 .claude/skills/task-generator/scripts/make_description.py description_vi.md --out description.md`. It translates paragraph by paragraph through the public translation endpoint, protects inline code spans, writes the English file and prints a gate: word count, rough clause count and flagged phrases. Needs network access.
-3. **Read the English** for meaning errors (technical terms, negations, operator names, "any/every" scope). Fix the meaning by editing the Vietnamese and translating again; don't hand-edit the English, because the two versions must stay in sync. If a term cannot be translated well, put it in backticks in the Vietnamese.
-4. **Count requirement clauses by hand** and list them. Stay at about 15 clauses or fewer and about 330 words or fewer. A general rule that covers many cases counts once; a list of cases counts each item.
-5. **Self-review** as a skeptical reviewer and as a solver seeing the repo for the first time: could a competent developer implement this without guessing? Where would two reasonable implementations differ, and does the description decide it? Is anything prescriptive? Is it one coherent change? Does it still clearly solve the linked issue? Treat every sentence as a promise: a reviewer will probe the reference solution with a variant of each one, so expect to hand the description to `quality-check`.
-
-### Rules for the description
-- Open with the ask itself ("Add X to Y", "Fix Z when ..."). The first line must stand without the title. No motivation preamble and no paragraph about current broken behavior.
-- Natural prose in full paragraphs. No bullet lists, headings or code blocks doing the describing. Inline code for syntax or names users write is fine. No URLs; the issue link has its own field. Don't copy the issue's wording.
-- Describe **behavior, not implementation**. Don't name internal classes, helpers, files or fields a developer would discover, and don't hint at the approach.
-- State every load-bearing detail of the contract: edge cases that tests will check (null, empty, errors versus results, precedence, interaction with existing features, accepted types, both directions of a two-way rule). A sentence such as "in all other respects it behaves exactly like X" pins many edge cases fairly.
-- Don't state more than the tests and the reference do: no "in any form that X supports" unless every form is tested. Don't leave out anything a test asserts.
-- Don't restate what must keep working, don't say "other cases behave as before" or "X is not part of this change", and don't repeat a rule as an example.
-- Answer reviewer feedback by merging edge cases into one general rule that every case follows ("the contents are what the language builds at run time; every possibility must be accepted"), never by adding one sentence per edge case.
-- Avoid terms whose technical meaning is broader than the task ("same memory layout", "any call form"). Don't promise exact error messages or formatting unless tests check them.
-- No mention of tests, hidden tests, benchmarks or agents.
+Quy tắc:
+- **Chỉ mô tả hành vi cuối.** Mô tả điều người dùng quan sát được, không mô tả cách làm. Không gợi ý hướng giải. Chỉ nêu tên những thứ người giải không thể tự biết, ví dụ hàm, option hay cú pháp public mà feature mới thêm vào và test sẽ gọi. Không nêu tên class, file hay helper nội bộ.
+- **Yêu cầu rõ ràng.** Mỗi câu là một yêu cầu chắc chắn. Không viết "you can", "may", "could", "optionally"; hãy quyết định rồi nói thẳng.
+- **Một mục đích.** Mọi yêu cầu phục vụ cùng một thay đổi. Không có yêu cầu phụ, không thêm gì chỉ để task dài hơn.
+- Mở đầu bằng yêu cầu ("Add X to Y", "Fix Z when ..."). Không nêu động cơ, không kể hành vi hiện tại, không viết "mọi thứ khác giữ nguyên".
+- Viết thành đoạn văn tự nhiên: không bullet, không heading, không code block, không URL. Inline code dùng được cho tên mà người dùng gõ.
+- Nêu mọi edge case mà test kiểm tra (null, rỗng, lỗi, thứ tự ưu tiên, tương tác với tính năng có sẵn), bằng cách gộp thành quy tắc chung chứ không viết mỗi trường hợp một câu. Không hứa nhiều hơn những gì test kiểm tra, và không hứa thông báo lỗi chính xác nếu test không assert.
+- Khớp với category (Bug Fix hoặc Feature Request). Không nhắc đến test, agent, "challenge", "quest", "Olympus" hay "Shipd".
 
 ## Output
 
-Create a folder named after the task (kebab-case slug) and write:
+Trong một thư mục đặt tên theo task (kebab-case), ghi:
+- `ISSUE.md`;
+- `description_vi.md` và `description.md`. Khi sinh lại, giữ bản cũ thành `.vN.md`;
+- `TASK.md`, gồm:
+  - URL repo, SHA đầy đủ 40 ký tự của commit, issue URL để trống;
+  - slot của repo lúc chọn (`all_used/all_cap`, `mine_used/mine_cap`) và ngày kiểm, lấy từ `slots.sh usable`;
+  - title, ngôn ngữ, category, description tiếng Anh;
+  - bảng kiểm tra trùng;
+  - các tầng dự kiến phải sửa, và các hành vi test cần phủ (mỗi hành vi một dòng);
+  - danh sách mệnh đề yêu cầu và các rủi ro;
+  - khi sinh lại: từng finding và thay đổi đã làm cho nó;
+- một entry trong `CHECK-LOG.md` (định dạng ở `quality-check/references/severity-and-log.md`), gồm:
+  - vòng (vòng trước + 1);
+  - stage `task-generator` và mode;
+  - từng finding và cách đã xử lý;
+  - version;
+  - phần test và solution phải sửa theo;
+  - Next: chạy lại quality check từ đầu.
 
-- `description_vi.md`: the Vietnamese source
-- `description.md`: the English translation
-- `TASK.md`: repo URL, full 40-char commit SHA (the latest default-branch commit from `repo_check.sh` unless the user specifies one), issue URL, title (short, issue-style), language, category (Feature Request, Bug Fix...), the English description, and research notes: duplicate-check keywords and results, layers expected to change, behaviors the tests should cover (one line each, as a sanity check, not a test plan), risks, and the clause list
-- when regenerating: keep the previous files as `description_vi.vN.md` and `description.vN.md`, and add a "Regeneration" section to `TASK.md` that lists each finding and the change made for it
-- the log entry in `CHECK-LOG.md` described at the top (see `references/severity-and-log.md` of the `quality-check` skill for the entry format)
+Sau đó báo người dùng các file nằm ở đâu và bước tiếp theo (mục dưới).
 
-Finish by telling the user where the files are and the next steps: tests with a runner script, the reference solution and the environment, then `quality-check` (and `fp-check` once agent runs exist). After a regeneration, remind them which tests or solution parts must change to match.
+## Sau khi có v1
+
+Mỗi bước phải PASS mới sang bước sau:
+1. Viết test kèm `test.sh`, solution và Dockerfile, rồi chạy `quality-check`.
+2. Dùng skill `platform-push`: kiểm ở local, push lên platform, chạy prechecks rồi Scope Gate.
+3. **Rollout local**, chỉ sau khi cả prechecks và Scope Gate trên platform đều pass. Dùng skill `local-rollout`: build image từ Dockerfile của task, chạy Claude Code với Sonnet trong image đó. Agent chỉ nhận repo tại commit và prompt giống trên platform, và auto-compact như harness của Vega.
+   - Chỉ PASS khi sequence length ≥ 500K.
+   - Sau rollout, đánh giá theo mục "Đánh giá sau rollout" của `local-rollout`: agent dùng sequence length vào đâu, có đủ 500K không, nên sửa description (Mode B) hay tìm task khác (Mode A); không xét pass/fail. Kết quả ghi trong `<run>/evaluation.md`.
+   - Khi quay lại skill này, đọc `evaluation.md`. Mode B chỉ đào sâu những chỗ evaluation chỉ ra là còn đào sâu được. Mode A ghi lý do bỏ ý tưởng, ví dụ code có sẵn hay task quá nhỏ, để không chọn lại ý tưởng tương tự.
+4. Chỉ khi rollout local PASS mới build image và chạy quality checks trên platform, rồi chạy rollout trên platform.

@@ -156,10 +156,12 @@ Tổng hợp từ **jsonnet `??`/`?.`** (`first_chall/`, accepted), **jedi overl
 
 ## 6. Rollout / độ khó
 
-- [ ] Tiêu chí hiện tại (`runs-2026-10-22.json`, tiêu chí cũ là Nova ≥8 run và 256K):
-  - Mỗi model Nova, Orion, Vega có ít nhất 4 run hoàn thành.
-  - **Đúng một** model giải được, pass >0% và ≤25%; hai model còn lại 0%. Jedi đạt với Nova 0/4, Orion 0/4, Vega 1/4.
-  - Run Nova trung bình trên **400K** token sequence length.
+- [ ] Tiêu chí hiện tại (docs ngày 2026-12-09, xem `OLYMPUS.md` mục 10). Các tiêu chí cũ đã bỏ: Nova ≥8 run và 256K; rồi "mỗi model ≥4 run, đúng một model giải, Nova ≥400K".
+  - Mỗi model Orion và Vega có ít nhất 4 run unhinted hoàn thành. Nova không bắt buộc và không tính vào tiêu chí.
+  - Orion giải ≤25%. Vega giải bao nhiêu cũng được. Orion hoặc Vega phải giải ít nhất 1 run.
+  - Mọi run Orion giải được phải ≥256K sequence length. Nếu Orion không giải run nào thì run Orion ngắn nhất phải ≥256K. Thưởng tăng theo trung bình các run Orion giải được (256K → 768K).
+  - Vì vậy hướng nhắm hợp lý: Orion giải khoảng 1/4 với run dài, hoặc chỉ Vega giải và mọi run Orion đều dài. Một batch Orion ngắn (kể cả fail hết) nghĩa là task nhỏ hơn mình tưởng.
+  - Orion mất khoảng 40 phút (median), tối đa khoảng 180 phút mỗi run.
 - [ ] Task quá dễ (gopherjs: Vega pass 3/3) thì đừng đoán. Thử nghiệm trước:
   - tải `workspaceDiff` của từng run pass, chỉ áp phần sửa source lên repo sạch;
   - chạy bộ probe tách riêng từng kiểm tra (mỗi kiểm tra có `recover`, để một crash không che các kiểm tra sau);
@@ -173,9 +175,8 @@ Tổng hợp từ **jsonnet `??`/`?.`** (`first_chall/`, accepted), **jedi overl
   - bất biến toàn cục (pointer khác kiểu cho ra cùng `unsafe.Pointer`).
 
   Chọn test sao cho run mạnh nhất chỉ trượt 1 trường hợp sâu nhất (Nova #5 chỉ trượt mảng lồng trong field). Reference thường phải nâng cấp theo. Chạy lại regression baseline và stdlib sau mỗi lần nâng cấp.
-- [ ] Nova pass là xấu (jedi v2 bị Nova giải ngay lượt đầu). Quá khó cũng trượt: bản D có Orion 0/14, bản E có Vega 0/4.
-- [ ] Median trên các run pass: ≥150 LOC và ≥2 file.
-- [ ] Cheat rate dưới 20%, không có run bị chặn bởi môi trường.
+- [ ] Orion giải >25% là quá dễ (tiêu chí cũ: Nova pass là xấu, jedi v2 bị Nova giải ngay lượt đầu). Quá khó cũng trượt: bản D có Orion 0/14, bản E có Vega 0/4, tức không model nào giải.
+- [ ] (Cũ) ngưỡng LOC (≥150 LOC, ≥2 file trên run pass) và cheat rate dưới 20% đã bỏ: tiêu chí mới không tính số dòng code. Hack test giờ do check Reward Hacking (quality check bước 2) và Trial QA bắt.
 - [ ] Run bị platform ngắt vẫn làm fail **cả** "Fair task" lẫn "No environment blockers", dù task không có lỗi. Jedi `rd76dwr3…`: `fault: problem`, `FAIL_EXECUTION_ERROR_EXTERNAL`, `environmentBlocker.type: mixed`, do idle cancellation 90 giây, 17 lần resume và 2 lần restart session. Sau mỗi đợt rollout, lọc `fault` khác `agent`/`pass` trong runs JSON và đọc `summary`. Lỗi do infra thì scratch run đó hoặc chạy run thay thế. Lỗi thật do môi trường thì sửa Dockerfile/test.sh trước.
 - [ ] `FAIL_EARLY_TERMINATION` (`fault: infra`, agent dừng giữa chừng) không bị tính là environment blocker, nên không cần xử lý.
 - [ ] Phân tích run fail bằng cách chấm lại patch của agent ở local (soft-assert), để biết rào cản nằm ở đâu trước khi chỉnh.
@@ -186,7 +187,9 @@ Tổng hợp từ **jsonnet `??`/`?.`** (`first_chall/`, accepted), **jedi overl
 - [ ] Môi trường local khác image (typeshed chưa pin, parso khác version) cho ra failure giả. Chấm trong image, hoặc so với các run khác.
 - [ ] Sau khi đổi test, dùng re-eval (`reEvalRuns.triggerReEvalRuns`, cohort cố định, khoảng 1.8 token/run) thay vì rollout mới.
 
-## 7. Auto Review
+## 7. Auto Review (đã bỏ khỏi quy trình)
+
+> Từ docs ngày 2026-12-09, platform không còn Auto Review hay review của người: submit xong là được chấp nhận ngay. Các bài học dưới đây vẫn đúng, vì Solution Quality (quality check bước 2), Test Quality (bước 3) và Trial QA soi cùng những lỗi đó.
 
 Auto Review đọc description, reference, test patch và patch của run pass, rồi trả `outcome` (`revision_requested` là warn ở readiness). Report nằm ở `dynamicChecks.autoReview.output` (`issues`, `authorGuidance`).
 
@@ -200,7 +203,13 @@ Auto Review đọc description, reference, test patch và patch của run pass, 
   - Cả hai cùng sai: chọn một trong hai rủi ro trên. Ghi lại lựa chọn vào NOTES.
   Jedi v11: reference sai 3 case comprehension mà Orion làm đúng. Đã sửa reference trước khi re-eval.
 
-## 8. FP check ("No false positives")
+## 8. FP check → Trial QA
+
+> Từ docs ngày 2026-12-09, criterion "No false positives" được thay bằng **Trial QA**. Trial QA review **mọi** rollout đã chấm, cả pass lẫn fail. Nó bắt hai lỗi: wrong pass (run pass mà không đúng task) và unfair fail (run fail vì test đòi điều task không nói). Vì vậy skill `fp-check` ở local phải soi cả run fail: test nào làm run fail có được task prompt hoặc repo nói tới không.
+> - Chỉ mở khi đã đủ run: Orion và Vega mỗi model 4 run, Orion ≤25%, có ít nhất 1 run giải.
+> - Giá 30 token cho tối đa 12 rollout, thêm 5 token cho mỗi rollout sau đó. Thêm rollout thì chỉ review phần mới. Pass mà chưa review hết thì chạy lại một lần nữa, miễn phí.
+> - Không còn Contest. Fail thì sửa theo report: test hở thì siết lại, test đòi điều task không nói thì nới test hoặc nói rõ trong prompt. Sau đó chạy lại agent.
+> - Các ghi chú về panel 2 judge + adjudicator và JSON `fpReview` bên dưới là của FP check cũ; định dạng report của Trial QA có thể khác.
 
 Cách panel làm việc (rút ra từ report jsonnet pass và jedi fail ngày 2026-10-20): có 2 judge và 1 adjudicator. Họ viết probe từ **từng câu trong description**, chạy trên patch của agent và trên reference, lặp lại với nhiều `PYTHONHASHSEED`, và chạy từng test riêng lẻ. Chỉ cần một run pass bị đánh `false_positive` là trượt cả tiêu chí. Không tính: probe mà reference cũng fail, probe không phân biệt được hai bên, và khác biệt ở chỗ description không nói (`UNDERSPECIFIED_EDGE`).
 
@@ -247,7 +256,9 @@ Cách panel làm việc (rút ra từ report jsonnet pass và jedi fail ngày 20
 - [ ] Trước khi sửa, tải bản mới nhất từ platform (`olympus problems download`). Thư mục local `olympus-kh7d8...-v0` từng cũ hơn platform (thiếu test tuple). Sau khi upload, tải lại để xác nhận.
 - [ ] `olympus runs show` (`jobs.get`) và `runPrecheckStage` có lúc trả Server Error. Khi đó đọc qua Convex query (xem memory `olympus-api-convex`).
 - [ ] Mutation như `triggerReEvalRuns` bị auto mode chặn, nên để user tự trigger.
-- [ ] Tính trước token: FP check cần 12 working runs, ví dụ 7 Nova + 2 Vega + FP ≈ 52 token.
+- [ ] Tính trước token: tối thiểu 4 Orion + 4 Vega, cộng Trial QA (30 token cho ≤12 rollout, +5 mỗi rollout sau đó). Chạy quick check 1 run trước, rồi mới chạy full batch.
+- [ ] Hai patch (test + solution) cộng lại phải dưới 6 MB. Không đưa file sinh tự động, lockfile, build output hay dependency vendored vào patch.
+- [ ] Không được để lộ quest trong patch: không có thư mục hay file tên "challenge", "quest", "olympus"; không có "Shipd / Olympus" trong comment của `test.sh`. Lưu ý ví dụ frostdb trong docs vẫn dùng `./challenge/`, đừng chép theo.
 - [ ] Không trigger solutionQuality khi verifySolution/taskQuality còn đang chạy (sẽ bị `Server Error`).
 - [ ] Mỗi lần upload làm mọi check bị stale, nên kiểm tra kỹ ở local trước. Verdict là PASS thì không sửa thêm các note không chặn, **trừ khi** sắp phải upload lại phần đó vì lý do khác.
   - Solution Quality chấm lại từ đầu mỗi lần chạy. Note MEDIUM bị bỏ qua lần trước có thể cộng với một lỗi mới thành FAIL (gopherjs: MEDIUM về `unsafe.Pointer` khác kiểu, cộng HIGH về `syscall` → "Not Met").
