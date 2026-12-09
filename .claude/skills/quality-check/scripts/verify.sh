@@ -3,28 +3,26 @@
 # usage: verify.sh <submission-dir> [--repeat N] [--new-pkg PATTERN]...
 # Language-agnostic: relies only on test.sh <base|new> emitting junit. Needs: docker, a cloned repo dir (see Makefile 'clone'), test.patch containing test.sh, solution.patch.
 set -uo pipefail
+# Git Bash: docker gets C:/... paths and no MSYS path conversion (it mangles "-v /c/x:/out" into "C:\x;C")
+export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'
+wpwd() { pwd -W 2>/dev/null || pwd; }
 D="${1:?usage: verify.sh <dir> [--repeat N] [--new-pkg PATTERN]...}"; shift
 REPEAT=3; PKGS=()
 while [ $# -gt 0 ]; do case "$1" in
   --repeat) REPEAT="$2"; shift 2;;
   --new-pkg) PKGS+=(--new-pkg "$2"); shift 2;;
   *) echo "unknown arg $1"; exit 2;; esac; done
-HERE="$(cd "$(dirname "$0")" && pwd)"
+HERE="$(cd "$(dirname "$0")" && wpwd)"
 cd "$D" || exit 2
-D=$PWD
+D=$(wpwd)
 repo=$(ls -d */.git 2>/dev/null | head -1 | xargs -r dirname)
 [ -n "$repo" ] || { echo "no cloned repo here; run: make clone"; exit 2; }
 OUT="$D/checks/verify-$(date +%F-%H%M)"; mkdir -p "$OUT"
-TAG="qc-verify-$(basename "$D" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9\n-' '-')"
-
-# standalone clone at the pinned commit (no patch leftovers; /app needs a real .git)
-W=$(mktemp -d); git clone -q -c advice.detachedHead=false --no-hardlinks "$D/$repo" "$W/src" || exit 2
-trap 'rm -rf "$W"' EXIT
-git -C "$W/src" submodule update --init --recursive -q 2>/dev/null
-rm -f "$W/src/.dockerignore"
-docker build -q --platform linux/amd64 -f "$D/Dockerfile" -t "$TAG" "$W/src" >"$OUT/build.log" 2>&1 \
-  || { echo "FAIL  docker build (see $OUT/build.log)"; tail -20 "$OUT/build.log"; exit 1; }
-echo "PASS  docker build"
+# the task's single image (shared with fp-check and local-rollout; rebuilt only when Dockerfile/commit/base change)
+TAG=$(bash "$HERE/../../_shared/task_image.sh" "$D" --repo "$D/$repo" 2>"$OUT/build.log") \
+  || { echo "FAIL  docker build (see $OUT/build.log and $D/image-build.log)"; cat "$OUT/build.log"; exit 1; }
+cp "$D/image.json" "$OUT/image.json"
+echo "PASS  docker image $TAG ($(docker image inspect --format '{{.Id}}' "$TAG" | cut -c8-19))"
 
 run_mode() { # label withSolution mode run#
   local label=$1 sol=$2 mode=$3 n=$4 xml="$OUT/$1-$3-$4.xml"

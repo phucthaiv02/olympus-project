@@ -5,12 +5,14 @@
 #   <probe-file> is mounted at /probes/<name>; the command (default: python) is run as: <command> /probes/<name>
 #   The probe must print one JSON object per line: {"probe": "<id>", "result": "<short string>"}
 set -uo pipefail
-D="$(cd "${1:?usage: run_probe.sh <submission-dir> <patch|-> <probe-file> <out.jsonl> [command...]}" && pwd)"; PATCH="$2"; PROBE="$(cd "$(dirname "$3")" && pwd)/$(basename "$3")"; OUTF="$(cd "$(dirname "$4")" && pwd)/$(basename "$4")"; shift 4
+# Git Bash: docker gets C:/... paths and no MSYS path conversion (it mangles "-v /c/x:/out" into "C:\x;C")
+export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'
+wpwd() { pwd -W 2>/dev/null || pwd; }
+D="$(cd "${1:?usage: run_probe.sh <submission-dir> <patch|-> <probe-file> <out.jsonl> [command...]}" && wpwd)"; PATCH="$2"; PROBE="$(cd "$(dirname "$3")" && wpwd)/$(basename "$3")"; OUTF="$(cd "$(dirname "$4")" && wpwd)/$(basename "$4")"; shift 4
 CMD=("${@:-python}")
-HERE="$(cd "$(dirname "$0")" && pwd)"
-TAG="fp-grade-$(basename "$D" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9\n-' '-')"
-docker image inspect "$TAG" >/dev/null 2>&1 || { echo "image $TAG missing: run grade_run.sh once first (it builds it)"; exit 2; }
-T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+HERE="$(cd "$(dirname "$0")" && wpwd)"
+TAG=$(bash "$HERE/../../_shared/task_image.sh" "$D" 2>"$OUTF.build.err") || { echo "no task image, see $OUTF.build.err"; cat "$OUTF.build.err"; exit 2; }
+T=$(cd "$(mktemp -d)" && wpwd); trap 'rm -rf "$T"' EXIT
 if [ "$PATCH" != "-" ]; then python3 -I "$HERE/strip_diff.py" "$PATCH" "$T/code.patch" --drop-from "$D/test.patch" >/dev/null; else : > "$T/code.patch"; fi
 cat >"$T/inner.sh" <<INNER
 cd /app && git config --global --add safe.directory /app

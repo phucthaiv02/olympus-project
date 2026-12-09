@@ -16,15 +16,15 @@ Mục đích: biết trước task có đủ dài hay không (sequence length �
 ## Agent nhận gì
 
 Giống một run Vega trên platform (harness `claude_code`):
-- repo ở `/app` tại commit, trong image build từ Dockerfile của task, chưa apply patch nào;
+- repo ở `/app` tại commit, trong **image duy nhất của task** (`_shared/task_image.sh`, cùng image với quality-check và fp-check), chưa apply patch nào. Như trên platform: shallow clone đúng một commit, rồi commit `pre-agent baseline` lúc container khởi động, nên `git log` chỉ có hai commit và `git status` sạch;
+- chạy bằng user `model` (uid 1000, `HOME=/home/model`); Claude Code không nằm trong image mà mount read-only từ volume `olympus-claude-code` ở `/opt/harness`;
+- mạng: container nằm trong network nội bộ `olympus-rollout-int`, chỉ ra được `api.anthropic.com` qua proxy `olympus-egress` (`local-rollout/egress/`); host khác bị chặn, giống platform (proxy tới model gateway, host khác trả Forbidden). Request bị chặn ghi ở `egress.log`;
 - prompt = `prompt_template.md` với `{{DESCRIPTION}}` thay bằng `description.md`;
 - không có `test.patch`, `solution.patch`, `ISSUE.md` hay ghi chú nào của task;
 - không có công cụ web;
 - auto-compact theo mặc định của Claude Code.
 
-Khác platform ở hai điểm:
-- Container phải có mạng để gọi API, nên agent về lý thuyết có thể tải gói. Nếu `stream.jsonl` cho thấy agent cài gói qua mạng, ghi rõ trong log.
-- Image rollout có thêm `curl` và Claude Code.
+Còn khác platform: phiên bản Claude Code (cài lại bằng `--update-harness`), và giới hạn CPU/RAM của container (platform chạy trên Modal, không rõ cấu hình). `--open-network` bỏ giới hạn mạng; chỉ dùng khi cần gỡ lỗi, và ghi rõ trong log nếu dùng.
 
 **Đã đối chiếu với trajectory thật** (Vega, challenge kh720vmd… v1, lưu ở `platform-trajectories/llgo/`):
 - Message đầu tiên agent nhận giống hệt `description.md`, không có lớp bọc nào. Vì vậy `prompt_template.md` chỉ là `{{DESCRIPTION}}` (đã đánh dấu `.verified`).
@@ -40,13 +40,13 @@ bash .claude/skills/local-rollout/scripts/rollout.sh <task-dir> <repo-clone> [--
 ```
 
 Script làm theo thứ tự:
-1. Build image task từ Dockerfile trên bản clone sạch tại commit.
-2. Build image rollout (thêm Claude Code).
-3. Chạy `claude -p --model "sonnet[1m]"` và lưu `stream.jsonl`.
+1. Lấy image của task bằng `_shared/task_image.sh`: dùng lại nếu Dockerfile, commit và base image không đổi, ngược lại build mới.
+2. Đảm bảo có volume Claude Code, network nội bộ và proxy; tạo user `model`, commit `pre-agent baseline`.
+3. Chạy `claude -p --model "sonnet[1m]"` bằng user `model` và lưu `stream.jsonl`.
 4. Lưu thay đổi của agent vào `workspace.diff`. Không chấm test: rollout local chỉ đo sequence length, pass hay fail là việc của rollout trên platform.
 5. Tính sequence length bằng `seqlen.js`: trong mỗi đoạn giữa hai lần compact, lấy request lớn nhất (prompt cộng output), rồi cộng các đoạn lại, đúng như cách platform tính.
 
-Kết quả nằm ở `<task-dir>/rollouts/<thời-điểm>/`; xem `summary.txt` và `seqlen.json`. Một run có thể mất tới 3 giờ, nên chạy nền (`run_in_background`) và chờ thông báo.
+Kết quả nằm ở `<task-dir>/rollouts/<thời-điểm>/`; xem `summary.txt`, `seqlen.json`, `image.json` (image đã dùng) và `egress.log`. Một run có thể mất tới 3 giờ, nên chạy nền (`run_in_background`) và chờ thông báo.
 
 ## Đánh giá sau rollout
 

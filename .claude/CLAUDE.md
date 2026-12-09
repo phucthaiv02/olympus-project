@@ -39,6 +39,7 @@ Quy tắc chạy:
 - Không bắt đầu stage sau khi stage trước chưa PASS và còn mới. Stage 7 tốn nhiều nhất, nên chỉ chạy khi stage 2 đến 6 đã PASS trên đúng version hiện tại. Bắt đầu bằng quick check (1 run) trước khi chạy full batch, và chỉ chạy một batch mỗi lần.
 - **Fail ở bất kỳ stage nào thì ghi entry (Result FAIL, findings có mức độ và bằng chứng) rồi quay về stage 1.** Task generator đọc log, tự quyết Mode A (task bị reject, tìm repo/issue mới) hay Mode B (sinh lại description theo findings), rồi ghi entry stage 1 của vòng mới (Round + 1).
 - Sau khi sinh lại, mọi stage từ 2 trở đi chạy lại từ đầu trên version mới; không dùng lại kết quả PASS cũ, vì mọi chỉnh sửa làm kết quả cũ hết hiệu lực.
+- Mỗi version của task có **một image duy nhất**, như platform (build một lần, dùng cho mọi check và mọi rollout). Mọi skill chạy code (quality-check, fp-check, local-rollout) lấy image qua `.claude/skills/_shared/task_image.sh`: tag `olympus-task-<slug>:<key>`, key tính từ commit, Dockerfile và base image; Dockerfile đổi thì tự build image mới và xoá image cũ. Entry stage 2, 4b và 8 ghi tag và image id (lấy từ `image.json`); nếu image id khác với stage trước thì kết quả stage trước hết hiệu lực.
 - Phần test và solution bị finding yêu cầu sửa thì người làm task sửa theo kết quả của task generator (ví dụ bỏ một nhóm tính năng thì bỏ luôn test và solution tương ứng) trước khi sang stage 2.
 
 ## Check log

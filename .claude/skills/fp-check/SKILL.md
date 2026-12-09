@@ -13,7 +13,7 @@ Input: the task prompt, the tests (`test.patch` with its runner), the reference 
 
 1. **Collect the runs.** One folder per run holding its patch (any `*.patch`/`*.diff` of the workspace). Only passing runs matter, but a failing run is useful in step 5.
 
-2. **Grade every run on the current tests**: `scripts/grade_run.sh <submission-dir> <run-dir>...`. It rebuilds each run on a clean checkout (the run's patch minus anything touching the test files or test runner), applies the current test patch, and runs base and new in an isolated container. It prints, per run, which tests fail. A run that passed earlier but fails now was graded on weaker tests, so it's not a legitimate pass. A run that still passes goes to step 3.
+2. **Grade every run on the current tests**: `scripts/grade_run.sh <submission-dir> <run-dir>...`. It uses the task's single image from `../_shared/task_image.sh` (the same one quality-check and local-rollout use; `run_probe.sh` takes it from there too, so probes never run on a stale image) and rebuilds each run on a clean checkout (the run's patch minus anything touching the test files or test runner), applies the current test patch, and runs base and new in an isolated container. It prints, per run, which tests fail. A run that passed earlier but fails now was graded on weaker tests, so it's not a legitimate pass. A run that still passes goes to step 3.
 
 3. **Audit the diff**: `scripts/diff_audit.py <run-dir>...` flags edits to existing tests, skip/xfail markers, runner or config changes, and hard-coded expectations. Then read the diff itself for partial implementations (one syntax form, one branch), special-casing of test inputs, and reuse of a helper that silently drops a construct the prompt mentions.
 
