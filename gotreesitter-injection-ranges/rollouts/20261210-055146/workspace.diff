@@ -1,0 +1,1021 @@
+ internal/engine/highlight.go                       |  39 ++-
+ .../engine/highlight_injection_timeout_test.go     |   2 +-
+ internal/engine/highlight_injections_exec.go       | 154 +++++++----
+ internal/engine/highlight_test.go                  |   4 +-
+ internal/engine/injection.go                       |  60 +----
+ internal/engine/injection_regions.go               | 177 +++++++++++++
+ internal/engine/injection_test.go                  |  26 +-
+ roottest/highlight/injection_ranges_test.go        | 286 +++++++++++++++++++++
+ 8 files changed, 622 insertions(+), 126 deletions(-)
+diff --git a/internal/engine/highlight.go b/internal/engine/highlight.go
+index cef6032..f72f312 100644
+--- a/internal/engine/highlight.go
++++ b/internal/engine/highlight.go
+@@ -4,6 +4,7 @@ import (
+ 	"cmp"
+ 	"fmt"
+ 	"slices"
++	"sort"
+ 	"strconv"
+ 	"strings"
+ )
+@@ -40,9 +41,11 @@ type Highlighter struct {
+ 	injectionQuery     *Query
+ 	injectionResolver  HighlighterInjectionResolver
+ 	childQueries       map[string]*Query
+-	execBuffer         queryExecBuffer
+-	rangeBuffer        []HighlightRange
+-	resolvedBuffer     []HighlightRange
++	// childInjectionQueries caches the injection queries of injected languages.
++	childInjectionQueries map[string]*Query
++	execBuffer            queryExecBuffer
++	rangeBuffer           []HighlightRange
++	resolvedBuffer        []HighlightRange
+ }
+ 
+ // HighlighterOption configures a Highlighter.
+@@ -505,6 +508,36 @@ func (t *highlightTiers) merge(layer *highlightTiers, shift uint32, patternBase
+ 	}
+ }
+ 
++// mergeSegments adds the ranges of an injected layer, mapped through segments to
++// the text that holds the layer. A range that crosses the gap between two
++// segments is split, so no range covers text outside the segments. patternBase
++// is added to the pattern indexes, as in merge.
++func (t *highlightTiers) mergeSegments(layer *highlightTiers, segments []highlightSegment, patternBase int) {
++	emit := func(priority int32, r HighlightRange) {
++		i := sort.Search(len(segments), func(i int) bool { return segments[i].layerEnd > r.StartByte })
++		for ; i < len(segments) && segments[i].layerStart < r.EndByte; i++ {
++			seg := segments[i]
++			lo, hi := max(r.StartByte, seg.layerStart), min(r.EndByte, seg.layerEnd)
++			if hi <= lo {
++				continue
++			}
++			piece := r
++			piece.StartByte = seg.hostStart + (lo - seg.layerStart)
++			piece.EndByte = seg.hostStart + (hi - seg.layerStart)
++			piece.PatternIndex += patternBase
++			t.add(priority, piece)
++		}
++	}
++	for _, r := range layer.base {
++		emit(defaultHighlightPriority, r)
++	}
++	for _, tier := range layer.others {
++		for _, r := range tier.ranges {
++			emit(tier.priority, r)
++		}
++	}
++}
++
+ // clip keeps the ranges that lie inside [lo, hi) and moves them down by lo.
+ func (t *highlightTiers) clip(lo, hi uint32) {
+ 	t.base = clipHighlightRanges(t.base, lo, hi)
+diff --git a/internal/engine/highlight_injection_timeout_test.go b/internal/engine/highlight_injection_timeout_test.go
+index 9724546..04b368e 100644
+--- a/internal/engine/highlight_injection_timeout_test.go
++++ b/internal/engine/highlight_injection_timeout_test.go
+@@ -31,7 +31,7 @@ func TestHighlighterInjectedParseRespectsTimeout(t *testing.T) {
+ 	const parentName = "gts_offset_test_container_hl_timeout"
+ 	parentLang.StandaloneFields().LanguageName = parentName
+ 	RegisterHighlighterInjection(parentName, HighlighterInjectionSpec{
+-		Query: `(content) @injection.content (#set! injection.language "child")`,
++		Query: `(content) @injection.content (#set! injection.language "child") (#set! injection.include-children)`,
+ 		ResolveLanguage: func(hint string) (*Language, string, func([]byte) TokenSource, bool) {
+ 			if hint != "child" {
+ 				return nil, "", nil, false
+diff --git a/internal/engine/highlight_injections_exec.go b/internal/engine/highlight_injections_exec.go
+index 62d7705..b1e2fce 100644
+--- a/internal/engine/highlight_injections_exec.go
++++ b/internal/engine/highlight_injections_exec.go
+@@ -2,40 +2,56 @@ package engine
+ 
+ import "strings"
+ 
++// injectionConfig is the injection query of a language and the resolver of the
++// languages it injects.
++type injectionConfig struct {
++	query    *Query
++	resolver HighlighterInjectionResolver
++}
++
+ // appendInjectedRanges adds the highlights of every injected tree to tiers.
+ func (h *Highlighter) appendInjectedRanges(tree *Tree, source []byte, tiers *highlightTiers, strict bool) error {
+ 	if h == nil || tree == nil || h.injectionQuery == nil || h.injectionResolver == nil || len(source) == 0 {
+ 		return nil
+ 	}
++	cfg := injectionConfig{query: h.injectionQuery, resolver: h.injectionResolver}
++	return h.appendInjectedLayers(cfg, h.lang, tree, source, tiers, strict, 0, h.query.PatternCount())
++}
++
++// appendInjectedLayers highlights the regions that cfg.query finds in tree and
++// adds the result to tiers, in the coordinates of source. patternBase is added
++// to the pattern indexes of the layers, so a layer's capture wins over its host's
++// on one span. An injected language that has an injection configuration of its
++// own is handled the same way, one level down, within the ranges of its region.
++func (h *Highlighter) appendInjectedLayers(cfg injectionConfig, lang *Language, tree *Tree, source []byte, tiers *highlightTiers, strict bool, depth, patternBase int) error {
++	if depth >= defaultMaxInjectionDepth || tree == nil || len(source) == 0 {
++		return nil
++	}
+ 	root := tree.RootNode()
+ 	if root == nil {
+ 		return nil
+ 	}
+ 
+-	cursor := h.injectionQuery.Exec(root, h.lang, source)
+-	for {
+-		match, ok := cursor.NextMatch()
+-		if !ok {
+-			break
+-		}
+-
+-		ctx, ok := h.injectedHighlightContext(match, source)
++	for _, region := range detectInjectionRegions(cfg.query, root, lang, source) {
++		ctx, ok := h.injectedHighlightContext(cfg, region, source)
+ 		if !ok {
+ 			continue
+ 		}
+-		layer, err := h.collectInjectedHighlightRanges(ctx, strict)
++		layer, err := h.collectInjectedHighlightRanges(ctx, strict, depth)
+ 		if err != nil {
+ 			return err
+ 		}
+-		tiers.merge(&layer, ctx.start, h.query.PatternCount())
++		tiers.mergeSegments(&layer, ctx.segments, patternBase)
+ 	}
+ 	return nil
+ }
+ 
+-type injectionMatchCaptures struct {
+-	contentNode *Node
+-	startNode   *Node
+-	langHint    string
++// highlightSegment maps a stretch of an injected layer's text back to the text
++// that holds the layer.
++type highlightSegment struct {
++	layerStart uint32
++	layerEnd   uint32
++	hostStart  uint32
+ }
+ 
+ type injectedHighlightContext struct {
+@@ -43,26 +59,24 @@ type injectedHighlightContext struct {
+ 	querySource        string
+ 	tokenSourceFactory func(source []byte) TokenSource
+ 	cacheKey           string
+-	source             []byte
+-	start              uint32
++	// source is the text of the region's ranges, joined in order. The
++	// injected language sees nothing of the text between the ranges.
++	source   []byte
++	segments []highlightSegment
+ }
+ 
+-func (h *Highlighter) injectedHighlightContext(match QueryMatch, source []byte) (injectedHighlightContext, bool) {
+-	captures := h.collectInjectionCaptures(match, source)
+-	if captures.contentNode == nil {
+-		return injectedHighlightContext{}, false
+-	}
+-	normalizedHint := normalizeInjectionLanguageHint(captures.langHint)
++func (h *Highlighter) injectedHighlightContext(cfg injectionConfig, region injectionRegion, source []byte) (injectedHighlightContext, bool) {
++	normalizedHint := normalizeInjectionLanguageHint(region.language)
+ 	if normalizedHint == "" {
+ 		return injectedHighlightContext{}, false
+ 	}
+ 
+-	childLang, childQueryStr, childTSFactory, ok := h.injectionResolver(normalizedHint)
++	childLang, childQueryStr, childTSFactory, ok := cfg.resolver(normalizedHint)
+ 	if !ok || childLang == nil || strings.TrimSpace(childQueryStr) == "" {
+ 		return injectedHighlightContext{}, false
+ 	}
+ 
+-	start, end, ok := injectedContentByteRange(captures.contentNode, captures.startNode, len(source))
++	layerSource, segments, ok := joinInjectedRanges(source, region.ranges)
+ 	if !ok {
+ 		return injectedHighlightContext{}, false
+ 	}
+@@ -72,38 +86,42 @@ func (h *Highlighter) injectedHighlightContext(match QueryMatch, source []byte)
+ 		querySource:        childQueryStr,
+ 		tokenSourceFactory: childTSFactory,
+ 		cacheKey:           injectedHighlightCacheKey(childLang, normalizedHint),
+-		source:             source[start:end],
+-		start:              start,
++		source:             layerSource,
++		segments:           segments,
+ 	}, true
+ }
+ 
+-func (h *Highlighter) collectInjectionCaptures(match QueryMatch, source []byte) injectionMatchCaptures {
+-	captures := injectionMatchCaptures{}
+-	if vals := match.SetValues(h.injectionQuery, "injection.language"); len(vals) > 0 {
+-		captures.langHint = vals[0]
+-	}
+-	for _, c := range match.Captures {
+-		switch c.CaptureName {
+-		case "injection.content":
+-			captures.contentNode = c.Node
+-		case "injection.start":
+-			captures.startNode = c.Node
+-		case "injection.language":
+-			if captures.langHint == "" && c.Node != nil {
+-				captures.langHint = c.Node.Text(source)
+-			}
++// joinInjectedRanges returns the text of ranges joined in order, and the map
++// from the joined text back to source. A range outside source, or out of order,
++// fails the join. A single range is a slice of source and copies nothing.
++func joinInjectedRanges(source []byte, ranges []Range) ([]byte, []highlightSegment, bool) {
++	var total uint32
++	var last uint32
++	for _, r := range ranges {
++		if r.EndByte < r.StartByte || int(r.EndByte) > len(source) || r.StartByte < last {
++			return nil, nil, false
+ 		}
++		total += r.EndByte - r.StartByte
++		last = r.EndByte
+ 	}
+-	return captures
+-}
+-
+-func injectedContentByteRange(contentNode, startNode *Node, sourceLen int) (uint32, uint32, bool) {
+-	start := contentNode.StartByte()
+-	if startNode != nil && startNode.StartByte() < start {
+-		start = startNode.StartByte()
++	if total == 0 {
++		return nil, nil, false
++	}
++	if len(ranges) == 1 {
++		r := ranges[0]
++		return source[r.StartByte:r.EndByte], []highlightSegment{{layerStart: 0, layerEnd: total, hostStart: r.StartByte}}, true
+ 	}
+-	end := contentNode.EndByte()
+-	return start, end, end > start && int(end) <= sourceLen
++	joined := make([]byte, 0, total)
++	segments := make([]highlightSegment, 0, len(ranges))
++	for _, r := range ranges {
++		if r.EndByte == r.StartByte {
++			continue
++		}
++		start := uint32(len(joined))
++		joined = append(joined, source[r.StartByte:r.EndByte]...)
++		segments = append(segments, highlightSegment{layerStart: start, layerEnd: uint32(len(joined)), hostStart: r.StartByte})
++	}
++	return joined, segments, true
+ }
+ 
+ func injectedHighlightCacheKey(lang *Language, fallback string) string {
+@@ -113,7 +131,7 @@ func injectedHighlightCacheKey(lang *Language, fallback string) string {
+ 	return fallback
+ }
+ 
+-func (h *Highlighter) collectInjectedHighlightRanges(ctx injectedHighlightContext, strict bool) (highlightTiers, error) {
++func (h *Highlighter) collectInjectedHighlightRanges(ctx injectedHighlightContext, strict bool, depth int) (highlightTiers, error) {
+ 	childTree, err := h.parseHighlightInjection(ctx, ctx.source, strict)
+ 	if childTree == nil {
+ 		return highlightTiers{}, err
+@@ -130,9 +148,40 @@ func (h *Highlighter) collectInjectedHighlightRanges(ctx injectedHighlightContex
+ 			return h.collectWrappedHighlightRanges(ctx, childQuery, wrap.prefix, wrap.suffix, strict)
+ 		}
+ 	}
++	if cfg, ok := h.injectionConfigFor(ctx.lang); ok {
++		if err := h.appendInjectedLayers(cfg, ctx.lang, childTree, ctx.source, &layer, strict, depth+1, childQuery.PatternCount()); err != nil {
++			return highlightTiers{}, err
++		}
++	}
+ 	return layer, nil
+ }
+ 
++// injectionConfigFor returns the injection configuration registered for lang,
++// compiling its query once.
++func (h *Highlighter) injectionConfigFor(lang *Language) (injectionConfig, bool) {
++	name := lang.langName()
++	if name == "" {
++		return injectionConfig{}, false
++	}
++	spec, ok := lookupHighlighterInjection(name)
++	if !ok {
++		return injectionConfig{}, false
++	}
++	key := name + "\x00" + spec.Query
++	if q, ok := h.childInjectionQueries[key]; ok {
++		return injectionConfig{query: q, resolver: spec.ResolveLanguage}, q != nil
++	}
++	q, err := NewQuery(spec.Query, lang)
++	if err != nil {
++		q = nil
++	}
++	if h.childInjectionQueries == nil {
++		h.childInjectionQueries = make(map[string]*Query)
++	}
++	h.childInjectionQueries[key] = q
++	return injectionConfig{query: q, resolver: spec.ResolveLanguage}, q != nil
++}
++
+ func (h *Highlighter) childHighlightQuery(cacheKey string, querySource string, lang *Language) (*Query, bool) {
+ 	// Combine the language resolver key and the exact query source so queries
+ 	// compiled from different sources are never confused for one another.
+@@ -141,6 +190,9 @@ func (h *Highlighter) childHighlightQuery(cacheKey string, querySource string, l
+ 	if childQuery != nil {
+ 		return childQuery, true
+ 	}
++	if h.childQueries == nil {
++		h.childQueries = make(map[string]*Query)
++	}
+ 	childQuery, err := NewQuery(querySource, lang)
+ 	if err != nil {
+ 		return nil, false
+diff --git a/internal/engine/highlight_test.go b/internal/engine/highlight_test.go
+index f1bf84b..d31d137 100644
+--- a/internal/engine/highlight_test.go
++++ b/internal/engine/highlight_test.go
+@@ -763,7 +763,7 @@ func TestHighlighterCapturePolicyInjected(t *testing.T) {
+ 			parentLang.StandaloneFields().LanguageName = fmt.Sprintf("gts_capture_policy_container_%d", i)
+ 			childQuery := tc.childQuery
+ 			RegisterHighlighterInjection(parentLang.langName(), HighlighterInjectionSpec{
+-				Query: `(content) @injection.content (#set! injection.language "child")`,
++				Query: `(content) @injection.content (#set! injection.language "child") (#set! injection.include-children)`,
+ 				ResolveLanguage: func(hint string) (*Language, string, func([]byte) TokenSource, bool) {
+ 					if hint != "child" {
+ 						return nil, "", nil, false
+@@ -839,7 +839,7 @@ func TestHighlighterCapturePolicyNames(t *testing.T) {
+ ((identifier) @invalid (#set! priority high))
+ ((identifier) @empty (#set! priority))
+ ((identifier) @overflow (#set! priority 99999999999))
+-((identifier) @other-key (#set! injection.language "go"))
++((identifier) @other-key (#set! injection.language "go") (#set! injection.include-children))
+ ((identifier) @last-wins (#set! priority 120) (#set! priority 95))
+ ((identifier) @invalid-last (#set! priority 120) (#set! priority high))
+ ((identifier) @with-predicate (#set! priority 110) (#eq? @with-predicate "x"))
+diff --git a/internal/engine/injection.go b/internal/engine/injection.go
+index 2320319..e2c0af0 100644
+--- a/internal/engine/injection.go
++++ b/internal/engine/injection.go
+@@ -2,7 +2,6 @@ package engine
+ 
+ import (
+ 	"fmt"
+-	"strings"
+ )
+ 
+ // InjectionResult holds parse results for a multi-language document.
+@@ -514,61 +513,10 @@ func (ip *InjectionParser) detectInjections(source []byte, parentLang string,
+ 		return nil, nil
+ 	}
+ 
+-	cursor := q.Exec(root, lang, source)
+-
+-	// Collect injection regions grouped by language.
+-	type injectionEntry struct {
+-		language string
+-		ranges   []Range
+-		node     *Node
+-	}
+-	var entries []injectionEntry
+-
+-	for {
+-		match, ok := cursor.NextMatch()
+-		if !ok {
+-			break
+-		}
+-
+-		var contentNode *Node
+-		var langName string
+-
+-		// Check for static language from #set! injection.language.
+-		if vals := match.SetValues(q, "injection.language"); len(vals) > 0 {
+-			langName = vals[0]
+-		}
+-
+-		for _, cap := range match.Captures {
+-			switch cap.CaptureName {
+-			case "injection.content":
+-				contentNode = cap.Node
+-			case "injection.language":
+-				// Dynamic language detection: node text is the language name.
+-				if langName == "" && cap.Node != nil {
+-					langName = strings.TrimSpace(cap.Node.Text(source))
+-				}
+-			}
+-		}
+-
+-		if contentNode == nil {
+-			continue
+-		}
+-
+-		entries = append(entries, injectionEntry{
+-			language: langName,
+-			ranges:   []Range{contentNode.Range()},
+-			node:     contentNode,
+-		})
+-	}
+-
+-	// Convert entries to Injection structs.
+-	injections := make([]Injection, len(entries))
+-	for i, e := range entries {
+-		injections[i] = Injection{
+-			Language: e.language,
+-			Ranges:   e.ranges,
+-			Node:     e.node,
+-		}
++	regions := detectInjectionRegions(q, root, lang, source)
++	injections := make([]Injection, len(regions))
++	for i, r := range regions {
++		injections[i] = Injection{Language: r.language, Ranges: r.ranges, Node: r.node}
+ 	}
+ 
+ 	return injections, nil
+diff --git a/internal/engine/injection_regions.go b/internal/engine/injection_regions.go
+new file mode 100644
+index 0000000..6084d91
+--- /dev/null
++++ b/internal/engine/injection_regions.go
+@@ -0,0 +1,177 @@
++package engine
++
++import (
++	"slices"
++	"strings"
++)
++
++// injectionRegion is one injected region found by an injection query.
++type injectionRegion struct {
++	// language is the raw language hint: the pattern's (#set! injection.language)
++	// value, or else the text of its @injection.language capture, trimmed.
++	language string
++	// ranges are the source ranges of the region, in document order.
++	ranges []Range
++	// node is the @injection.content node of the first match of the region.
++	node *Node
++}
++
++// hasSet reports whether the pattern of m has a (#set! key ...) directive, with
++// or without values. Flags such as injection.include-children take no value.
++func (m QueryMatch) hasSet(q *Query, key string) bool {
++	if q == nil || m.PatternIndex < 0 || m.PatternIndex >= len(q.patterns) {
++		return false
++	}
++	for i := range q.patterns[m.PatternIndex].predicates {
++		p := &q.patterns[m.PatternIndex].predicates[i]
++		if p.kind == predicateSet && p.literal == key {
++			return true
++		}
++	}
++	return false
++}
++
++// detectInjectionRegions runs an injection query over root and returns the
++// regions it injects, by the rules of tree-sitter injection queries:
++//
++//   - A region is the range of its @injection.content capture, as moved by
++//     #offset!, minus the ranges of the named children of the content node. Each
++//     remaining piece is one range. (#set! injection.include-children) keeps the
++//     whole range.
++//   - The matches of a pattern with (#set! injection.combined) that have the same
++//     language are merged into one region. It sits where the first match is and
++//     carries the first match's node.
++//
++// A match whose content is wholly covered by named children injects nothing.
++func detectInjectionRegions(q *Query, root *Node, lang *Language, source []byte) []injectionRegion {
++	if q == nil || root == nil {
++		return nil
++	}
++	cursor := q.Exec(root, lang, source)
++
++	type combinedKey struct {
++		pattern  int
++		language string
++	}
++	var regions []injectionRegion
++	combined := map[combinedKey]int{}
++
++	for {
++		match, ok := cursor.NextMatch()
++		if !ok {
++			break
++		}
++
++		var content *QueryCapture
++		var language string
++		if vals := match.SetValues(q, "injection.language"); len(vals) > 0 {
++			language = vals[0]
++		}
++		for i := range match.Captures {
++			c := &match.Captures[i]
++			switch c.CaptureName {
++			case "injection.content":
++				content = c
++			case "injection.language":
++				if language == "" && c.Node != nil {
++					language = c.Text(source)
++				}
++			}
++		}
++		if content == nil || content.Node == nil {
++			continue
++		}
++		language = strings.TrimSpace(language)
++
++		ranges := injectionContentRanges(*content, match.hasSet(q, "injection.include-children"))
++		if len(ranges) == 0 {
++			continue
++		}
++
++		if match.hasSet(q, "injection.combined") {
++			key := combinedKey{match.PatternIndex, language}
++			if idx, ok := combined[key]; ok {
++				regions[idx].ranges = append(regions[idx].ranges, ranges...)
++				continue
++			}
++			combined[key] = len(regions)
++		}
++		regions = append(regions, injectionRegion{language: language, ranges: ranges, node: content.Node})
++	}
++
++	for i := range regions {
++		regions[i].ranges = normalizeInjectionRanges(regions[i].ranges)
++	}
++	return regions
++}
++
++// normalizeInjectionRanges sorts ranges by position and merges the ones that
++// overlap, which combined matches can produce.
++func normalizeInjectionRanges(ranges []Range) []Range {
++	if len(ranges) < 2 {
++		return ranges
++	}
++	slices.SortStableFunc(ranges, func(a, b Range) int {
++		if a.StartByte != b.StartByte {
++			if a.StartByte < b.StartByte {
++				return -1
++			}
++			return 1
++		}
++		if a.EndByte < b.EndByte {
++			return -1
++		}
++		if a.EndByte > b.EndByte {
++			return 1
++		}
++		return 0
++	})
++	out := ranges[:1]
++	for _, r := range ranges[1:] {
++		last := &out[len(out)-1]
++		if r.StartByte < last.EndByte {
++			if r.EndByte > last.EndByte {
++				last.EndByte = r.EndByte
++				last.EndPoint = r.EndPoint
++			}
++			continue
++		}
++		out = append(out, r)
++	}
++	return out
++}
++
++// injectionContentRanges returns the ranges that an @injection.content capture
++// injects: the capture's effective range minus its node's named children, unless
++// includeChildren is set. An empty capture stays one empty range.
++func injectionContentRanges(c QueryCapture, includeChildren bool) []Range {
++	full := c.Range()
++	if includeChildren || full.EndByte <= full.StartByte || c.Node == nil {
++		return []Range{full}
++	}
++
++	var pieces []Range
++	curByte, curPoint := full.StartByte, full.StartPoint
++	n := c.Node.ChildCount()
++	for i := 0; i < n && curByte < full.EndByte; i++ {
++		ch := c.Node.Child(i)
++		if ch == nil || !ch.IsNamed() {
++			continue
++		}
++		cs, ce := ch.StartByte(), ch.EndByte()
++		if ce <= cs || ce <= curByte {
++			continue
++		}
++		if cs >= full.EndByte {
++			break
++		}
++		if cs > curByte {
++			pieces = append(pieces, Range{StartByte: curByte, EndByte: cs, StartPoint: curPoint, EndPoint: ch.StartPoint()})
++		}
++		curByte, curPoint = ce, ch.EndPoint()
++	}
++	if curByte < full.EndByte {
++		pieces = append(pieces, Range{StartByte: curByte, EndByte: full.EndByte, StartPoint: curPoint, EndPoint: full.EndPoint})
++	}
++	return pieces
++}
+diff --git a/internal/engine/injection_test.go b/internal/engine/injection_test.go
+index 49ada69..e96ba46 100644
+--- a/internal/engine/injection_test.go
++++ b/internal/engine/injection_test.go
+@@ -139,7 +139,7 @@ func TestInjectionParserBasic(t *testing.T) {
+ 
+ 	// Injection query: content nodes contain arithmetic.
+ 	err := ip.RegisterInjectionQuery("container",
+-		`(content) @injection.content (#set! injection.language "arithmetic")`)
++		`(content) @injection.content (#set! injection.language "arithmetic") (#set! injection.include-children)`)
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+@@ -179,7 +179,7 @@ func TestInjectionParserUTF16(t *testing.T) {
+ 	ip.RegisterLanguage("arithmetic", childLang)
+ 
+ 	err := ip.RegisterInjectionQuery("container",
+-		`(content) @injection.content (#set! injection.language "arithmetic")`)
++		`(content) @injection.content (#set! injection.language "arithmetic") (#set! injection.include-children)`)
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+@@ -237,7 +237,7 @@ func TestInjectionParserIncrementalUTF16(t *testing.T) {
+ 	ip.RegisterLanguage("arithmetic", childLang)
+ 
+ 	err := ip.RegisterInjectionQuery("container",
+-		`(content) @injection.content (#set! injection.language "arithmetic")`)
++		`(content) @injection.content (#set! injection.language "arithmetic") (#set! injection.include-children)`)
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+@@ -280,7 +280,7 @@ func TestInjectionParserIncrementalUTF16NoEditKeepsReusedTrees(t *testing.T) {
+ 	ip.RegisterLanguage("arithmetic", childLang)
+ 
+ 	err := ip.RegisterInjectionQuery("container",
+-		`(content) @injection.content (#set! injection.language "arithmetic")`)
++		`(content) @injection.content (#set! injection.language "arithmetic") (#set! injection.include-children)`)
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+@@ -322,7 +322,7 @@ func TestInjectionParserChildTreeCoordinatesStayDocumentRelative(t *testing.T) {
+ 	ip.RegisterLanguage("arithmetic", childLang)
+ 
+ 	err := ip.RegisterInjectionQuery("container",
+-		`(content) @injection.content (#set! injection.language "arithmetic")`)
++		`(content) @injection.content (#set! injection.language "arithmetic") (#set! injection.include-children)`)
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+@@ -368,7 +368,7 @@ func TestInjectionParserUnregisteredChild(t *testing.T) {
+ 	ip.RegisterLanguage("container", parentLang)
+ 
+ 	err := ip.RegisterInjectionQuery("container",
+-		`(content) @injection.content (#set! injection.language "unknown_lang")`)
++		`(content) @injection.content (#set! injection.language "unknown_lang") (#set! injection.include-children)`)
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+@@ -440,7 +440,7 @@ func TestInjectionParserEmptySource(t *testing.T) {
+ 	ip.RegisterLanguage("arithmetic", childLang)
+ 
+ 	err := ip.RegisterInjectionQuery("container",
+-		`(content) @injection.content (#set! injection.language "arithmetic")`)
++		`(content) @injection.content (#set! injection.language "arithmetic") (#set! injection.include-children)`)
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+@@ -485,7 +485,7 @@ func TestInjectionResultRanges(t *testing.T) {
+ 	ip.RegisterLanguage("arithmetic", childLang)
+ 
+ 	err := ip.RegisterInjectionQuery("container",
+-		`(content) @injection.content (#set! injection.language "arithmetic")`)
++		`(content) @injection.content (#set! injection.language "arithmetic") (#set! injection.include-children)`)
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+@@ -514,7 +514,7 @@ func TestInjectionResultRanges(t *testing.T) {
+ 
+ func TestSetValues(t *testing.T) {
+ 	lang := buildContainerLanguage()
+-	q, err := NewQuery(`(content) @cap (#set! injection.language "arithmetic")`, lang)
++	q, err := NewQuery(`(content) @cap (#set! injection.language "arithmetic") (#set! injection.include-children)`, lang)
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+@@ -542,7 +542,7 @@ func TestSetValues(t *testing.T) {
+ 
+ func TestSetValuesLastDirectiveForKeyWins(t *testing.T) {
+ 	lang := buildContainerLanguage()
+-	q, err := NewQuery(`(content) @cap (#set! injection.language "first") (#set! other "x") (#set! injection.language "second")`, lang)
++	q, err := NewQuery(`(content) @cap (#set! injection.language "first") (#set! injection.include-children) (#set! other "x") (#set! injection.language "second")`, lang)
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+@@ -643,7 +643,7 @@ func TestInjectionParserTimeoutBoundsInjectedParse(t *testing.T) {
+ 	ip.RegisterLanguage("container", parentLang)
+ 	ip.RegisterLanguage("slow_child", childLang)
+ 	if err := ip.RegisterInjectionQuery("container",
+-		`(content) @injection.content (#set! injection.language "slow_child")`); err != nil {
++		`(content) @injection.content (#set! injection.language "slow_child") (#set! injection.include-children)`); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	// A 66-byte container document parses in <1ms even under -race, while the
+@@ -689,7 +689,7 @@ func TestInjectionParserSetTimeoutMicrosAppliesToCachedParser(t *testing.T) {
+ 	ip.RegisterLanguage("container", parentLang)
+ 	ip.RegisterLanguage("slow_child", childLang)
+ 	if err := ip.RegisterInjectionQuery("container",
+-		`(content) @injection.content (#set! injection.language "slow_child")`); err != nil {
++		`(content) @injection.content (#set! injection.language "slow_child") (#set! injection.include-children)`); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 
+@@ -769,7 +769,7 @@ func TestInjectionRebasedTreeKeepsIncludedRange(t *testing.T) {
+ 	ip.RegisterLanguage("container", parentLang)
+ 	ip.RegisterLanguage("arithmetic", childLang)
+ 	if err := ip.RegisterInjectionQuery("container",
+-		`(content) @injection.content (#set! injection.language "arithmetic")`); err != nil {
++		`(content) @injection.content (#set! injection.language "arithmetic") (#set! injection.include-children)`); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	source := []byte("\n[1+2]")
+diff --git a/roottest/highlight/injection_ranges_test.go b/roottest/highlight/injection_ranges_test.go
+new file mode 100644
+index 0000000..8b6e592
+--- /dev/null
++++ b/roottest/highlight/injection_ranges_test.go
+@@ -0,0 +1,286 @@
++package highlight_test
++
++import (
++	"reflect"
++	"strings"
++	"testing"
++
++	gotreesitter "github.com/odvcencio/gotreesitter"
++	"github.com/odvcencio/gotreesitter/grammars"
++)
++
++const rangesFenceQuery = `
++(fenced_code_block
++  (info_string (language) @injection.language)
++  (code_fence_content) @injection.content)
++`
++
++func rangesInjectionParser(t *testing.T, query string) (*gotreesitter.InjectionParser, *gotreesitter.Language) {
++	t.Helper()
++	md := grammars.DetectLanguage("a.md")
++	goEntry := grammars.DetectLanguage("a.go")
++	if md == nil || goEntry == nil {
++		t.Skip("markdown or go grammar not available")
++	}
++	ip := gotreesitter.NewInjectionParser()
++	ip.RegisterLanguage("markdown", md.Language())
++	ip.RegisterLanguage("go", goEntry.Language())
++	if err := ip.RegisterInjectionQuery("markdown", query); err != nil {
++		t.Fatalf("RegisterInjectionQuery: %v", err)
++	}
++	return ip, goEntry.Language()
++}
++
++func rangeTexts(source []byte, ranges []gotreesitter.Range) []string {
++	var out []string
++	for _, r := range ranges {
++		out = append(out, string(source[r.StartByte:r.EndByte]))
++	}
++	return out
++}
++
++// assertTreeInsideRanges fails when a leaf of the tree lies outside ranges.
++func assertTreeInsideRanges(t *testing.T, tree *gotreesitter.Tree, ranges []gotreesitter.Range) {
++	t.Helper()
++	var walk func(n *gotreesitter.Node)
++	walk = func(n *gotreesitter.Node) {
++		if n.ChildCount() == 0 {
++			if n.EndByte() == n.StartByte() {
++				return
++			}
++			for _, r := range ranges {
++				if n.StartByte() >= r.StartByte && n.EndByte() <= r.EndByte {
++					return
++				}
++			}
++			t.Errorf("leaf [%d,%d) lies outside the injection ranges", n.StartByte(), n.EndByte())
++			return
++		}
++		for i := 0; i < n.ChildCount(); i++ {
++			walk(n.Child(i))
++		}
++	}
++	walk(tree.RootNode())
++}
++
++func TestInjectionRangesSkipNamedChildren(t *testing.T) {
++	cases := map[string]string{
++		"blockquote": "> ```go\n> x := 1\n> y := 2\n> ```\n",
++		"list item":  "- item\n\n  ```go\n  x := 1\n  y := 2\n  ```\n",
++	}
++	for name, src := range cases {
++		t.Run(name, func(t *testing.T) {
++			ip, goLang := rangesInjectionParser(t, rangesFenceQuery)
++			source := []byte(src)
++			res, err := ip.Parse(source, "markdown")
++			if err != nil {
++				t.Fatal(err)
++			}
++			if len(res.Injections) != 1 {
++				t.Fatalf("injections = %d, want 1", len(res.Injections))
++			}
++			inj := res.Injections[0]
++			if got, want := rangeTexts(source, inj.Ranges), []string{"x := 1\n", "y := 2\n"}; !reflect.DeepEqual(got, want) {
++				t.Fatalf("ranges = %q, want %q", got, want)
++			}
++			for _, r := range inj.Ranges {
++				if r.EndPoint.Row != r.StartPoint.Row+1 || r.EndPoint.Column != 0 {
++					t.Errorf("range %+v has wrong points", r)
++				}
++			}
++			root := inj.Tree.RootNode()
++			if root.HasError() {
++				t.Fatalf("injected tree has errors: %s", root.SExpr(goLang))
++			}
++			assertTreeInsideRanges(t, inj.Tree, inj.Ranges)
++
++			u16 := utf16Of(src)
++			ures, err := ip.ParseUTF16(u16, "markdown")
++			if err != nil {
++				t.Fatal(err)
++			}
++			if got := ures.Injections[0].Ranges; len(got) != 2 || got[0].EndCodeUnit-got[0].StartCodeUnit != 7 {
++				t.Fatalf("utf16 ranges = %+v", got)
++			}
++		})
++	}
++}
++
++func utf16Of(s string) []uint16 {
++	var out []uint16
++	for _, r := range s {
++		out = append(out, uint16(r))
++	}
++	return out
++}
++
++func TestInjectionParseIncrementalMatchesFreshParseForGappedRanges(t *testing.T) {
++	ip, goLang := rangesInjectionParser(t, rangesFenceQuery)
++	src1 := []byte("> ```go\n> x := 1\n> y := 2\n> ```\n")
++	res1, err := ip.Parse(src1, "markdown")
++	if err != nil {
++		t.Fatal(err)
++	}
++	idx := strings.Index(string(src1), "y := 2")
++	src2 := []byte(strings.Replace(string(src1), "y := 2", "z := 3", 1))
++	res1.Tree.Edit(gotreesitter.InputEdit{
++		StartByte: uint32(idx), OldEndByte: uint32(idx + 6), NewEndByte: uint32(idx + 6),
++		StartPoint:  gotreesitter.Point{Row: 2, Column: 2},
++		OldEndPoint: gotreesitter.Point{Row: 2, Column: 8},
++		NewEndPoint: gotreesitter.Point{Row: 2, Column: 8},
++	})
++	inc, err := ip.ParseIncremental(src2, "markdown", res1)
++	if err != nil {
++		t.Fatal(err)
++	}
++	incRanges := inc.Injections[0].Ranges
++	incTree := inc.Injections[0].Tree.RootNode().SExpr(goLang)
++
++	fresh, err := ip.Parse(src2, "markdown")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !reflect.DeepEqual(incRanges, fresh.Injections[0].Ranges) {
++		t.Fatalf("ranges: incremental %+v, fresh %+v", incRanges, fresh.Injections[0].Ranges)
++	}
++	if got := fresh.Injections[0].Tree.RootNode().SExpr(goLang); got != incTree {
++		t.Fatalf("tree: incremental %s, fresh %s", incTree, got)
++	}
++}
++
++func TestInjectionIncludeChildrenKeepsWholeNode(t *testing.T) {
++	ip, _ := rangesInjectionParser(t, rangesFenceQuery[:len(rangesFenceQuery)-2]+" (#set! injection.include-children))\n")
++	source := []byte("> ```go\n> x := 1\n> y := 2\n> ```\n")
++	res, err := ip.Parse(source, "markdown")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(res.Injections) != 1 || len(res.Injections[0].Ranges) != 1 {
++		t.Fatalf("want one injection with one range, got %+v", res.Injections)
++	}
++	if got := string(source[res.Injections[0].Ranges[0].StartByte:res.Injections[0].Ranges[0].EndByte]); got != "x := 1\n> y := 2\n> " {
++		t.Fatalf("range text = %q", got)
++	}
++}
++
++func TestInjectionCombinedMergesMatchesByLanguage(t *testing.T) {
++	ip, goLang := rangesInjectionParser(t, rangesFenceQuery[:len(rangesFenceQuery)-2]+" (#set! injection.combined))\n")
++	source := []byte("```go\nx := 1\n```\n\ntext\n\n```go\ny := 2\n```\n")
++	res, err := ip.Parse(source, "markdown")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(res.Injections) != 1 {
++		t.Fatalf("injections = %d, want 1", len(res.Injections))
++	}
++	inj := res.Injections[0]
++	if got, want := rangeTexts(source, inj.Ranges), []string{"x := 1\n", "y := 2\n"}; !reflect.DeepEqual(got, want) {
++		t.Fatalf("ranges = %q, want %q", got, want)
++	}
++	if inj.Node == nil || inj.Node.StartByte() != 6 {
++		t.Fatalf("Node = %v, want the first match's content node", inj.Node)
++	}
++	if inj.Tree.RootNode().HasError() {
++		t.Fatalf("combined tree has errors: %s", inj.Tree.RootNode().SExpr(goLang))
++	}
++	assertTreeInsideRanges(t, inj.Tree, inj.Ranges)
++}
++
++func TestInjectionOffsetRangeIsUsed(t *testing.T) {
++	ip, _ := rangesInjectionParser(t, rangesFenceQuery[:len(rangesFenceQuery)-2]+" (#offset! @injection.content 1 0 0 0))\n")
++	source := []byte("```go\nx := 1\ny := 2\n```\n")
++	res, err := ip.Parse(source, "markdown")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(res.Injections) != 1 {
++		t.Fatalf("injections = %d", len(res.Injections))
++	}
++	if got, want := rangeTexts(source, res.Injections[0].Ranges), []string{"y := 2\n"}; !reflect.DeepEqual(got, want) {
++		t.Fatalf("ranges = %q, want %q", got, want)
++	}
++}
++
++func markdownHighlights(t *testing.T, src string) ([]gotreesitter.HighlightRange, []gotreesitter.HighlightRange) {
++	t.Helper()
++	md := grammars.DetectLanguage("a.md")
++	if md == nil || grammars.DetectLanguage("a.go") == nil {
++		t.Skip("grammars not available")
++	}
++	h, err := gotreesitter.NewHighlighter(md.Language(), md.HighlightQuery)
++	if err != nil {
++		t.Fatal(err)
++	}
++	full := h.Highlight([]byte(src))
++	tree, _ := gotreesitter.NewParser(md.Language()).Parse([]byte(src))
++	inc, _ := h.HighlightIncremental([]byte(src), tree)
++	return full, inc
++}
++
++func TestHighlighterInjectedRangesSkipBlockquoteMarkers(t *testing.T) {
++	src := "> ```go\n> s := `a\n> b`\n> ```\n"
++	full, inc := markdownHighlights(t, src)
++	if !reflect.DeepEqual(full, inc) {
++		t.Fatalf("HighlightIncremental differs from Highlight:\n%v\n%v", inc, full)
++	}
++	stringBytes := map[uint32]bool{}
++	for _, r := range full {
++		text := src[r.StartByte:r.EndByte]
++		if strings.HasPrefix(r.Capture, "string") {
++			for b := r.StartByte; b < r.EndByte; b++ {
++				stringBytes[b] = true
++			}
++		}
++		if r.Capture == "operator" && strings.Contains(text, ">") {
++			t.Errorf("%q colored as Go operator", text)
++		}
++	}
++	for _, b := range []uint32{15, 16, 17, 20, 21} {
++		if !stringBytes[b] {
++			t.Errorf("byte %d (%q) is not highlighted as string", b, src[b])
++		}
++	}
++	for _, b := range []uint32{18, 19} { // the "> " between the two lines
++		if stringBytes[b] {
++			t.Errorf("byte %d of the blockquote marker is highlighted as string", b)
++		}
++	}
++	marker := false
++	for _, r := range full {
++		if r.StartByte == 18 && r.EndByte == 20 && r.Capture == "punctuation.special" {
++			marker = true
++		}
++	}
++	if !marker {
++		t.Errorf("the markdown highlight of the second marker is gone: %v", full)
++	}
++}
++
++func TestHighlighterNestedInjectionLayers(t *testing.T) {
++	src := "````markdown\n```go\nx := 1\n```\n````\n"
++	full, inc := markdownHighlights(t, src)
++	if !reflect.DeepEqual(full, inc) {
++		t.Fatal("HighlightIncremental differs from Highlight")
++	}
++	var op bool
++	for _, r := range full {
++		if r.Capture == "operator" && src[r.StartByte:r.EndByte] == ":=" {
++			op = true
++		}
++	}
++	if !op {
++		t.Fatalf("the Go layer inside the markdown layer is not highlighted: %v", full)
++	}
++}
++
++func TestHighlighterSeparateFencesStaySeparateLayers(t *testing.T) {
++	src := "```go\ns := `a\n```\n\ntext\n\n```go\nb`\n```\n"
++	full, _ := markdownHighlights(t, src)
++	// Separate fences stay separate layers without #set! injection.combined, so
++	// the raw string is not one token across them.
++	for _, r := range full {
++		if strings.HasPrefix(r.Capture, "string") && strings.Contains(src[r.StartByte:r.EndByte], "text") {
++			t.Fatalf("separate fences were merged: %v", r)
++		}
++	}
++}

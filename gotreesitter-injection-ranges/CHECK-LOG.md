@@ -11,6 +11,7 @@ Mức độ: HIGH (chặn, phải sửa) / MEDIUM (reviewer có thể bắt, nê
 | R1 | quality-check (rút gọn) | 2026-12-10 | v1 | PASS | 0 | 0 | 4 | |
 | R1 | 3 platform prechecks | 2026-12-10 | v1 | PASS (sau khi đổi category → bugfix) | 1 | 0 | 1 | |
 | R1 | 4 Scope Gate | 2026-12-10 | v1 | PASS (high, 0/436) | 0 | 0 | 0 | |
+| R1 | 4b local rollout | 2026-12-10 | v1 | FAIL (98K) | 2 | 0 | 1 | |
 
 ## Entries
 
@@ -65,3 +66,16 @@ Mức độ: HIGH (chặn, phải sửa) / MEDIUM (reviewer có thể bắt, nê
 - Findings: không có finding chặn. Nguyên văn: "Pass: no candidate or candidate set covers the authored core; no qualifying public fix, rejection, removal, or repo-goal conflict was found." Confidence high; ứng viên gần nhất 0/436 dòng trùng.
 - Counts: HIGH 0, MEDIUM 0, LOW 0
 - Next: stage 4b local rollout.
+
+### [R1] stage 4b Local rollout — v1 — 2026-12-10
+- Result: FAIL
+- Inputs: model `sonnet[1m]` (Claude Code 2.1.340), image `olympus-task-gotreesitter-injection-ranges:c25e439e6dda` (11f714b9d907), container giới hạn 3 GB, run `gotreesitter-injection-ranges/rollouts/20261210-055146/` (`evaluation.md`).
+- Số liệu: sequence length 98.188 (ngưỡng 500.000), cửa sổ [98188], 0 compact, 26 request, 7 phút, $0,82.
+- Findings:
+  - [HIGH] quá ngắn — 20% ngưỡng — evidence: `summary.txt` "KẾT QUẢ: FAIL"; `analysis.md` SHORT.
+  - [HIGH] agent viết một hàm vùng dùng chung theo thuật toán upstream rồi tự dừng — evidence: `analysis.md` STOPPED_EARLY; `workspace.diff` thêm `internal/engine/injection_regions.go`; lời cuối "both users of injection queries now share one detection function".
+  - [LOW] `analysis.md` báo NO_EDIT nhầm (agent sửa qua shell) — evidence: `workspace.diff` có 8 file.
+- Counts: HIGH 2, MEDIUM 0, LOW 1
+- Next: quay về task-generator, Mode A.
+- Reference result:
+- Agreement:

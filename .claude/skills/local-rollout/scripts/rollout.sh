@@ -94,7 +94,10 @@ else
 fi
 
 # --- agent run ------------------------------------------------------------------
-docker run -d --name "$C" "${NETARGS[@]}" -v "$HVOL:/opt/harness:ro" --user root "$IMG" sleep infinity >/dev/null || { log "không chạy được container"; exit 1; }
+# Docker Desktop VM here has ~4GB: an uncapped build/test inside the container can kill the whole engine.
+# Override with ROLLOUT_MEMORY=0 to disable the cap.
+MEMARGS=(); [ "${ROLLOUT_MEMORY:-3g}" != 0 ] && MEMARGS=(--memory "${ROLLOUT_MEMORY:-3g}" --memory-swap "${ROLLOUT_MEMORY:-3g}")
+docker run -d --name "$C" "${NETARGS[@]}" "${MEMARGS[@]}" -v "$HVOL:/opt/harness:ro" --user root "$IMG" sleep infinity >/dev/null || { log "không chạy được container"; exit 1; }
 docker exec -u root "$C" sh -c 'id model >/dev/null 2>&1 || useradd -m -u 1000 model 2>/dev/null || useradd -m model; chown -R model /app' \
   || { log "không tạo được user model"; exit 1; }
 # như platform: commit "pre-agent baseline" trên commit đã pin (gồm cả thứ bước build để lại trong /app),
