@@ -1,0 +1,719 @@
+diff --git a/defer.go b/defer.go
+new file mode 100644
+index 0000000..ec47f36
+--- /dev/null
++++ b/defer.go
+@@ -0,0 +1,609 @@
++package bramble
++
++import (
++	"context"
++	"encoding/json"
++	"net/http"
++	"sort"
++	"sync"
++
++	"github.com/99designs/gqlgen/graphql"
++	"github.com/99designs/gqlgen/graphql/handler/transport"
++	"github.com/vektah/gqlparser/v2/ast"
++	"github.com/vektah/gqlparser/v2/gqlerror"
++)
++
++const deferDirectiveName = "defer"
++
++// deferredLocation is a placeholder location used when planning the fields
++// of a deferred fragment: every field is remote from it, so each one is
++// fetched with a boundary query from the service that owns it.
++const deferredLocation = "__bramble_deferred"
++
++type incrementalDeliveryKey struct{}
++
++// incrementalDelivery is the multipart/mixed transport. It marks the
++// request context so that the executable schema knows it can deliver
++// deferred fragments in subsequent payloads.
++type incrementalDelivery struct {
++	transport.MultipartMixed
++}
++
++func (t incrementalDelivery) Do(w http.ResponseWriter, r *http.Request, exec graphql.GraphExecutor) {
++	ctx := context.WithValue(r.Context(), incrementalDeliveryKey{}, true)
++	t.MultipartMixed.Do(w, r.WithContext(ctx), exec)
++}
++
++func incrementalDeliveryRequested(ctx context.Context) bool {
++	v, _ := ctx.Value(incrementalDeliveryKey{}).(bool)
++	return v
++}
++
++// deferredFragment is a fragment of the operation with an active @defer.
++type deferredFragment struct {
++	label string
++	// response keys from the root to the object the fragment applies to
++	path []string
++	// type the fragment's fields are selected on
++	parentType string
++	// the fragment as an inline fragment, without @defer
++	selection ast.SelectionSet
++	// whether the fields are fetched after the initial payload was built
++	// (otherwise they are fetched with the initial payload and only
++	// delivered later)
++	fetchLater bool
++}
++
++type deferSplitter struct {
++	vars       map[string]interface{}
++	schema     *ast.Schema
++	isBoundary map[string]bool
++	operation  ast.Operation
++	fragments  []*deferredFragment
++}
++
++func deferActive(directives ast.DirectiveList, vars map[string]interface{}) (bool, string) {
++	d := directives.ForName(deferDirectiveName)
++	if d == nil {
++		return false, ""
++	}
++	if arg := d.Arguments.ForName("if"); arg != nil {
++		if v, err := arg.Value.Value(vars); err == nil {
++			if b, ok := v.(bool); ok && !b {
++				return false, ""
++			}
++		}
++	}
++	label := ""
++	if arg := d.Arguments.ForName("label"); arg != nil {
++		if v, err := arg.Value.Value(vars); err == nil {
++			label, _ = v.(string)
++		}
++	}
++	return true, label
++}
++
++func removeDefer(directives ast.DirectiveList) ast.DirectiveList {
++	var result ast.DirectiveList
++	for _, d := range directives {
++		if d.Name == deferDirectiveName {
++			continue
++		}
++		result = append(result, d)
++	}
++	return result
++}
++
++// split returns the selection set to execute for the initial payload and the
++// selection set the initial payload is formatted with. Deferred fragments are
++// recorded in s.fragments.
++func (s *deferSplitter) split(selectionSet ast.SelectionSet, path []string, enclosingType string, inDeferred bool) (ast.SelectionSet, ast.SelectionSet) {
++	exec, format := ast.SelectionSet{}, ast.SelectionSet{}
++	for _, selection := range selectionSet {
++		switch selection := selection.(type) {
++		case *ast.Field:
++			if selection.SelectionSet == nil {
++				exec = append(exec, selection)
++				format = append(format, selection)
++				continue
++			}
++			childPath := append(append([]string{}, path...), selection.Alias)
++			e, f := s.split(selection.SelectionSet, childPath, selection.Definition.Type.Name(), inDeferred)
++			execField, formatField := *selection, *selection
++			execField.SelectionSet, formatField.SelectionSet = e, f
++			exec = append(exec, &execField)
++			format = append(format, &formatField)
++		case *ast.InlineFragment:
++			s.splitFragment(&exec, &format, selection.TypeCondition, selection.Directives, selection.SelectionSet, selection.ObjectDefinition, selection.Position, path, enclosingType, inDeferred)
++		case *ast.FragmentSpread:
++			s.splitFragment(&exec, &format, selection.Definition.TypeCondition, selection.Directives, selection.Definition.SelectionSet, selection.ObjectDefinition, selection.Position, path, enclosingType, inDeferred)
++		}
++	}
++	return exec, format
++}
++
++func (s *deferSplitter) splitFragment(exec, format *ast.SelectionSet, typeCondition string, directives ast.DirectiveList, selectionSet ast.SelectionSet, objectDefinition *ast.Definition, position *ast.Position, path []string, enclosingType string, inDeferred bool) {
++	if typeCondition == "" {
++		typeCondition = enclosingType
++	}
++	active, label := false, ""
++	if !inDeferred {
++		active, label = deferActive(directives, s.vars)
++	}
++	directives = removeDefer(directives)
++	if !active {
++		e, f := s.split(selectionSet, path, typeCondition, inDeferred)
++		*exec = append(*exec, &ast.InlineFragment{TypeCondition: typeCondition, Directives: directives, SelectionSet: e, ObjectDefinition: objectDefinition, Position: position})
++		*format = append(*format, &ast.InlineFragment{TypeCondition: typeCondition, Directives: directives, SelectionSet: f, ObjectDefinition: objectDefinition, Position: position})
++		return
++	}
++
++	// a @defer inside a deferred fragment is delivered with it
++	fields, _ := s.split(selectionSet, path, typeCondition, true)
++	fragment := &ast.InlineFragment{TypeCondition: typeCondition, Directives: directives, SelectionSet: fields, ObjectDefinition: objectDefinition, Position: position}
++	deferred := &deferredFragment{
++		label:      label,
++		path:       append([]string{}, path...),
++		parentType: typeCondition,
++		selection:  ast.SelectionSet{fragment},
++		fetchLater: s.canFetchLater(typeCondition, path),
++	}
++	s.fragments = append(s.fragments, deferred)
++	if !deferred.fetchLater {
++		*exec = append(*exec, fragment)
++	}
++}
++
++// canFetchLater reports whether the fields of a fragment on the given type
++// can be fetched once the initial payload is known: either the fragment is
++// on the root query type, or it is on a boundary object, which can be looked
++// up by id in every service that defines it.
++func (s *deferSplitter) canFetchLater(typeName string, path []string) bool {
++	if s.operation != ast.Query {
++		return false
++	}
++	if len(path) == 0 {
++		return typeName == queryObjectName
++	}
++	def := s.schema.Types[typeName]
++	return def != nil && def.Kind == ast.Object && s.isBoundary[typeName] &&
++		typeName != queryObjectName && typeName != mutationObjectName
++}
++
++type deferredInstance struct {
++	path   ast.Path
++	object map[string]interface{}
++}
++
++// collectDeferredInstances returns the objects at the given path of the
++// result that the fragment applies to, with their path.
++func collectDeferredInstances(schema *ast.Schema, data interface{}, keys []string, path ast.Path, typeCondition string) []deferredInstance {
++	switch data := data.(type) {
++	case []interface{}:
++		var result []deferredInstance
++		for i, item := range data {
++			result = append(result, collectDeferredInstances(schema, item, keys, appendPathIndex(path, i), typeCondition)...)
++		}
++		return result
++	case map[string]interface{}:
++		if len(keys) > 0 {
++			childPath := append(append(ast.Path{}, path...), ast.PathName(keys[0]))
++			return collectDeferredInstances(schema, data[keys[0]], keys[1:], childPath, typeCondition)
++		}
++		if typename, ok := data["_bramble__typename"].(string); ok && !typeSatisfiesCondition(schema, typename, typeCondition) {
++			return nil
++		}
++		return []deferredInstance{{path: append(ast.Path{}, path...), object: data}}
++	default:
++		return nil
++	}
++}
++
++func typeSatisfiesCondition(schema *ast.Schema, typename, typeCondition string) bool {
++	if typename == typeCondition {
++		return true
++	}
++	def := schema.Types[typeCondition]
++	if def == nil || !def.IsAbstractType() {
++		return false
++	}
++	for _, possible := range schema.PossibleTypes[typeCondition] {
++		if possible.Name == typename {
++			return true
++		}
++	}
++	return false
++}
++
++// incrementalResponses returns a response handler delivering the initial
++// payload first, then one payload per deferred fragment and object.
++func (s *ExecutableSchema) incrementalResponses() graphql.ResponseHandler {
++	var (
++		started  bool
++		pending  int
++		payloads <-chan *graphql.Response
++	)
++	return func(ctx context.Context) *graphql.Response {
++		if !started {
++			started = true
++			var initial *graphql.Response
++			initial, payloads, pending = s.executeIncremental(ctx)
++			hasNext := pending > 0
++			initial.HasNext = &hasNext
++			return initial
++		}
++		if pending == 0 {
++			return nil
++		}
++		var resp *graphql.Response
++		select {
++		case resp = <-payloads:
++		case <-ctx.Done():
++			pending = 0
++			return nil
++		}
++		pending--
++		hasNext := pending > 0
++		resp.HasNext = &hasNext
++		return resp
++	}
++}
++
++type deferredExecution struct {
++	ctx             context.Context
++	operationName   string
++	client          *GraphQLClient
++	schema          *ast.Schema
++	planning        *PlanningContext
++	boundaryQueries BoundaryFieldsMap
++	maxRequests     int32
++
++	mu   sync.Mutex // guards data
++	data map[string]interface{}
++}
++
++func (s *ExecutableSchema) executeIncremental(ctx context.Context) (*graphql.Response, <-chan *graphql.Response, int) {
++	operationCtx := graphql.GetOperationContext(ctx)
++	operation := operationCtx.Operation
++	variables := operationCtx.Variables
++
++	for _, plugin := range s.plugins {
++		plugin.InterceptRequest(ctx, operation.Name, operationCtx.RawQuery, variables)
++	}
++
++	AddField(ctx, "operation.name", operation.Name)
++	AddField(ctx, "operation.type", operation.Operation)
++
++	s.mutex.RLock()
++	mergedSchema := s.MergedSchema
++	locations := s.Locations
++	isBoundary := s.IsBoundary
++	services := s.Services
++	boundaryQueries := s.BoundaryQueries
++	client := s.GraphqlClient
++	maxRequests := int32(s.MaxRequestsPerQuery)
++	s.mutex.RUnlock()
++
++	respond := func(resp *graphql.Response) *graphql.Response {
++		return s.interceptResponse(ctx, operation.Name, operationCtx.RawQuery, variables, resp)
++	}
++
++	operation = s.evaluateSkipAndInclude(variables, operation)
++	filteredSchema := mergedSchema
++
++	var errs gqlerror.List
++	perms, hasPerms := GetPermissionsFromContext(ctx)
++	if hasPerms {
++		filteredSchema = perms.FilterSchema(mergedSchema)
++		errs = perms.FilterAuthorizedFields(operation)
++	}
++
++	splitter := &deferSplitter{
++		vars:       variables,
++		schema:     filteredSchema,
++		isBoundary: isBoundary,
++		operation:  operation.Operation,
++	}
++	execSelectionSet, formatSelectionSet := splitter.split(operation.SelectionSet, nil, rootTypeName(operation.Operation), false)
++	execOperation := *operation
++	execOperation.SelectionSet = execSelectionSet
++
++	planning := &PlanningContext{
++		Operation:  &execOperation,
++		Schema:     filteredSchema,
++		Locations:  locations,
++		IsBoundary: isBoundary,
++		Services:   services,
++	}
++	plan, err := Plan(planning)
++	if err != nil {
++		return respond(graphql.ErrorResponse(ctx, "%s", err.Error())), nil, 0
++	}
++
++	if debugInfo, ok := ctx.Value(DebugKey).(DebugInfo); ok {
++		if debugInfo.Query {
++			graphql.RegisterExtension(ctx, "query", operation)
++		}
++		if debugInfo.Variables {
++			graphql.RegisterExtension(ctx, "variables", variables)
++		}
++		if debugInfo.Plan {
++			graphql.RegisterExtension(ctx, "plan", plan)
++		}
++	}
++
++	qe := newQueryExecution(ctx, operationCtx.OperationName, client, filteredSchema, boundaryQueries, maxRequests)
++	results, executeErrs := qe.Execute(plan)
++	if len(executeErrs) > 0 {
++		return respond(&graphql.Response{Errors: executeErrs}), nil, 0
++	}
++	for _, result := range results {
++		errs = append(errs, result.Errors...)
++	}
++
++	if !operationCtx.DisableIntrospection {
++		introspectionData := resolveIntrospectionFields(ctx, execSelectionSet, filteredSchema)
++		if len(introspectionData) > 0 {
++			results = append([]executionResult{{ServiceURL: internalServiceName, Data: introspectionData}}, results...)
++		}
++	}
++
++	mergedResult := map[string]interface{}{}
++	if len(results) > 0 {
++		mergedResult, err = mergeExecutionResults(results)
++		if err != nil {
++			errs = append(errs, &gqlerror.Error{Message: err.Error()})
++			return respond(&graphql.Response{Errors: errs}), nil, 0
++		}
++	}
++	if mergedResult == nil {
++		mergedResult = map[string]interface{}{}
++	}
++
++	bubbleErrs, err := bubbleUpNullValuesInPlace(filteredSchema, formatSelectionSet, mergedResult)
++	if err == errNullBubbledToRoot {
++		errs = append(errs, bubbleErrs...)
++		return respond(&graphql.Response{Data: []byte("null"), Errors: errs}), nil, 0
++	} else if err != nil {
++		errs = append(errs, &gqlerror.Error{Message: err.Error()})
++		return respond(&graphql.Response{Errors: errs}), nil, 0
++	}
++	errs = append(errs, bubbleErrs...)
++
++	initial := respond(&graphql.Response{
++		Data:   formatResponseData(filteredSchema, formatSelectionSet, mergedResult),
++		Errors: errs,
++	})
++
++	execution := &deferredExecution{
++		ctx:             ctx,
++		operationName:   operationCtx.OperationName,
++		client:          client,
++		schema:          filteredSchema,
++		planning:        planning,
++		boundaryQueries: boundaryQueries,
++		maxRequests:     maxRequests,
++		data:            mergedResult,
++	}
++
++	type fragmentInstances struct {
++		fragment  *deferredFragment
++		instances []deferredInstance
++	}
++	var work []fragmentInstances
++	total := 0
++	for _, fragment := range splitter.fragments {
++		instances := collectDeferredInstances(filteredSchema, mergedResult, fragment.path, nil, fragment.parentType)
++		if len(instances) == 0 {
++			continue
++		}
++		work = append(work, fragmentInstances{fragment: fragment, instances: instances})
++		total += len(instances)
++	}
++
++	payloads := make(chan *graphql.Response, total)
++	for _, w := range work {
++		w := w
++		if !w.fragment.fetchLater {
++			// the fields were fetched with the initial payload
++			for _, resp := range execution.payloads(w.fragment, w.instances, nil) {
++				payloads <- resp
++			}
++			continue
++		}
++		go func() {
++			for _, resp := range execution.fetch(w.fragment, w.instances) {
++				payloads <- resp
++			}
++		}()
++	}
++
++	return initial, payloads, total
++}
++
++func rootTypeName(operation ast.Operation) string {
++	switch operation {
++	case ast.Mutation:
++		return mutationObjectName
++	case ast.Subscription:
++		return subscriptionObjectName
++	default:
++		return queryObjectName
++	}
++}
++
++// fetch fetches the fields of a deferred fragment for the given objects and
++// returns the fragment's payloads.
++func (e *deferredExecution) fetch(fragment *deferredFragment, instances []deferredInstance) []*graphql.Response {
++	qe := newQueryExecution(e.ctx, e.operationName, e.client, e.schema, e.boundaryQueries, e.maxRequests)
++
++	var (
++		results []executionResult
++		errs    gqlerror.List
++	)
++	if len(fragment.path) == 0 {
++		plan, err := Plan(&PlanningContext{
++			Operation:  &ast.OperationDefinition{Operation: ast.Query, SelectionSet: fragment.selection},
++			Schema:     e.planning.Schema,
++			Locations:  e.planning.Locations,
++			IsBoundary: e.planning.IsBoundary,
++			Services:   e.planning.Services,
++		})
++		if err != nil {
++			errs = append(errs, &gqlerror.Error{Message: err.Error()})
++		} else {
++			results, errs = qe.Execute(plan)
++		}
++	} else {
++		selection := withoutKnownBoundaryFields(fragment.selection)
++		steps, err := createSteps(e.planning, fragment.path, fragment.parentType, deferredLocation, selection)
++		if err != nil {
++			errs = append(errs, &gqlerror.Error{Message: err.Error()})
++		} else {
++			results, errs = qe.executeDeferredSteps(steps, e.boundaryIDs(steps))
++		}
++	}
++
++	e.mu.Lock()
++	defer e.mu.Unlock()
++	for _, result := range results {
++		errs = append(errs, result.Errors...)
++		if result.Data == nil {
++			continue
++		}
++		if err := mergeExecutionResultsRec(result.Data, e.data, result.InsertionPoint); err != nil {
++			errs = append(errs, &gqlerror.Error{Message: err.Error()})
++		}
++	}
++	return e.payloads(fragment, instances, errs)
++}
++
++func (e *deferredExecution) boundaryIDs(steps []*QueryPlanStep) [][]string {
++	e.mu.Lock()
++	defer e.mu.Unlock()
++	result := make([][]string, len(steps))
++	for i, step := range steps {
++		ids, err := extractAndDedupeBoundaryIDs(e.data, step.InsertionPoint, step.ParentType)
++		if err == nil {
++			sort.Strings(ids)
++			result[i] = ids
++		}
++	}
++	return result
++}
++
++// payloads builds the payload of the fragment for each object. Errors raised
++// while fetching the fragment are reported with its first payload.
++func (e *deferredExecution) payloads(fragment *deferredFragment, instances []deferredInstance, fetchErrs gqlerror.List) []*graphql.Response {
++	var result []*graphql.Response
++	for i, instance := range instances {
++		fillKnownBoundaryFields(fragment.selection, instance.object)
++		var errs gqlerror.List
++		if i == 0 {
++			errs = append(errs, fetchErrs...)
++		}
++		bubbleErrs, bubbleUp, err := bubbleUpNullValuesInPlaceRec(e.schema, nil, fragment.selection, instance.object, instance.path)
++		var data []byte
++		switch {
++		case err != nil:
++			errs = append(errs, &gqlerror.Error{Message: err.Error()})
++			data = []byte("null")
++		case bubbleUp:
++			errs = append(errs, bubbleErrs...)
++			data = []byte("null")
++		default:
++			errs = append(errs, bubbleErrs...)
++			data = formatResponseDataRec(e.schema, fragment.selection, instance.object, false)
++		}
++		result = append(result, &graphql.Response{
++			Data:   json.RawMessage(data),
++			Label:  fragment.label,
++			Path:   instance.path,
++			Errors: errs,
++		})
++	}
++	return result
++}
++
++// withoutKnownBoundaryFields removes the id and __typename selections at the
++// top level of a fragment on a boundary object: they are known from the
++// initial payload and are not routed to a service.
++func withoutKnownBoundaryFields(selectionSet ast.SelectionSet) ast.SelectionSet {
++	var result ast.SelectionSet
++	for _, selection := range selectionSet {
++		switch selection := selection.(type) {
++		case *ast.Field:
++			if selection.Name == "__typename" || selection.Name == IdFieldName {
++				continue
++			}
++			result = append(result, selection)
++		case *ast.InlineFragment:
++			fragment := *selection
++			fragment.SelectionSet = withoutKnownBoundaryFields(selection.SelectionSet)
++			result = append(result, &fragment)
++		case *ast.FragmentSpread:
++			result = append(result, &ast.InlineFragment{
++				TypeCondition:    selection.Definition.TypeCondition,
++				SelectionSet:     withoutKnownBoundaryFields(selection.Definition.SelectionSet),
++				ObjectDefinition: selection.ObjectDefinition,
++			})
++		}
++	}
++	return result
++}
++
++func fillKnownBoundaryFields(selectionSet ast.SelectionSet, object map[string]interface{}) {
++	for _, selection := range selectionSet {
++		switch selection := selection.(type) {
++		case *ast.Field:
++			if _, ok := object[selection.Alias]; ok {
++				continue
++			}
++			switch selection.Name {
++			case "__typename":
++				if v, ok := object["_bramble__typename"]; ok {
++					object[selection.Alias] = v
++				}
++			case IdFieldName:
++				if v, ok := object["_bramble_id"]; ok {
++					object[selection.Alias] = v
++				}
++			}
++		case *ast.InlineFragment:
++			fillKnownBoundaryFields(selection.SelectionSet, object)
++		case *ast.FragmentSpread:
++			fillKnownBoundaryFields(selection.Definition.SelectionSet, object)
++		}
++	}
++}
++
++// executeDeferredSteps runs boundary steps (and their children) for the
++// given ids and returns their results.
++func (q *queryExecution) executeDeferredSteps(steps []*QueryPlanStep, ids [][]string) ([]executionResult, gqlerror.List) {
++	var results []executionResult
++	done := make(chan struct{})
++	go func() {
++		for result := range q.results {
++			results = append(results, result)
++		}
++		close(done)
++	}()
++
++	for i, step := range steps {
++		if len(ids[i]) == 0 {
++			continue
++		}
++		step, stepIDs := step, ids[i]
++		q.group.Go(func() error {
++			return q.executeChildStep(step, stepIDs)
++		})
++	}
++
++	err := q.group.Wait()
++	close(q.results)
++	<-done
++	if err != nil {
++		return results, gqlerror.List{&gqlerror.Error{Message: err.Error()}}
++	}
++	return results, nil
++}
+diff --git a/executable_schema.go b/executable_schema.go
+index bc17afe..eb32e32 100644
+--- a/executable_schema.go
++++ b/executable_schema.go
+@@ -161,7 +161,17 @@ func (s *ExecutableSchema) UpdateSchema(ctx context.Context, forceRebuild bool)
+ 
+ // Exec returns the query execution handler
+ func (s *ExecutableSchema) Exec(ctx context.Context) graphql.ResponseHandler {
+-	return s.ExecuteQuery
++	if incrementalDeliveryRequested(ctx) {
++		return s.incrementalResponses()
++	}
++	done := false
++	return func(ctx context.Context) *graphql.Response {
++		if done {
++			return nil
++		}
++		done = true
++		return s.ExecuteQuery(ctx)
++	}
+ }
+ 
+ func (s *ExecutableSchema) ExecuteQuery(ctx context.Context) *graphql.Response {
+@@ -757,8 +767,12 @@ func (s *ExecutableSchema) evaluateSkipAndIncludeRec(vars map[string]interface{}
+ 					ObjectDefinition: selection.ObjectDefinition,
+ 				})
+ 			case *ast.InlineFragment:
++				typeCondition := selection.TypeCondition
++				if typeCondition == "" && selection.ObjectDefinition != nil {
++					typeCondition = selection.ObjectDefinition.Name
++				}
+ 				result = append(result, &ast.InlineFragment{
+-					TypeCondition:    selection.TypeCondition,
++					TypeCondition:    typeCondition,
+ 					Directives:       removeSkipAndInclude(selection.Directives),
+ 					SelectionSet:     s.evaluateSkipAndIncludeRec(vars, selection.SelectionSet),
+ 					Position:         selection.Position,
+diff --git a/execution_introspection_test.go b/execution_introspection_test.go
+index de446cf..dff57a3 100644
+--- a/execution_introspection_test.go
++++ b/execution_introspection_test.go
+@@ -432,6 +432,23 @@ func TestIntrospectionQuery(t *testing.T) {
+ 					  }
+ 					}
+ 				  ]
++				},
++				{
++				  "name": "defer",
++				  "args": [
++					{
++					  "name": "if",
++					  "type": {
++						"name": "Boolean"
++					  }
++					},
++					{
++					  "name": "label",
++					  "type": {
++						"name": "String"
++					  }
++					}
++				  ]
+ 				}
+ 			  ]
+ 			}
+diff --git a/execution_result.go b/execution_result.go
+index fc67d76..a1d1896 100644
+--- a/execution_result.go
++++ b/execution_result.go
+@@ -340,7 +340,7 @@ func formatResponseDataRec(schema *ast.Schema, selectionSet ast.SelectionSet, re
+ 				fieldData, ok := result[field.Alias]
+ 				if !ok {
+ 					innerBuf.WriteString("null")
+-				} else if len(field.SelectionSet) > 0 {
++				} else if field.SelectionSet != nil {
+ 					val := formatResponseDataRec(schema, field.SelectionSet, fieldData, false)
+ 					innerBuf.Write(val)
+ 				} else {
+diff --git a/gateway.go b/gateway.go
+index 0660af2..07f8243 100644
+--- a/gateway.go
++++ b/gateway.go
+@@ -50,6 +50,8 @@ func (g *Gateway) Router(cfg *Config) http.Handler {
+ 	// the websocket transport and persisted query extension
+ 	gatewayHandler.AddTransport(transport.Options{})
+ 	gatewayHandler.AddTransport(transport.GET{})
++	// must come before POST, which would otherwise handle these requests
++	gatewayHandler.AddTransport(incrementalDelivery{})
+ 	gatewayHandler.AddTransport(transport.POST{})
+ 	gatewayHandler.AddTransport(transport.MultipartForm{
+ 		MaxUploadSize: cfg.MaxFileUploadSize,
+diff --git a/merge.go b/merge.go
+index e9dcf9a..89e9f20 100644
+--- a/merge.go
++++ b/merge.go
+@@ -384,7 +384,7 @@ func cleanFields(fields ast.FieldList) ast.FieldList {
+ 
+ func allowedDirective(name string) bool {
+ 	switch name {
+-	case boundaryDirectiveName, namespaceDirectiveName, "skip", "include", "deprecated":
++	case boundaryDirectiveName, namespaceDirectiveName, "skip", "include", "deprecated", deferDirectiveName:
+ 		return true
+ 	default:
+ 		return false

@@ -1,0 +1,698 @@
+diff --git a/incremental_delivery_5d2e8a_test.go b/incremental_delivery_5d2e8a_test.go
+new file mode 100755
+index 0000000..75a1884
+--- /dev/null
++++ b/incremental_delivery_5d2e8a_test.go
+@@ -0,0 +1,617 @@
++package bramble
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"mime"
++	"mime/multipart"
++	"net/http"
++	"net/http/httptest"
++	"sort"
++	"sync"
++	"testing"
++	"time"
++
++	gophers "github.com/graph-gophers/graphql-go"
++	"github.com/graph-gophers/graphql-go/relay"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++// Three services backed by a real GraphQL server, so that the tests don't
++// depend on the shape of the queries the gateway sends:
++//   - catalog: movies, their title, year and info (a plain object)
++//   - reviews: rating, box office, score and top critic of a movie
++//   - people:  the name of a critic
++
++const dfrCatalogSchema = `
++directive @boundary on OBJECT | FIELD_DEFINITION
++
++type Query {
++	movies: [Movie!]!
++	movie(id: ID!): Movie @boundary
++}
++
++type Movie @boundary {
++	id: ID!
++	title: String!
++	year: Int!
++	info: MovieInfo!
++}
++
++type MovieInfo {
++	tagline: String!
++	studio: String!
++}
++`
++
++const dfrReviewsSchema = `
++directive @boundary on OBJECT | FIELD_DEFINITION
++
++type Query {
++	movie(id: ID!): Movie @boundary
++	critic(id: ID!): Critic @boundary
++}
++
++type Movie @boundary {
++	id: ID!
++	rating: Int
++	boxOffice: Int
++	score: Int!
++	topCritic: Critic
++}
++
++type Critic @boundary {
++	id: ID!
++}
++`
++
++const dfrPeopleSchema = `
++directive @boundary on OBJECT | FIELD_DEFINITION
++
++type Query {
++	critic(id: ID!): Critic @boundary
++}
++
++type Critic @boundary {
++	id: ID!
++	name: String!
++}
++`
++
++type dfrMovieData struct {
++	id, title, tagline, studio, critic string
++	year, rating                       int32
++}
++
++var dfrMovies = []dfrMovieData{
++	{id: "m1", title: "Alien", year: 1979, tagline: "In space no one can hear you scream.", studio: "Brandywine", rating: 9, critic: "c1"},
++	{id: "m2", title: "Heat", year: 1995, tagline: "A Los Angeles crime saga", studio: "Forward Pass", rating: 8, critic: "c2"},
++}
++
++var dfrCritics = map[string]string{"c1": "Ann", "c2": "Bob"}
++
++func dfrMovie(id string) *dfrMovieData {
++	for i := range dfrMovies {
++		if dfrMovies[i].id == id {
++			return &dfrMovies[i]
++		}
++	}
++	return nil
++}
++
++// catalog resolvers
++
++type dfrCatalogQuery struct{}
++
++func (dfrCatalogQuery) Movies() []*dfrCatalogMovie {
++	var result []*dfrCatalogMovie
++	for i := range dfrMovies {
++		result = append(result, &dfrCatalogMovie{&dfrMovies[i]})
++	}
++	return result
++}
++
++func (dfrCatalogQuery) Movie(args struct{ ID gophers.ID }) *dfrCatalogMovie {
++	if m := dfrMovie(string(args.ID)); m != nil {
++		return &dfrCatalogMovie{m}
++	}
++	return nil
++}
++
++type dfrCatalogMovie struct{ m *dfrMovieData }
++
++func (r *dfrCatalogMovie) ID() gophers.ID        { return gophers.ID(r.m.id) }
++func (r *dfrCatalogMovie) Title() string         { return r.m.title }
++func (r *dfrCatalogMovie) Year() int32           { return r.m.year }
++func (r *dfrCatalogMovie) Info() *dfrCatalogInfo { return &dfrCatalogInfo{r.m} }
++
++type dfrCatalogInfo struct{ m *dfrMovieData }
++
++func (r *dfrCatalogInfo) Tagline() string { return r.m.tagline }
++func (r *dfrCatalogInfo) Studio() string  { return r.m.studio }
++
++// reviews resolvers; rating waits until the test releases it
++
++type dfrReviewsQuery struct{ release <-chan struct{} }
++
++func (q *dfrReviewsQuery) Movie(args struct{ ID gophers.ID }) *dfrReviewsMovie {
++	if m := dfrMovie(string(args.ID)); m != nil {
++		return &dfrReviewsMovie{m: m, release: q.release}
++	}
++	return nil
++}
++
++func (q *dfrReviewsQuery) Critic(args struct{ ID gophers.ID }) *dfrReviewsCritic {
++	return &dfrReviewsCritic{id: string(args.ID)}
++}
++
++type dfrReviewsMovie struct {
++	m       *dfrMovieData
++	release <-chan struct{}
++}
++
++func (r *dfrReviewsMovie) ID() gophers.ID { return gophers.ID(r.m.id) }
++
++func (r *dfrReviewsMovie) Rating(ctx context.Context) (*int32, error) {
++	select {
++	case <-r.release:
++	case <-ctx.Done():
++		return nil, ctx.Err()
++	}
++	rating := r.m.rating
++	return &rating, nil
++}
++
++func (r *dfrReviewsMovie) BoxOffice() (*int32, error) {
++	return nil, errors.New("box office figures are unavailable")
++}
++
++func (r *dfrReviewsMovie) Score() (int32, error) {
++	return 0, errors.New("score is unavailable")
++}
++
++func (r *dfrReviewsMovie) TopCritic() *dfrReviewsCritic {
++	return &dfrReviewsCritic{id: r.m.critic}
++}
++
++type dfrReviewsCritic struct{ id string }
++
++func (r *dfrReviewsCritic) ID() gophers.ID { return gophers.ID(r.id) }
++
++// people resolvers
++
++type dfrPeopleQuery struct{}
++
++func (dfrPeopleQuery) Critic(args struct{ ID gophers.ID }) *dfrPeopleCritic {
++	return &dfrPeopleCritic{id: string(args.ID)}
++}
++
++type dfrPeopleCritic struct{ id string }
++
++func (r *dfrPeopleCritic) ID() gophers.ID { return gophers.ID(r.id) }
++func (r *dfrPeopleCritic) Name() string   { return dfrCritics[r.id] }
++
++// dfrRecorder records the queries a service receives.
++type dfrRecorder struct {
++	mu      sync.Mutex
++	queries []string
++}
++
++func (r *dfrRecorder) wrap(h http.Handler) http.Handler {
++	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
++		body, _ := io.ReadAll(req.Body)
++		var params struct {
++			Query string `json:"query"`
++		}
++		_ = json.Unmarshal(body, &params)
++		r.mu.Lock()
++		r.queries = append(r.queries, params.Query)
++		r.mu.Unlock()
++		req.Body = io.NopCloser(bytes.NewReader(body))
++		h.ServeHTTP(w, req)
++	})
++}
++
++func (r *dfrRecorder) all() []string {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	return append([]string{}, r.queries...)
++}
++
++type dfrGateway struct {
++	url      string
++	recorder *dfrRecorder
++}
++
++// dfrSetup starts the three services and a gateway in front of them. The
++// rating field of the reviews service only resolves once release is closed.
++func dfrSetup(t *testing.T, release <-chan struct{}) *dfrGateway {
++	t.Helper()
++	recorder := &dfrRecorder{}
++	service := func(schema string, resolver interface{}) testService {
++		s := gophers.MustParseSchema(schema, resolver, gophers.UseFieldResolvers())
++		return testService{schema: schema, handler: recorder.wrap(&relay.Handler{Schema: s})}
++	}
++	f := &queryExecutionFixture{
++		services: []testService{
++			service(dfrCatalogSchema, &dfrCatalogQuery{}),
++			service(dfrReviewsSchema, &dfrReviewsQuery{release: release}),
++			service(dfrPeopleSchema, &dfrPeopleQuery{}),
++		},
++	}
++	es := f.setup(t)
++	gateway := httptest.NewServer(NewGateway(es, nil).Router(&Config{}))
++	t.Cleanup(gateway.Close)
++	return &dfrGateway{url: gateway.URL + "/query", recorder: recorder}
++}
++
++func (g *dfrGateway) post(t *testing.T, accept, query string, variables map[string]interface{}) *http.Response {
++	t.Helper()
++	body, err := json.Marshal(map[string]interface{}{"query": query, "variables": variables})
++	require.NoError(t, err)
++	req, err := http.NewRequest(http.MethodPost, g.url, bytes.NewReader(body))
++	require.NoError(t, err)
++	req.Header.Set("Content-Type", "application/json")
++	req.Header.Set("Accept", accept)
++	client := &http.Client{Timeout: 20 * time.Second}
++	resp, err := client.Do(req)
++	require.NoError(t, err)
++	t.Cleanup(func() { resp.Body.Close() })
++	return resp
++}
++
++func (g *dfrGateway) assertDeferNotForwarded(t *testing.T) {
++	t.Helper()
++	queries := g.recorder.all()
++	require.NotEmpty(t, queries)
++	for _, q := range queries {
++		assert.NotContains(t, q, "@defer", "@defer must not be sent to downstream services")
++		assert.NotContains(t, q, "defer(", "@defer must not be sent to downstream services")
++	}
++}
++
++const multipartAccept = "multipart/mixed;deferSpec=20220824, application/json"
++
++type dfrStream struct {
++	t      *testing.T
++	reader *multipart.Reader
++}
++
++func dfrOpenStream(t *testing.T, resp *http.Response) *dfrStream {
++	t.Helper()
++	require.Equal(t, http.StatusOK, resp.StatusCode)
++	mediaType, params, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
++	require.NoError(t, err)
++	require.Equal(t, "multipart/mixed", mediaType)
++	return &dfrStream{t: t, reader: multipart.NewReader(resp.Body, params["boundary"])}
++}
++
++// next returns the next part of the stream, or nil at the end. It fails the
++// test if no part arrives in time instead of hanging.
++func (s *dfrStream) next() map[string]interface{} {
++	s.t.Helper()
++	type result struct {
++		body []byte
++		err  error
++	}
++	ch := make(chan result, 1)
++	go func() {
++		part, err := s.reader.NextPart()
++		if err != nil {
++			ch <- result{err: err}
++			return
++		}
++		body, err := io.ReadAll(part)
++		ch <- result{body: body, err: err}
++	}()
++	select {
++	case r := <-ch:
++		if r.err == io.EOF {
++			return nil
++		}
++		require.NoError(s.t, r.err)
++		var payload map[string]interface{}
++		require.NoError(s.t, json.Unmarshal(r.body, &payload), string(r.body))
++		return payload
++	case <-time.After(10 * time.Second):
++		s.t.Fatal("timed out waiting for the next part of the response")
++		return nil
++	}
++}
++
++// rest reads the remaining parts and returns their incremental entries,
++// sorted by label and path. The last part must have hasNext false.
++func (s *dfrStream) rest() []map[string]interface{} {
++	s.t.Helper()
++	var entries []map[string]interface{}
++	lastHasNext := true
++	for {
++		part := s.next()
++		if part == nil {
++			break
++		}
++		require.Contains(s.t, part, "hasNext")
++		lastHasNext = part["hasNext"].(bool)
++		items, _ := part["incremental"].([]interface{})
++		for _, item := range items {
++			entries = append(entries, item.(map[string]interface{}))
++		}
++		if !lastHasNext {
++			break
++		}
++	}
++	require.False(s.t, lastHasNext, "the last payload must have hasNext false")
++	sort.Slice(entries, func(i, j int) bool {
++		return dfrEntryKey(entries[i]) < dfrEntryKey(entries[j])
++	})
++	return entries
++}
++
++func dfrEntryKey(entry map[string]interface{}) string {
++	path, _ := json.Marshal(entry["path"])
++	return fmt.Sprintf("%v %s", entry["label"], path)
++}
++
++func dfrJSON(t *testing.T, v interface{}) string {
++	t.Helper()
++	b, err := json.Marshal(v)
++	require.NoError(t, err)
++	return string(b)
++}
++
++func dfrAssertEntry(t *testing.T, entry map[string]interface{}, label string, path string, data string) {
++	t.Helper()
++	if label == "" {
++		assert.NotContains(t, entry, "label")
++	} else {
++		assert.Equal(t, label, entry["label"])
++	}
++	assert.JSONEq(t, path, dfrJSON(t, entry["path"]))
++	assert.JSONEq(t, data, dfrJSON(t, entry["data"]))
++	assert.Empty(t, entry["errors"])
++}
++
++func TestDeferredCrossServiceFieldsArriveAfterInitialPayload(t *testing.T) {
++	release := make(chan struct{})
++	var once sync.Once
++	t.Cleanup(func() { once.Do(func() { close(release) }) })
++	g := dfrSetup(t, release)
++
++	resp := g.post(t, multipartAccept, `query {
++		movies {
++			title
++			... @defer(label: "ratings") { rating }
++		}
++	}`, nil)
++	stream := dfrOpenStream(t, resp)
++
++	// the reviews service hasn't answered yet: the initial payload must not
++	// wait for it
++	initial := stream.next()
++	require.NotNil(t, initial)
++	assert.JSONEq(t, `{"movies":[{"title":"Alien"},{"title":"Heat"}]}`, dfrJSON(t, initial["data"]))
++	assert.Equal(t, true, initial["hasNext"])
++	assert.Empty(t, initial["errors"])
++
++	once.Do(func() { close(release) })
++
++	entries := stream.rest()
++	require.Len(t, entries, 2)
++	dfrAssertEntry(t, entries[0], "ratings", `["movies",0]`, `{"rating":9}`)
++	dfrAssertEntry(t, entries[1], "ratings", `["movies",1]`, `{"rating":8}`)
++	g.assertDeferNotForwarded(t)
++}
++
++func TestDeferredFragmentSpreadWithAliases(t *testing.T) {
++	release := make(chan struct{})
++	var once sync.Once
++	t.Cleanup(func() { once.Do(func() { close(release) }) })
++	g := dfrSetup(t, release)
++
++	resp := g.post(t, multipartAccept, `query {
++		films: movies {
++			name: title
++			...Review @defer
++		}
++	}
++	fragment Review on Movie {
++		stars: rating
++	}`, nil)
++	stream := dfrOpenStream(t, resp)
++
++	initial := stream.next()
++	require.NotNil(t, initial)
++	assert.JSONEq(t, `{"films":[{"name":"Alien"},{"name":"Heat"}]}`, dfrJSON(t, initial["data"]))
++	assert.Equal(t, true, initial["hasNext"])
++
++	once.Do(func() { close(release) })
++
++	entries := stream.rest()
++	require.Len(t, entries, 2)
++	dfrAssertEntry(t, entries[0], "", `["films",0]`, `{"stars":9}`)
++	dfrAssertEntry(t, entries[1], "", `["films",1]`, `{"stars":8}`)
++	g.assertDeferNotForwarded(t)
++}
++
++func TestDeferredFieldsOfTheParentsOwnService(t *testing.T) {
++	release := make(chan struct{})
++	close(release)
++	g := dfrSetup(t, release)
++
++	resp := g.post(t, multipartAccept, `query {
++		movies {
++			title
++			... @defer(label: "year") { year }
++			info {
++				tagline
++				... @defer(label: "studio") { studio }
++			}
++		}
++	}`, nil)
++	stream := dfrOpenStream(t, resp)
++
++	initial := stream.next()
++	require.NotNil(t, initial)
++	assert.JSONEq(t, `{"movies":[
++		{"title":"Alien","info":{"tagline":"In space no one can hear you scream."}},
++		{"title":"Heat","info":{"tagline":"A Los Angeles crime saga"}}
++	]}`, dfrJSON(t, initial["data"]))
++	assert.Equal(t, true, initial["hasNext"])
++
++	entries := stream.rest()
++	require.Len(t, entries, 4)
++	dfrAssertEntry(t, entries[0], "studio", `["movies",0,"info"]`, `{"studio":"Brandywine"}`)
++	dfrAssertEntry(t, entries[1], "studio", `["movies",1,"info"]`, `{"studio":"Forward Pass"}`)
++	dfrAssertEntry(t, entries[2], "year", `["movies",0]`, `{"year":1979}`)
++	dfrAssertEntry(t, entries[3], "year", `["movies",1]`, `{"year":1995}`)
++	g.assertDeferNotForwarded(t)
++}
++
++func TestDeferredFieldsAcrossSeveralBoundaries(t *testing.T) {
++	release := make(chan struct{})
++	var once sync.Once
++	t.Cleanup(func() { once.Do(func() { close(release) }) })
++	g := dfrSetup(t, release)
++
++	resp := g.post(t, multipartAccept, `query {
++		movies {
++			title
++			... @defer(label: "critic") {
++				rating
++				topCritic { name }
++			}
++		}
++	}`, nil)
++	stream := dfrOpenStream(t, resp)
++
++	initial := stream.next()
++	require.NotNil(t, initial)
++	assert.JSONEq(t, `{"movies":[{"title":"Alien"},{"title":"Heat"}]}`, dfrJSON(t, initial["data"]))
++	assert.Equal(t, true, initial["hasNext"])
++
++	once.Do(func() { close(release) })
++
++	entries := stream.rest()
++	require.Len(t, entries, 2)
++	dfrAssertEntry(t, entries[0], "critic", `["movies",0]`, `{"rating":9,"topCritic":{"name":"Ann"}}`)
++	dfrAssertEntry(t, entries[1], "critic", `["movies",1]`, `{"rating":8,"topCritic":{"name":"Bob"}}`)
++	g.assertDeferNotForwarded(t)
++}
++
++func TestDeferWithIfFalseIsNotDeferred(t *testing.T) {
++	release := make(chan struct{})
++	close(release)
++	g := dfrSetup(t, release)
++
++	resp := g.post(t, multipartAccept, `query ($later: Boolean!) {
++		movies {
++			title
++			... @defer(if: $later, label: "ratings") { rating }
++		}
++	}`, map[string]interface{}{"later": false})
++	stream := dfrOpenStream(t, resp)
++
++	initial := stream.next()
++	require.NotNil(t, initial)
++	assert.JSONEq(t, `{"movies":[{"title":"Alien","rating":9},{"title":"Heat","rating":8}]}`, dfrJSON(t, initial["data"]))
++	assert.Empty(t, initial["errors"])
++	if initial["hasNext"] == true {
++		assert.Empty(t, stream.rest(), "nothing is deferred")
++	}
++	g.assertDeferNotForwarded(t)
++}
++
++func TestDeferWithoutMultipartAcceptReturnsCompleteResponse(t *testing.T) {
++	release := make(chan struct{})
++	close(release)
++	g := dfrSetup(t, release)
++
++	resp := g.post(t, "application/json", `query {
++		movies {
++			title
++			... @defer(label: "ratings") { rating }
++			... @defer { topCritic { name } }
++		}
++	}`, nil)
++	require.Equal(t, http.StatusOK, resp.StatusCode)
++	mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
++	require.NoError(t, err)
++	assert.Equal(t, "application/json", mediaType)
++
++	var body map[string]interface{}
++	require.NoError(t, json.NewDecoder(resp.Body).Decode(&body))
++	assert.Empty(t, body["errors"])
++	assert.NotContains(t, body, "hasNext")
++	assert.JSONEq(t, `{"movies":[
++		{"title":"Alien","rating":9,"topCritic":{"name":"Ann"}},
++		{"title":"Heat","rating":8,"topCritic":{"name":"Bob"}}
++	]}`, dfrJSON(t, body["data"]))
++	g.assertDeferNotForwarded(t)
++}
++
++func TestDeferredFieldErrorsStayInTheirPayload(t *testing.T) {
++	release := make(chan struct{})
++	close(release)
++	g := dfrSetup(t, release)
++
++	resp := g.post(t, multipartAccept, `query {
++		movies {
++			title
++			... @defer(label: "money") { boxOffice }
++		}
++	}`, nil)
++	stream := dfrOpenStream(t, resp)
++
++	initial := stream.next()
++	require.NotNil(t, initial)
++	assert.JSONEq(t, `{"movies":[{"title":"Alien"},{"title":"Heat"}]}`, dfrJSON(t, initial["data"]))
++	assert.Empty(t, initial["errors"])
++	assert.Equal(t, true, initial["hasNext"])
++
++	entries := stream.rest()
++	require.Len(t, entries, 2)
++	errorCount := 0
++	for i, entry := range entries {
++		assert.Equal(t, "money", entry["label"])
++		assert.JSONEq(t, fmt.Sprintf(`["movies",%d]`, i), dfrJSON(t, entry["path"]))
++		assert.JSONEq(t, `{"boxOffice":null}`, dfrJSON(t, entry["data"]))
++		errs, _ := entry["errors"].([]interface{})
++		errorCount += len(errs)
++	}
++	assert.NotZero(t, errorCount, "the downstream error must be reported in a subsequent payload")
++}
++
++func TestDeferredNonNullFieldNullsOnlyItsPayload(t *testing.T) {
++	release := make(chan struct{})
++	close(release)
++	g := dfrSetup(t, release)
++
++	resp := g.post(t, multipartAccept, `query {
++		movies {
++			title
++			... @defer(label: "score") { score }
++		}
++	}`, nil)
++	stream := dfrOpenStream(t, resp)
++
++	initial := stream.next()
++	require.NotNil(t, initial)
++	assert.JSONEq(t, `{"movies":[{"title":"Alien"},{"title":"Heat"}]}`, dfrJSON(t, initial["data"]))
++	assert.Empty(t, initial["errors"])
++
++	entries := stream.rest()
++	require.Len(t, entries, 2)
++	for i, entry := range entries {
++		assert.Equal(t, "score", entry["label"])
++		assert.JSONEq(t, fmt.Sprintf(`["movies",%d]`, i), dfrJSON(t, entry["path"]))
++		assert.Contains(t, entry, "data")
++		assert.Nil(t, entry["data"])
++		errs, _ := entry["errors"].([]interface{})
++		assert.NotEmpty(t, errs)
++	}
++}
+diff --git a/test.sh b/test.sh
+new file mode 100644
+index 0000000..fd05b20
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,69 @@
++#!/usr/bin/env bash
++# Usage: ./test.sh [--output_path <junit.xml>] <base|new>
++#
++#   base  the repository's existing Go tests (every package), without the
++#         incremental delivery tests.
++#   new   the incremental delivery tests.
++set -uo pipefail
++
++# The report path is relative to the directory the script is called from.
++OUTPUT_PATH=""
++if [ "${1:-}" = "--output_path" ]; then
++  OUTPUT_PATH="$2"
++  case "$OUTPUT_PATH" in
++    /*) ;;
++    *) OUTPUT_PATH="$PWD/$OUTPUT_PATH" ;;
++  esac
++  shift 2
++fi
++MODE="${1:-new}"
++
++SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++NEW_TEST_FILE="incremental_delivery_5d2e8a_test.go"
++
++# Run from a writable copy, so the tests work whatever the permissions on the
++# source directory are, and so base mode can leave the new test file out.
++WORK_DIR="$(mktemp -d)"
++cp -R "$SRC_DIR/." "$WORK_DIR"
++cd "$WORK_DIR"
++
++export GOFLAGS=-buildvcs=false
++export GOTOOLCHAIN=local
++export GOPROXY=off
++# Use the module and build caches warmed in the image when they are writable,
++# otherwise a private build cache.
++if [ ! -w "$(go env GOCACHE 2>/dev/null)" ]; then
++  export GOCACHE="$(mktemp -d)"
++fi
++
++JSON_LOG="$(mktemp)"
++
++case "$MODE" in
++  base)
++    rm -f "$NEW_TEST_FILE"
++    go test -count=1 -json ./... > "$JSON_LOG" 2>&1
++    STATUS=$?
++    ;;
++  new)
++    tests="$(grep -ho '^func Test[A-Za-z0-9_]*' "$NEW_TEST_FILE" | cut -c6- | sort -u | paste -sd'|')"
++    go test -count=1 -json -run "^(${tests})\$" . > "$JSON_LOG" 2>&1
++    STATUS=$?
++    ;;
++  *)
++    echo "unknown mode: $MODE (expected base or new)" >&2
++    exit 2
++    ;;
++esac
++
++# Non-JSON output (build errors and the like).
++grep -v '^{' "$JSON_LOG"
++go-junit-report -parser gojson -in "$JSON_LOG" -out "$WORK_DIR/report.xml" >/dev/null 2>&1
++grep -E '"Action":"(pass|fail|skip)","Package":"[^"]*","Test"' "$JSON_LOG" \
++  | sed -E 's/.*"Action":"([a-z]+)","Package":"([^"]*)","Test":"([^"]*)".*/\1 \2 \3/'
++
++if [ -n "$OUTPUT_PATH" ]; then
++  mkdir -p "$(dirname "$OUTPUT_PATH")"
++  cp "$WORK_DIR/report.xml" "$OUTPUT_PATH"
++fi
++
++exit $STATUS
