@@ -13,7 +13,8 @@ Nói chuyện với người dùng bằng ngôn ngữ của họ. Description vi
 
 Người giải chỉ có repo và description. Một task tốt phải:
 - **khó**: model mạnh nhất giải được nhiều nhất khoảng 1/4 số run, nhưng phải có model giải được ít nhất một lần;
-- **phạm vi rộng theo kiến trúc**: đây là yếu tố quyết định độ dài run. Thay đổi phải cắt ngang nhiều tầng hoặc hệ con của repo (tối thiểu 3, mỗi tầng một vai trò bắt buộc cho cùng một mục đích), để người giải phải đọc nhiều phần của codebase lớn và nối chúng lại, nên run dài (khoảng 256K token context trở lên). Phạm vi chỉ rộng thật khi không có mẫu sẵn để chép theo;
+- **run dài vì phải thử sai nhiều vòng**: đây là yếu tố quyết định độ dài run (cần ≥ 256K cho Orion, ≥ 500K khi rollout local). Agent dừng ngay khi test tự viết của nó xanh, nên run chỉ dài khi bản cài đặt đầu tiên hợp lý vẫn **sai khi chạy**, và agent chỉ phát hiện ra bằng cách build, chạy, đọc kết quả sai rồi sửa, lặp nhiều lần. Đọc nhiều tầng hay viết nhiều file không làm run dài: 9 task nhiều tầng đều dừng ở 56K–187K, còn task duy nhất dài (llgo int128, 576K/441K) là lỗi ABI chỉ lộ khi chạy chương trình đã biên dịch;
+- **phạm vi rộng theo kiến trúc**: thay đổi cắt ngang ≥ 3 tầng hoặc hệ con, mỗi tầng một vai trò bắt buộc cho cùng một mục đích, và không có mẫu sẵn để chép. Đây là điều kiện cần (để không bị chép), không phải điều kiện đủ;
 - **một mục đích**: chỉ một thay đổi thống nhất. Không gộp các phần không liên quan, và không nhồi việc thừa để task khó hơn hay dài hơn;
 - **công bằng**: một developer chỉ đọc description và repo là làm được mà không phải đoán. Mọi hành vi test kiểm tra đều được nêu trong description hoặc suy ra được từ quy ước của repo;
 - **mới và hợp repo**: chưa ai làm, chưa bị từ chối, maintainer sẽ chấp nhận, và repo còn nhiều slot trên platform;
@@ -66,6 +67,20 @@ Ngay trước khi ghi `TASK.md`, chạy `bash .claude/skills/slot-check/scripts/
 - một bug sâu chứng minh được bằng input ngắn;
 - `TODO`, hoặc chỗ "not supported" trong code, docs hay thông báo lỗi.
 
+Ưu tiên loại ý tưởng mà đúng/sai chỉ thấy khi chạy, và chạy thì đắt:
+- sinh mã hoặc hạ cấp (lowering): ABI, calling convention, layout bộ nhớ, varargs, struct trả về theo giá trị, closure qua FFI, ngoại lệ hay defer xuyên qua frame;
+- runtime của ngôn ngữ: GC và con trỏ, goroutine hay coroutine, stack unwinding, reflection trên kiểu sinh ra lúc build;
+- tối ưu hay biến đổi phải giữ nguyên ngữ nghĩa: kết quả sai chỉ thấy trên chương trình chạy thật;
+- trạng thái tăng dần hay cache phải nhất quán với lần tính lại từ đầu, khi lỗi chỉ hiện sau một chuỗi thao tác.
+
+Tránh các dạng đã cho run ngắn (bảng bài học bên dưới):
+- thêm biến thể theo mẫu có sẵn: dialect, phiên bản spec, định dạng, ngôn ngữ đích;
+- module độc lập có API nêu tên sẵn;
+- thuật toán đã có đặc tả hay cài đặt chuẩn ở upstream;
+- đổi hành vi xoay quanh một điểm quyết định (cho/không cho, kiểm chu trình);
+- thay chuỗi hay dữ liệu ở các điểm phát tìm được bằng grep;
+- tính năng mà thư viện nền đã làm phần nặng.
+
 **Lập phạm vi trước khi viết `ISSUE.md`.** Với mỗi ý tưởng, đọc code rồi ghi vào `TASK.md` danh sách tầng phải sửa (đường dẫn file thật, vai trò của từng tầng) và chỗ nào trong repo có thể bị chép theo. Ý tưởng chỉ thành ứng viên khi qua G6 (≥ 3 tầng, không có mẫu sẵn). Nếu một ý tưởng hay nhưng chỉ chạm 1–2 tầng, hỏi: có tính năng hoặc luồng kế bên mà nó buộc phải tương tác không? Nếu có thì đưa tương tác đó vào cùng một mục đích; nếu không thì bỏ ý tưởng, đừng thêm việc cho dài ra.
 
 Ý tưởng phải hợp với mục tiêu và pattern của dự án. Viết `ISSUE.md` như cách một người dùng tạo issue:
@@ -97,12 +112,14 @@ Clone đầy đủ repo (không clone nông) tại commit được pin, rồi ch
 
 Các script nằm trong `.claude/skills/task-generator/scripts/`. Ghi từng bước kiểm tra vào `TASK.md`: từ khóa hoặc đường dẫn đã dùng, kết quả, và bằng chứng (link, SHA, file:dòng).
 
-**4. Đưa ra 3–5 ứng viên rồi chờ người dùng chọn.** Với mỗi ứng viên, nêu:
+**4. Đưa ra 3–5 ứng viên.** Với mỗi ứng viên, nêu:
 - thông tin repo, kèm slot (toàn platform đã dùng / 50) và ngày kiểm;
 - title của issue và chỗ thiếu mà nó dựa vào;
-- các tầng phải sửa, và vì sao khó;
+- các tầng phải sửa, và câu trả lời G10 (bản cài đặt đầu tiên sai ở đâu);
 - kết quả kiểm tra trùng;
 - rủi ro, cùng ước lượng thật lòng về độ khó và độ dài run.
+
+**5. Chọn bằng đo, không bằng dự đoán.** Các cổng bên dưới chỉ để loại ứng viên rõ là hỏng. Dự đoán độ dài run đã sai 9/9 lần (mọi task đều qua cổng phạm vi rồi dừng ở 56K–187K). Vì vậy, với 2–3 ứng viên tốt nhất (người dùng chọn, hoặc tự chọn khi đã được giao toàn quyền), chỉ viết `description.md`, `task.json` và Dockerfile, rồi rollout thử từng cái (mục "Rollout thử"). Chỉ ứng viên đạt ≥ 250K mới được viết test và solution. Viết test và solution tốn khoảng 2,5 giờ cho mỗi task, còn rollout thử chỉ tốn 7–30 phút.
 
 ### Cổng đủ điều kiện trước khi viết v1
 
@@ -119,8 +136,8 @@ Rút từ `CHECKLIST.md` mục 1, 2 và 6 (các lỗi thật của những task 
 | G7 | **Phạm vi hành vi**: hành vi mô tả có là 1–2 nhóm quy tắc đóng, nêu được trong ≤ 15 mệnh đề và ≤ 330 từ không? | Không thì thu hẹp phần *hành vi* (jedi: ngữ nghĩa rộng, dính "too many requirements"), không thu hẹp phần *tầng phải sửa*. Hai phạm vi này độc lập: hành vi hẹp mà đi qua nhiều tầng là loại task cần tìm |
 | G8 | Repo nổi tiếng hay đã kín slot? | RISK: ưu tiên repo 500–3.000 stars thuộc mảng có chiều sâu |
 | G9 | Thư viện nền hoặc framework mà repo dùng đã có sẵn phần nặng nhất chưa (transport, parser, codec, middleware)? | Có thì DROP: bramble `@defer` dùng lại transport `MultipartMixed` của gqlgen, chỉ còn 170K. Mở dependency chính ra đọc trước khi chọn |
-| G10 | **Thử nghiệm trước**: nếu chỉ đọc description, agent sẽ mở file nào đầu tiên? Chỗ đó có ≤ 3 file và có mẫu để sửa theo không? | Có thì DROP. Cả 4 task đã rollout đều xong trong 15–31 phút, 29–45 request, dừng vì tự thấy đủ việc, chứ không bị cắt |
-| G11 | Tính năng một chiều, thêm một nhánh vào luồng sẵn có, hay phải thay đổi cách các tầng phối hợp với nhau (thứ tự, trạng thái chung, hai tính năng tác động lên nhau)? | Một chiều thì RISK cao. Độ dài đến từ lần thử sai nhiều vòng và từ phải hiểu tương tác giữa các tầng, không đến từ số dòng: solution 157–594 dòng đều ra 81K–170K |
+| G10 | **Lần thử đầu sai thế nào**: viết ra bản cài đặt hợp lý đầu tiên mà agent sẽ làm sau khi đọc description và grep repo. Nó sai ở đâu, và agent phát hiện bằng cách nào? | DROP nếu bản đầu tiên đã đúng, hoặc nếu chỗ sai thấy được chỉ bằng đọc code. Cần ≥ 2 chỗ sai độc lập, mỗi chỗ chỉ lộ khi build và chạy (output sai, crash, mismatch). 9 task FAIL đều qua G6 nhưng hỏng ở đây: agent chạy test 0–9 lần, gần như không đỏ (manifold 21 lần, 0 đỏ) |
+| G11 | Tính năng một chiều, thêm một nhánh vào luồng sẵn có, hay phải thay đổi cách các tầng phối hợp với nhau (thứ tự, trạng thái chung, hai tính năng tác động lên nhau)? | Một chiều thì RISK cao. Số dòng solution không nói lên độ dài: 157–594 dòng đều ra 78K–187K |
 | G12 | Prechecks `sequence_length_prediction` của platform dự đoán Orion bao nhiêu? | Mốc 200K của prechecks thấp hơn mốc nộp bài 256K. Dự đoán dưới 256K (icalendar ~199K, globstar ~195K) là RISK chứ không phải PASS; không thay được rollout local |
 
 ### Bài học từ các task đã rollout local (cập nhật khi có thêm)
@@ -140,7 +157,19 @@ Rút từ `CHECKLIST.md` mục 1, 2 và 6 (các lỗi thật của những task 
 | gotreesitter-injection-ranges | 98K | tính năng có đặc tả và thuật toán chuẩn ở upstream (tree-sitter injection ranges); parser, highlighter, grammar đều gọi chung một hàm agent viết một lượt; 7 phút |
 | (đối chứng) llgo `//llgo:link` int128, accepted | Vega 576K, Orion 441K | mỗi vòng thử phải build compiler và link qua LLVM; lỗi chỉ lộ khi chạy chương trình đã biên dịch |
 
-Mẫu chung: agent tìm được mẫu sẵn, sửa ít file, tự chạy test của mình và dừng. Số tầng trên giấy chưa đủ (codechecker): mỗi tầng phải là việc khó thật. Task dài duy nhất (llgo) có vòng phản hồi đắt (build compiler, link LLVM, chạy chương trình) và lỗi chỉ lộ khi chạy; ưu tiên repo có vòng build/test như vậy. Repo lớn và khó đọc (manifold) chỉ kéo phần đọc hiểu, không kéo dài run nếu vòng build nhanh và không có lỗi lúc chạy. Một đổi hành vi xoay quanh một điểm quyết định (cho/không cho chu trình, pkl) luôn ngắn dù solution tham chiếu đụng nhiều lớp: test chỉ ép điểm quyết định đó. Tính năng đã có đặc tả hoặc thuật toán chuẩn ở upstream (gotreesitter theo tree-sitter) cũng ngắn: agent chép thuật toán. Đêm 2026-12-10, cả 9 task Mode A đều nằm trong khoảng 56K–187K; chưa task nào chạm 250K, nên giả thuyết tiếp theo là cần lỗi chỉ lộ khi chạy (như llgo int128), chứ không chỉ cần nhiều tầng hay vòng build đắt. Rollout thử trước Scope Gate đã đỡ 4 token cho pkl; làm vậy với mọi task có similar_idea cao hoặc dự đoán run ngắn. Cả 4 task đầu đều đã tốn đủ test, solution, prechecks và Scope Gate trước khi biết điều này.
+Mẫu chung: agent đọc, viết một lượt, chạy test tự viết thấy xanh rồi dừng. Đây là lỗi của ý tưởng, không phải của description.
+- **Không làm run dài:**
+  - số tầng trên giấy (codechecker 4 tầng, 87K);
+  - repo lớn và khó đọc (manifold 187K: đọc tốn 2/3 run, nhưng build xong là xanh);
+  - vòng build đắt mà không có lỗi lúc chạy (llgo-trimpath 32 phút, 163K);
+  - solution dài (157–594 dòng, tất cả dưới 190K).
+- **Làm run ngắn chắc chắn:**
+  - có mẫu để chép (thymeleaf, pkl-codegen, networknt);
+  - thuật toán chuẩn ở upstream (gotreesitter);
+  - một điểm quyết định (pkl-recursive-typealias);
+  - module độc lập (globstar);
+  - thư viện nền làm sẵn phần nặng (bramble).
+- **Thứ duy nhất đã cho run dài:** lỗi chỉ lộ khi chạy chương trình, trong một vòng build và chạy đắt (llgo int128). Tìm ý tưởng có cùng tính chất đó: đúng/sai phụ thuộc vào hành vi máy hay runtime mà không đọc ra được từ code.
 
 Sau cổng, `task.json` dùng mã viết thường (`"language": "go"`, `"category": "feature_request"`).
 
@@ -155,7 +184,8 @@ Chuyển mỗi finding thành một thay đổi, nhưng giữ nguyên repo, comm
 | test kiểm tra điều không được nêu, hoặc run bị fail oan | nêu thành một quy tắc chung nếu nó thuộc về yêu cầu; nếu không thì nới test |
 | run pass nhưng sai hành vi, hoặc một quy tắc còn mơ hồ | nêu rõ quy tắc đó, thường bằng cách mở rộng một câu đã có |
 | description hứa nhiều hơn những gì test kiểm tra | thu hẹp lại |
-| quá dễ, hoặc run quá ngắn (kể cả rollout local chưa đạt ngưỡng của `local-rollout`) | đào sâu chính thay đổi đó: ngữ nghĩa chặt hơn, hoặc thêm một tầng mà nó phải đi tới. Không thêm phần không liên quan. Nếu repo không đủ sâu thì chuyển sang Mode A |
+| quá dễ, hoặc run 250K–500K | đào sâu chính thay đổi đó theo `evaluation.md`: thêm một trường hợp mà bản cài đặt hiện tại của agent sẽ sai khi chạy (G10), không thêm tầng hay mệnh đề chỉ để dài. Không thêm phần không liên quan |
+| run < 250K | Mode A. Đào sâu description không cứu được run mà agent xanh ngay lần đầu |
 | quá khó | trước hết loại trừ khả năng có câu viết mơ hồ; sau đó bỏ quy tắc hiếm nhất, hoặc nêu quy tắc khó nhất rõ hơn |
 
 ## Viết description
@@ -203,15 +233,16 @@ Sau đó báo người dùng các file nằm ở đâu và bước tiếp theo (
 
 ## Rollout thử trước khi viết test và solution
 
-Rollout local chỉ cần `task.json`, `description.md`, `Dockerfile` và bản clone repo; nó không dùng test hay solution và không cần platform. Vì vậy chạy nó **ngay sau khi có description v1**, trước khi tốn công viết test, solution, prechecks và Scope Gate (cả bốn task đã rollout đều lộ ra là quá ngắn chỉ sau khi đã làm hết các bước đó).
+Rollout local chỉ cần `task.json`, `description.md`, `Dockerfile` và bản clone repo; nó không dùng test hay solution và không cần platform. Vì vậy chạy nó **ngay sau khi có description v1**, trước khi tốn công viết test, solution, prechecks và Scope Gate. Đây là bước bắt buộc, kể cả khi giao việc dựng task cho subagent: brief của subagent phải dừng sau rollout thử và báo kết quả, không viết tiếp test và solution. Đêm 2026-12-10 có 6 task được dựng đủ test, solution và tốn 20 token Scope Gate rồi mới biết là quá ngắn; riêng pkl được rollout thử trước nên đỡ được 4 token Scope Gate.
 
-1. Viết Dockerfile tối thiểu (base image đúng ngôn ngữ, checkout đúng commit) để chạy được rollout.
-2. Chạy skill `local-rollout` (`--model "sonnet[1m]"`), viết `evaluation.md`.
-3. Quyết định theo bảng của `local-rollout`:
+1. Viết Dockerfile **đầy đủ** như bản sẽ nộp: toolchain, dependency đã tải sẵn để build và chạy test offline. Môi trường thiếu thì agent không build hay chạy được, và run đo được sẽ sai lệch.
+2. Chạy skill `local-rollout` (`--model "sonnet[1m]"`), viết `evaluation.md`. Đọc `workspace.diff` để biết agent sửa những file nào; `analysis.md` đếm thiếu các file sửa bằng shell (manifold báo 2 file, thật ra 5; gotreesitter báo 0). Máy này chạy mỗi lần một rollout (Docker VM khoảng 4 GB, container giới hạn 3 GB). Nhiều ứng viên thì chạy nối tiếp, trong lúc chờ thì làm việc khác không cần Docker.
+3. Đọc `evaluation.md` theo câu hỏi G10: agent có bị test đỏ nhiều vòng không? Nếu bản đầu tiên của agent đã xanh, đào sâu description cũng không cứu được; bỏ ý tưởng.
+4. Quyết định theo bảng của `local-rollout`:
    - < 250K: bỏ ý tưởng, Mode A, và chưa viết test hay solution;
    - 250K–500K: Mode B đào sâu theo `evaluation.md`, rồi chạy lại pilot;
    - ≥ 500K: viết test và solution, sang `quality-check`.
-4. Ghi entry vào `CHECK-LOG.md` (stage `local rollout (thử trước)`). Nếu sau đó `description.md` và Dockerfile không đổi thì kết quả này vẫn dùng được làm stage 4b; đổi một trong hai thì chạy lại.
+5. Ghi entry vào `CHECK-LOG.md` (stage `local rollout (thử trước)`). Nếu sau đó `description.md` và Dockerfile không đổi thì kết quả này vẫn dùng được làm stage 4b; đổi một trong hai thì chạy lại.
 
 Rollout thử tốn khoảng 15–30 phút và 1–2 USD, rẻ hơn nhiều so với một vòng viết test và solution bị bỏ.
 
