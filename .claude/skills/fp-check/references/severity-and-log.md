@@ -13,9 +13,7 @@ Rules: pick the lower level when unsure and say why; a finding without evidence 
 `[LEVEL] run <id> — <one-line defect> — evidence: <test/probe/diff hunk> — fix: <test or prompt change>`
 
 ## The check log
-Each task keeps its own log as `CHECK-LOG.md` in the task's folder (the folder that holds its prompt, tests and solution). Every stage of the task's pipeline appends one entry per run, newest last, including this skill. Create the file from the header below if it doesn't exist. Never mix tasks in one file. Never rewrite earlier entries, except to fill the lines left empty on purpose (`Reference result`, `Agreement`) once an independent result is known.
-
-Round: 1 for the first pass of a task; +1 each time the task is regenerated after a failure. Read the log first: the entries of the current round are the findings you must not repeat, and earlier rounds show what already failed.
+Rules, round numbering and the header of a new log are in `.claude/skills/_shared/check-log.md`. Entry template for this skill:
 
 ```
 ### [R<round>] fp-check — <version id> — <YYYY-MM-DD HH:MM>
@@ -31,9 +29,3 @@ Round: 1 for the first pass of a task; +1 each time the task is regenerated afte
 - Reference result: <empty until known: the result an independent reference (another reviewer or a service) gave for the same checks, with its own severity if it has one>
 - Agreement: <empty until known: per finding, match / skill-only / reference-only / false alarm>
 ```
-
-Result is FAIL if any HIGH finding exists, PARTIAL if a check could not run, otherwise PASS.
-
-Header of a new task log: `# Check log — <task name>`, one line with repo/commit/language and task folder, then the table `| Vòng | Stage | Ngày | Version / ca | Kết quả | HIGH | MEDIUM | LOW | Đối chiếu |` under `## Tổng kết theo thời gian` (copy another task's `CHECK-LOG.md` for the exact layout), then `## Entries`. Add one table row per entry.
-
-Keep an entry short; put long probe output in a file next to the submission and link it.

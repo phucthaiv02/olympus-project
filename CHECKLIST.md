@@ -12,6 +12,7 @@ Tổng hợp từ **jsonnet `??`/`?.`** (`first_chall/`, accepted), **jedi overl
   - go-lua `debug.getinfo/getlocal/setlocal` bị "publicly-solved" dù PR công khai chỉ cover 25% test, vì reference port gần nguyên văn `ldblib.c`/`ldebug.c` của Lua 5.2.
   - Tránh task mà phần lõi port được từng dòng từ implementation tham chiếu (C Lua, source của spec).
 - [ ] Plagiarism "derivative" với submission cũ cùng repo (xgo virtual fields, gopherjs evaluation order 0.81). Repo đã có submission khác thì liệt kê các ý tưởng gần đó trước khi build.
+- [ ] **Repo phải có commit trên nhánh mặc định trong 12 tháng gần nhất** (prechecks `github_setup`: "No commits in the past year"). ichiban/prolog (2026-12-09): commit cuối `main` là 2024-10-15, dù nhánh `v2` đang hoạt động, nên prechecks FAIL sau khi đã viết xong test và solution. Chạy `repo_check.sh` cho repo ngay khi chọn, kể cả repo lấy từ `slots.sh usable`.
 - [ ] Check repo cap / blocked trước (`.claude/skills/olympus-task-finder/scripts/repo_cap.mjs`).
 
 - [ ] **PR mở trên fork của chính repo cũng tính là đã có lời giải công khai.** fastjsonschema `unevaluated*` (2026-12-09) bị Scope Gate drop "publicly-solved" (Blocker) vì PR mở vEpiphyte/python-fastjsonschema#1 trên fork, dù chưa merge upstream: "its code covers at least 43 of the hidden NEW mode's 63 graded tests". Kiểm trùng bước 7 (hệ sinh thái): fork có PR/branch làm cùng tính năng thì loại ý tưởng ngay, không chỉ ghi là rủi ro. Trước Scope Gate, rà fork mới push (networknt Draft 3: rà 32 fork + `gh search code`).

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Static gate for a task submission folder (prompt, test.patch, solution.patch, Dockerfile). Prints PASS/WARN/FAIL lines, exits 1 on any FAIL.
 set -u
+. "$(cd "$(dirname "$0")" && pwd)/../../_shared/desc_limits.env"
 D="${1:?usage: static_gate.sh <submission-dir>}"
 cd "$D" || exit 2
 fail=0
@@ -14,8 +15,8 @@ if [ -n "$desc" ]; then
   words=$(wc -w < "$desc")
   # rough clause estimate: sentences plus semicolon/colon-separated parts
   clauses=$(tr '\n' ' ' < "$desc" | grep -oE '[.;:][ ]' | wc -l)
-  if [ "$words" -gt 1000 ]; then f "$desc has $words words (hard cap 1000 incl. title)"; elif [ "$words" -gt 330 ]; then w "$desc has $words words (target about 330; check the scope)"; else p "$desc has $words words"; fi
-  echo "INFO  ~$clauses sentence/clause breaks in $desc; count requirement clauses by hand, keep <= 15"
+  if [ "$words" -gt "$WORDS_HARD" ]; then f "$desc has $words words (hard cap $WORDS_HARD incl. title)"; elif [ "$words" -gt "$WORDS_TARGET" ]; then w "$desc has $words words (target about $WORDS_TARGET; check the scope)"; else p "$desc has $words words"; fi
+  echo "INFO  ~$clauses sentence/clause breaks in $desc; count requirement clauses by hand, keep <= $CLAUSES_MAX"
   if grep -qiE 'other cases (keep|remain)|unchanged|currently (fails|returns|throws)|not part of this' "$desc"; then
     w "$desc contains phrasing commonly flagged by prompt reviewers (unchanged behavior / current bug / out-of-scope sentence)"
   fi

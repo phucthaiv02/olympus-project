@@ -77,7 +77,7 @@ shipd checks wait <id> --timeout 60
 shipd checks view <id> --json > checks/scope-gate-<YYYY-MM-DD>.json
 ```
 
-- **pass:** xong bước này. Bước tiếp theo (không thuộc skill này) là skill `local-rollout`, cần sequence length ≥ 500K. Pass thì mới `shipd image build <id>` và chạy quality checks trên platform.
+- **pass:** xong bước này. Bước tiếp theo (không thuộc skill này) là skill `local-rollout`, (ngưỡng ở skill đó). Pass thì mới `shipd image build <id>` và chạy quality checks trên platform.
 - **drop:** ý tưởng phải làm lại từ đầu. Ghi entry FAIL kèm nguyên văn lý do và findings, rồi quay về `task-generator` Mode A.
 
 ## 7. Ghi log và báo cáo

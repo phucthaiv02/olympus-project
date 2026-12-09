@@ -9,7 +9,7 @@ Mục đích: biết trước task có đủ dài hay không (sequence length �
 
 ## Điều kiện
 
-- Task đã pass prechecks và Scope Gate trên platform (skill `platform-push`), trên đúng version hiện tại.
+- Hoặc là task đã pass prechecks và Scope Gate trên platform (skill `platform-push`) trên đúng version hiện tại, hoặc là **rollout thử** ngay sau description v1, trước khi viết test và solution (xem `task-generator`, mục "Rollout thử trước"). Rollout không dùng test hay solution nên chạy được ở cả hai thời điểm.
 - Thư mục task có `task.json`, `description.md`, `Dockerfile`. Có bản clone của repo (đầy đủ, chứa commit trong `task.json`).
 - Docker đang chạy. Môi trường có `ANTHROPIC_API_KEY` hoặc `CLAUDE_CODE_OAUTH_TOKEN` (người dùng tự đặt; token tạo bằng `claude setup-token`). Script chỉ truyền tên biến vào container, không đọc hay in giá trị.
 

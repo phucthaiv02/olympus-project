@@ -7,6 +7,7 @@
 # Có <repo-clone> thì kiểm thêm: test.patch và solution.patch apply sạch tại commit, và solution apply sau test.
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
+. "$HERE/../../_shared/desc_limits.env"
 existing=0; args=(); for a in "$@"; do [ "$a" = "--existing" ] && existing=1 || args+=("$a"); done
 D="${args[0]:?usage: local_prechecks.sh <task-dir> [repo-clone] [--existing]}"; REPO="${args[1]:-}"
 cd "$D" || exit 2
@@ -40,8 +41,8 @@ fi
 # --- description ---------------------------------------------------------------
 if [ -s description.md ]; then
   words=$(( $(wc -w < description.md) + $(printf '%s' "${title:-}" | wc -w) ))
-  [ "$words" -le 1000 ] && p "description + title: $words từ (giới hạn 1000)" || f "description + title: $words từ, vượt 1000"
-  [ "$words" -gt 330 ] && w "description dài ($words từ): kiểm lại phạm vi"
+  [ "$words" -le "$WORDS_HARD" ] && p "description + title: $words từ (giới hạn $WORDS_HARD)" || f "description + title: $words từ, vượt $WORDS_HARD"
+  [ "$words" -gt "$WORDS_TARGET" ] && w "description dài ($words từ): kiểm lại phạm vi"
   grep -nE 'https?://' description.md && f "description có URL"
   grep -nE '^\s*(#{1,6}\s|[-*+]\s|[0-9]+\.\s)' description.md && f "description có heading hoặc danh sách"
   grep -n '^```' description.md && f "description có code block"

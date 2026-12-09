@@ -10,6 +10,23 @@ The English file is always produced from the Vietnamese one; to change the Engli
 """
 import argparse, os, re, sys
 
+
+def _limits():
+    """Description limits shared with the bash gates: .claude/skills/_shared/desc_limits.env."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "_shared", "desc_limits.env")
+    out = {"WORDS_TARGET": 330, "WORDS_HARD": 1000, "CLAUSES_MAX": 15}
+    try:
+        for line in open(path, encoding="utf-8"):
+            k, _, v = line.strip().partition("=")
+            if k in out and v.isdigit():
+                out[k] = int(v)
+    except OSError:
+        pass
+    return out
+
+
+LIM = _limits()
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from translate_gtx import translate  # noqa: E402
 
@@ -46,10 +63,10 @@ def gate(en, title=""):
     words = len(en.split())
     total = words + len(title.split())
     sentences = [s for s in re.split(r"(?<=[.;:])\s+", en.replace("\n", " ")) if s.strip()]
-    print(f"words: {words} (target about 330; length is not graded, scope is)" + ("  <-- long, check the scope" if words > 330 else ""))
-    print(f"words incl. title: {total} (hard cap 1000)" + ("  <-- OVER HARD CAP" if total > 1000 else "")
+    print(f"words: {words} (target about {LIM['WORDS_TARGET']}; length is not graded, scope is)" + ("  <-- long, check the scope" if words > LIM["WORDS_TARGET"] else ""))
+    print(f"words incl. title: {total} (hard cap {LIM['WORDS_HARD']})" + ("  <-- OVER HARD CAP" if total > LIM["WORDS_HARD"] else "")
           + ("" if title else "  [pass --title to count it]"))
-    print(f"sentences/clauses (rough): {len(sentences)}; count real requirement clauses by hand, keep about 15 or fewer")
+    print(f"sentences/clauses (rough): {len(sentences)}; count real requirement clauses by hand, keep about {LIM['CLAUSES_MAX']} or fewer")
     for rx, msg in FLAGS:
         for m in re.finditer(rx, en):
             line = en[max(0, m.start() - 30): m.end() + 40].replace("\n", " ")

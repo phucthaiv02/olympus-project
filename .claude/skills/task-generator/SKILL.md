@@ -13,7 +13,7 @@ Nói chuyện với người dùng bằng ngôn ngữ của họ. Description vi
 
 Người giải chỉ có repo và description. Một task tốt phải:
 - **khó**: model mạnh nhất giải được nhiều nhất khoảng 1/4 số run, nhưng phải có model giải được ít nhất một lần;
-- **sâu**: người giải phải đọc nhiều phần của codebase lớn và nối nhiều tầng với nhau, nên run dài (khoảng 256K token context trở lên). Độ sâu phải đến từ chính thay đổi đó;
+- **phạm vi rộng theo kiến trúc**: đây là yếu tố quyết định độ dài run. Thay đổi phải cắt ngang nhiều tầng hoặc hệ con của repo (tối thiểu 3, mỗi tầng một vai trò bắt buộc cho cùng một mục đích), để người giải phải đọc nhiều phần của codebase lớn và nối chúng lại, nên run dài (khoảng 256K token context trở lên). Phạm vi chỉ rộng thật khi không có mẫu sẵn để chép theo;
 - **một mục đích**: chỉ một thay đổi thống nhất. Không gộp các phần không liên quan, và không nhồi việc thừa để task khó hơn hay dài hơn;
 - **công bằng**: một developer chỉ đọc description và repo là làm được mà không phải đoán. Mọi hành vi test kiểm tra đều được nêu trong description hoặc suy ra được từ quy ước của repo;
 - **mới và hợp repo**: chưa ai làm, chưa bị từ chối, maintainer sẽ chấp nhận, và repo còn nhiều slot trên platform;
@@ -50,8 +50,10 @@ bash .claude/skills/slot-check/scripts/slots.sh usable
 
 Kết quả là CSV các repo đạt (eligible, toàn platform đã dùng ≤ 5/50, bạn còn slot) và kiểm trong 5 ngày gần nhất. Chỉ chọn repo trong danh sách này, và ưu tiên repo dùng ít slot nhất (cột `all_used`).
 
+**Luôn chạy `repo_check.sh owner/repo` cho repo đã chọn, kể cả khi nó nằm trong `usable`**: `slot-check` chỉ kiểm slot, không kiểm hoạt động. Prechecks của platform loại repo "No commits in the past year" (ichiban/prolog, commit cuối 2024-10-15, 2026-12-09) và lỗi này làm hỏng cả một task đã xây xong. Ngày commit cuối phải trong 12 tháng; chỉ nhánh phụ (như `v2`) có hoạt động thì không tính.
+
 Nếu danh sách trống hoặc không có repo hợp ngôn ngữ, tìm thêm ứng viên:
-- dùng `node .claude/skills/task-generator/scripts/scout.mjs funnel --lang <ngôn ngữ> --topic "<chủ đề>" --out scout.json` (tìm repo, lọc điều kiện, chấm độ sâu, loại issue đã có PR; cần `gh`; kết quả chỉ là bằng chứng sơ bộ) hoặc `gh search repos` và hiểu biết sẵn có; chọn repo có chiều sâu như bản cài đặt ngôn ngữ, query engine, compiler, bundler, thư viện schema và validation, serializer, bản cài đặt giao thức;
+- dùng `node .claude/skills/task-generator/scripts/scout.mjs --lang <ngôn ngữ> --topic "<chủ đề>" --out scout.json` (tìm repo, lọc điều kiện và license như `repo_check.sh`, chấm độ sâu, bỏ repo đã dùng, gắn trạng thái slot; không quét issue vì issue do mình tự viết; cần `gh` và bash; kết quả chỉ là bằng chứng sơ bộ) hoặc `gh search repos` và hiểu biết sẵn có; chọn repo có chiều sâu như bản cài đặt ngôn ngữ, query engine, compiler, bundler, thư viện schema và validation, serializer, bản cài đặt giao thức;
 - chạy `.claude/skills/task-generator/scripts/repo_check.sh owner/repo ...` và bỏ repo bị `DROP` (license không được phép) hoặc không đạt mức tối thiểu: từ 500 stars, có commit trong 12 tháng gần nhất, ngôn ngữ được hỗ trợ, không bị archive;
 - chạy skill `slot-check` cho các repo còn lại, rồi đọc lại `slots.sh usable`.
 
@@ -63,6 +65,8 @@ Ngay trước khi ghi `TASK.md`, chạy `bash .claude/skills/slot-check/scripts/
 - hai tính năng xử lý cùng một input theo hai cách khác nhau;
 - một bug sâu chứng minh được bằng input ngắn;
 - `TODO`, hoặc chỗ "not supported" trong code, docs hay thông báo lỗi.
+
+**Lập phạm vi trước khi viết `ISSUE.md`.** Với mỗi ý tưởng, đọc code rồi ghi vào `TASK.md` danh sách tầng phải sửa (đường dẫn file thật, vai trò của từng tầng) và chỗ nào trong repo có thể bị chép theo. Ý tưởng chỉ thành ứng viên khi qua G6 (≥ 3 tầng, không có mẫu sẵn). Nếu một ý tưởng hay nhưng chỉ chạm 1–2 tầng, hỏi: có tính năng hoặc luồng kế bên mà nó buộc phải tương tác không? Nếu có thì đưa tương tác đó vào cùng một mục đích; nếu không thì bỏ ý tưởng, đừng thêm việc cho dài ra.
 
 Ý tưởng phải hợp với mục tiêu và pattern của dự án. Viết `ISSUE.md` như cách một người dùng tạo issue:
 - title;
@@ -100,6 +104,38 @@ Các script nằm trong `.claude/skills/task-generator/scripts/`. Ghi từng bư
 - kết quả kiểm tra trùng;
 - rủi ro, cùng ước lượng thật lòng về độ khó và độ dài run.
 
+### Cổng đủ điều kiện trước khi viết v1
+
+Rút từ `CHECKLIST.md` mục 1, 2 và 6 (các lỗi thật của những task trước). Một ứng viên chưa qua cổng thì chưa viết `TASK.md`; mỗi dòng ghi PASS/RISK/DROP kèm bằng chứng vào `TASK.md`.
+
+| # | Câu hỏi | DROP hoặc RISK khi |
+|---|---|---|
+| G1 | Phần lõi có mẫu sẵn để chép ở tầng, định dạng hay phiên bản bên cạnh trong repo không? | Có thì DROP: networknt Draft 3 chép Draft 4 (126K), thymeleaf TEXT chép markup (81K), pkl Kotlin chép Java (109K) đều quá ngắn khi rollout local |
+| G2 | Phần lõi port được từng dòng từ implementation tham chiếu (C Lua, source của spec, SWI/Scryer) không? | Có thì RISK cao, thường bị Scope Gate đánh "publicly-solved" (go-lua `debug.*`) |
+| G3 | Có PR hoặc branch làm cùng tính năng trên fork không? Đã rà fork mới push và `gh search code` chưa? | Có thì DROP ngay, không chỉ ghi rủi ro (fastjsonschema `unevaluated*`) |
+| G4 | `all_used` > 0 không? | RISK: đã có bài nộp ẩn, thường nhắm đúng chỗ thiếu hiển nhiên nhất (bramble 4/50, cả 5 bài đều là `@defer`); kiểm trùng GitHub không thấy được chúng. Chỉ là cảnh báo, vì Scope Gate đo theo dòng code |
+| G5 | Ý tưởng có đúng kiểu "chỗ thiếu hiển nhiên", "thêm một dialect hay phiên bản spec", hay có bộ test chính thức sẵn không? | RISK: dễ có lối tắt; rollout local kiểm trước khi tốn rollout platform |
+| G6 | **Phạm vi kiến trúc**: liệt kê các tầng hoặc hệ con thay đổi phải đi qua (file hoặc package thật, đã mở ra đọc). Có ≥ 3 tầng, mỗi tầng bắt buộc cho cùng một mục đích, và không tầng nào có mẫu sẵn để chép không? | Ít hơn 3 tầng, hoặc một tầng chỉ để cho đủ số: DROP, hoặc mở rộng ý tưởng theo hướng cắt ngang (hai tính năng tương tác, một thuộc tính đi từ đầu vào đến đầu ra qua nhiều giai đoạn). Không gộp thêm việc không liên quan |
+| G7 | **Phạm vi hành vi**: hành vi mô tả có là 1–2 nhóm quy tắc đóng, nêu được trong ≤ 15 mệnh đề và ≤ 330 từ không? | Không thì thu hẹp phần *hành vi* (jedi: ngữ nghĩa rộng, dính "too many requirements"), không thu hẹp phần *tầng phải sửa*. Hai phạm vi này độc lập: hành vi hẹp mà đi qua nhiều tầng là loại task cần tìm |
+| G8 | Repo nổi tiếng hay đã kín slot? | RISK: ưu tiên repo 500–3.000 stars thuộc mảng có chiều sâu |
+| G9 | Thư viện nền hoặc framework mà repo dùng đã có sẵn phần nặng nhất chưa (transport, parser, codec, middleware)? | Có thì DROP: bramble `@defer` dùng lại transport `MultipartMixed` của gqlgen, chỉ còn 170K. Mở dependency chính ra đọc trước khi chọn |
+| G10 | **Thử nghiệm trước**: nếu chỉ đọc description, agent sẽ mở file nào đầu tiên? Chỗ đó có ≤ 3 file và có mẫu để sửa theo không? | Có thì DROP. Cả 4 task đã rollout đều xong trong 15–31 phút, 29–45 request, dừng vì tự thấy đủ việc, chứ không bị cắt |
+| G11 | Tính năng một chiều, thêm một nhánh vào luồng sẵn có, hay phải thay đổi cách các tầng phối hợp với nhau (thứ tự, trạng thái chung, hai tính năng tác động lên nhau)? | Một chiều thì RISK cao. Độ dài đến từ lần thử sai nhiều vòng và từ phải hiểu tương tác giữa các tầng, không đến từ số dòng: solution 157–594 dòng đều ra 81K–170K |
+| G12 | Prechecks `sequence_length_prediction` của platform dự đoán Orion bao nhiêu? | Mốc 200K của prechecks thấp hơn mốc nộp bài 256K. Dự đoán dưới 256K (icalendar ~199K, globstar ~195K) là RISK chứ không phải PASS; không thay được rollout local |
+
+### Bài học từ các task đã rollout local (cập nhật khi có thêm)
+
+| Task | Sequence length | Vì sao ngắn |
+|---|---|---|
+| thymeleaf-text-fragments | 81K | chép handler của markup |
+| pkl-codegen-self-types | 109K | chép từ phần Java sang Kotlin |
+| networknt-draft3 | 126K | chép Draft 4 |
+| bramble-defer | 170K | gqlgen có sẵn transport; luồng boundary step chỉ đường |
+
+Mẫu chung: agent tìm được mẫu sẵn, sửa ít file, tự chạy test của mình và dừng. Cả 4 task đều đã tốn đủ test, solution, prechecks và Scope Gate trước khi biết điều này.
+
+Sau cổng, `task.json` dùng mã viết thường (`"language": "go"`, `"category": "feature_request"`).
+
 ## Mode B: sinh lại theo findings
 
 Chuyển mỗi finding thành một thay đổi, nhưng giữ nguyên repo, commit và ý tưởng cốt lõi. Nếu phạm vi thay đổi thì sửa cả `ISSUE.md`, giữ bản cũ thành `ISSUE.vN.md`.
@@ -111,15 +147,15 @@ Chuyển mỗi finding thành một thay đổi, nhưng giữ nguyên repo, comm
 | test kiểm tra điều không được nêu, hoặc run bị fail oan | nêu thành một quy tắc chung nếu nó thuộc về yêu cầu; nếu không thì nới test |
 | run pass nhưng sai hành vi, hoặc một quy tắc còn mơ hồ | nêu rõ quy tắc đó, thường bằng cách mở rộng một câu đã có |
 | description hứa nhiều hơn những gì test kiểm tra | thu hẹp lại |
-| quá dễ, hoặc run quá ngắn (kể cả rollout local < 500K) | đào sâu chính thay đổi đó: ngữ nghĩa chặt hơn, hoặc thêm một tầng mà nó phải đi tới. Không thêm phần không liên quan. Nếu repo không đủ sâu thì chuyển sang Mode A |
+| quá dễ, hoặc run quá ngắn (kể cả rollout local chưa đạt ngưỡng của `local-rollout`) | đào sâu chính thay đổi đó: ngữ nghĩa chặt hơn, hoặc thêm một tầng mà nó phải đi tới. Không thêm phần không liên quan. Nếu repo không đủ sâu thì chuyển sang Mode A |
 | quá khó | trước hết loại trừ khả năng có câu viết mơ hồ; sau đó bỏ quy tắc hiếm nhất, hoặc nêu quy tắc khó nhất rõ hơn |
 
 ## Viết description
 
 1. Viết `description_vi.md` bằng tiếng Việt.
 2. Dịch và chạy bước kiểm tra tự động: `uv run --no-project .claude/skills/task-generator/scripts/make_description.py description_vi.md --out description.md --title "<title>"`.
-3. Đọc bản tiếng Anh để tìm lỗi nghĩa. Sửa ở bản tiếng Việt rồi dịch lại; không sửa tay bản tiếng Anh.
-4. Liệt kê các mệnh đề yêu cầu (tối đa khoảng 15). Giữ tổng số từ, tính cả title, dưới 1.000 khá xa.
+3. Đọc bản tiếng Anh để tìm lỗi nghĩa. Sửa ở bản tiếng Việt rồi dịch lại. Chỉ sửa tay những chỗ gtx dịch sai nghĩa (theo `CHECKLIST.md` mục 2); giữ bản gtx thô ở `desc-vi/description.gtx-raw.md` và ghi các chỗ đã sửa tay vào `TASK.md`. gtx dịch tệ với câu dài và thuật ngữ "hợp nhất"; chia câu ngắn trước khi sửa tay.
+4. Liệt kê các mệnh đề yêu cầu (giới hạn ở `.claude/skills/_shared/desc_limits.env`; `make_description.py` đã báo sẵn số từ và số mệnh đề gần đúng).
 5. Đọc lại với vai người giải chỉ có repo: có làm được mà không phải đoán không?
 
 Quy tắc:
@@ -127,6 +163,9 @@ Quy tắc:
 - **Yêu cầu rõ ràng.** Mỗi câu là một yêu cầu chắc chắn. Không viết "you can", "may", "could", "optionally"; hãy quyết định rồi nói thẳng.
 - **Một mục đích.** Mọi yêu cầu phục vụ cùng một thay đổi. Không có yêu cầu phụ, không thêm gì chỉ để task dài hơn.
 - Mở đầu bằng yêu cầu ("Add X to Y", "Fix Z when ..."). Không nêu động cơ, không kể hành vi hiện tại, không viết "mọi thứ khác giữ nguyên".
+- **Viết như người dùng báo bug, không viết như spec.** Description kiểu spec (chuỗi quy tắc nối bằng dấu hai chấm và dấu phẩy, câu bị động, liệt kê construct) bị `descriptionQuality` FAIL `ai_generated` dù đã dịch qua gtx (jedi v10, v11, v12; gopherjs v3–v8). Đi từ hiện tượng, một ví dụ cụ thể, kết quả mong muốn.
+- Không có câu "chương trình không dùng tính năng này thì không đổi", không nhắc hành vi hiện tại, không có câu "X không thuộc thay đổi này" (bị flag HIGH). Test regression lo phần đó.
+- Không viết câu rộng hơn test và reference làm được; phạm vi theo loại là danh sách đóng. Tránh cụm kỹ thuật nghĩa rộng ("same memory layout").
 - Viết thành đoạn văn tự nhiên: không bullet, không heading, không code block, không URL. Inline code dùng được cho tên mà người dùng gõ.
 - Nêu mọi edge case mà test kiểm tra (null, rỗng, lỗi, thứ tự ưu tiên, tương tác với tính năng có sẵn), bằng cách gộp thành quy tắc chung chứ không viết mỗi trường hợp một câu. Không hứa nhiều hơn những gì test kiểm tra, và không hứa thông báo lỗi chính xác nếu test không assert.
 - Khớp với category (Bug Fix hoặc Feature Request). Không nhắc đến test, agent, "challenge", "quest", "Olympus" hay "Shipd".
@@ -144,7 +183,7 @@ Trong một thư mục đặt tên theo task (kebab-case), ghi:
   - các tầng dự kiến phải sửa, và các hành vi test cần phủ (mỗi hành vi một dòng);
   - danh sách mệnh đề yêu cầu và các rủi ro;
   - khi sinh lại: từng finding và thay đổi đã làm cho nó;
-- một entry trong `CHECK-LOG.md` (định dạng ở `quality-check/references/severity-and-log.md`), gồm:
+- một entry trong `CHECK-LOG.md` (định dạng chung ở `_shared/check-log.md`, mẫu entry ở `quality-check/references/severity-and-log.md`), gồm:
   - vòng (vòng trước + 1);
   - stage `task-generator` và mode;
   - từng finding và cách đã xử lý;
@@ -154,13 +193,25 @@ Trong một thư mục đặt tên theo task (kebab-case), ghi:
 
 Sau đó báo người dùng các file nằm ở đâu và bước tiếp theo (mục dưới).
 
+## Rollout thử trước khi viết test và solution
+
+Rollout local chỉ cần `task.json`, `description.md`, `Dockerfile` và bản clone repo; nó không dùng test hay solution và không cần platform. Vì vậy chạy nó **ngay sau khi có description v1**, trước khi tốn công viết test, solution, prechecks và Scope Gate (cả bốn task đã rollout đều lộ ra là quá ngắn chỉ sau khi đã làm hết các bước đó).
+
+1. Viết Dockerfile tối thiểu (base image đúng ngôn ngữ, checkout đúng commit) để chạy được rollout.
+2. Chạy skill `local-rollout` (`--model "sonnet[1m]"`), viết `evaluation.md`.
+3. Quyết định theo bảng của `local-rollout`:
+   - < 250K: bỏ ý tưởng, Mode A, và chưa viết test hay solution;
+   - 250K–500K: Mode B đào sâu theo `evaluation.md`, rồi chạy lại pilot;
+   - ≥ 500K: viết test và solution, sang `quality-check`.
+4. Ghi entry vào `CHECK-LOG.md` (stage `local rollout (thử trước)`). Nếu sau đó `description.md` và Dockerfile không đổi thì kết quả này vẫn dùng được làm stage 4b; đổi một trong hai thì chạy lại.
+
+Rollout thử tốn khoảng 15–30 phút và 1–2 USD, rẻ hơn nhiều so với một vòng viết test và solution bị bỏ.
+
 ## Sau khi có v1
 
 Mỗi bước phải PASS mới sang bước sau:
-1. Viết test kèm `test.sh`, solution và Dockerfile, rồi chạy `quality-check`.
+0. Rollout thử (mục trên).
+1. Viết test kèm `test.sh` và solution (Dockerfile đã có từ rollout thử), rồi chạy `quality-check`.
 2. Dùng skill `platform-push`: kiểm ở local, push lên platform, chạy prechecks rồi Scope Gate.
-3. **Rollout local**, chỉ sau khi cả prechecks và Scope Gate trên platform đều pass. Dùng skill `local-rollout`: build image từ Dockerfile của task, chạy Claude Code với Sonnet trong image đó. Agent chỉ nhận repo tại commit và prompt giống trên platform, và auto-compact như harness của Vega.
-   - Chỉ PASS khi sequence length ≥ 500K.
-   - Sau rollout, đánh giá theo mục "Đánh giá sau rollout" của `local-rollout`: agent dùng sequence length vào đâu, có đủ 500K không, nên sửa description (Mode B) hay tìm task khác (Mode A); không xét pass/fail. Kết quả ghi trong `<run>/evaluation.md`.
-   - Khi quay lại skill này, đọc `evaluation.md`. Mode B chỉ đào sâu những chỗ evaluation chỉ ra là còn đào sâu được. Mode A ghi lý do bỏ ý tưởng, ví dụ code có sẵn hay task quá nhỏ, để không chọn lại ý tưởng tương tự.
-4. Chỉ khi rollout local PASS mới build image và chạy quality checks trên platform, rồi chạy rollout trên platform.
+3. **Rollout local** (skill `local-rollout`), chỉ sau khi prechecks và Scope Gate trên platform đều pass. Ngưỡng, cách chạy và cách đánh giá nằm trong skill đó. Khi quay lại skill này, đọc `<run>/evaluation.md`: Mode B chỉ đào sâu những chỗ evaluation chỉ ra là còn đào sâu được; Mode A ghi lý do bỏ ý tưởng (ví dụ code có sẵn hay task quá nhỏ) để không chọn lại ý tưởng tương tự.
+4. Chỉ khi rollout local PASS mới build image và chạy quality checks, rồi rollout trên platform.
