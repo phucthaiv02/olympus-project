@@ -1,0 +1,922 @@
+diff --git a/goawk.go b/goawk.go
+index 75ae175..fb213a3 100644
+--- a/goawk.go
++++ b/goawk.go
+@@ -388,6 +388,9 @@ argsLoop:
+ 	}
+ 	status, err := interpreter.Execute(config)
+ 	if err != nil {
++		if err, ok := err.(*interp.Error); ok && err.Position.Line > 0 {
++			runtimeErrorExit(err, fileReader)
++		}
+ 		errorExit(err)
+ 	}
+ 
+@@ -455,6 +458,18 @@ func showSourceLine(src []byte, pos lexer.Position) {
+ 	fmt.Fprintln(os.Stderr, strings.Repeat(" ", runeColumn)+strings.Repeat("   ", numTabs)+"^")
+ }
+ 
++// Print a runtime error with its source position and the chain of function
++// calls that led to it, then exit.
++func runtimeErrorExit(err *interp.Error, fileReader *parseutil.FileReader) {
++	name, line := fileReader.FileLine(err.Position.Line)
++	fmt.Fprintf(os.Stderr, "%s:%d:%d: %s\n", name, line, err.Position.Column, err.Error())
++	for _, frame := range err.Frames {
++		name, line := fileReader.FileLine(frame.Position.Line)
++		fmt.Fprintf(os.Stderr, "%s called from %s:%d:%d\n", frame.Function, name, line, frame.Position.Column)
++	}
++	os.Exit(1)
++}
++
+ func errorExit(err error) {
+ 	var pathErr *fs.PathError
+ 	if errors.As(err, &pathErr) && errors.Is(err, fs.ErrNotExist) {
+diff --git a/goawk_test.go b/goawk_test.go
+index d6a9527..cc76a99 100644
+--- a/goawk_test.go
++++ b/goawk_test.go
+@@ -407,7 +407,7 @@ func TestCommandLine(t *testing.T) {
+ 		{[]string{"-v"}, "", "", "flag needs an argument: -v"},
+ 		{[]string{"-z"}, "", "", "flag provided but not defined: -z"},
+ 		{[]string{"{ print }", "notexist"}, "", "", `file "notexist" not found`},
+-		{[]string{"BEGIN { print 1/0 }"}, "", "", "division by zero"},
++		{[]string{"BEGIN { print 1/0 }"}, "", "", "<cmdline>:1:9: division by zero"},
+ 		{[]string{"-v", "foo", "BEGIN {}"}, "", "", "-v flag must be in format name=value"},
+ 		{[]string{"--", "{ print $1 }", "-file"}, "", "", `file "-file" not found`},
+ 		{[]string{"{ print $1 }", "-file"}, "", "", `file "-file" not found`},
+diff --git a/internal/ast/ast.go b/internal/ast/ast.go
+index f55e567..6997a6b 100644
+--- a/internal/ast/ast.go
++++ b/internal/ast/ast.go
+@@ -56,6 +56,7 @@ func (ss Stmts) String() string {
+ type Action struct {
+ 	Pattern []Expr
+ 	Stmts   Stmts
++	Pos     lexer.Position // position of the start of the pattern
+ }
+ 
+ func (a *Action) String() string {
+diff --git a/internal/compiler/compiler.go b/internal/compiler/compiler.go
+index f15146a..efa5352 100644
+--- a/internal/compiler/compiler.go
++++ b/internal/compiler/compiler.go
+@@ -5,6 +5,7 @@ import (
+ 	"fmt"
+ 	"math"
+ 	"regexp"
++	"sort"
+ 
+ 	"github.com/benhoyt/goawk/internal/ast"
+ 	"github.com/benhoyt/goawk/internal/resolver"
+@@ -13,13 +14,15 @@ import (
+ 
+ // Program holds an entire compiled program.
+ type Program struct {
+-	Begin     []Opcode
+-	Actions   []Action
+-	End       []Opcode
+-	Functions []Function
+-	Nums      []float64
+-	Strs      []string
+-	Regexes   []*regexp.Regexp
++	Begin          []Opcode
++	BeginPositions Positions
++	Actions        []Action
++	End            []Opcode
++	EndPositions   Positions
++	Functions      []Function
++	Nums           []float64
++	Strs           []string
++	Regexes        []*regexp.Regexp
+ 
+ 	// For disassembly
+ 	scalarNames     []string
+@@ -29,8 +32,10 @@ type Program struct {
+ 
+ // Action holds a compiled pattern-action block.
+ type Action struct {
+-	Pattern [][]Opcode
+-	Body    []Opcode
++	Pattern          [][]Opcode
++	PatternPositions []Positions
++	Body             []Opcode
++	BodyPositions    Positions
+ }
+ 
+ // Function holds a compiled function.
+@@ -41,6 +46,56 @@ type Function struct {
+ 	NumScalars int
+ 	NumArrays  int
+ 	Body       []Opcode
++	Positions  Positions
++}
++
++// Positions maps opcode offsets within a block of code to source positions.
++type Positions struct {
++	// Statement (or pattern) start positions, sorted by Offset. An entry
++	// applies to the opcodes from its Offset up to the next entry's Offset.
++	Stmts []PositionEntry
++	// Positions of user-defined function calls, keyed by the offset of
++	// their CallUser opcode, sorted by Offset.
++	Calls []PositionEntry
++}
++
++// PositionEntry associates an opcode offset with a source position.
++type PositionEntry struct {
++	Offset int
++	Pos    lexer.Position
++}
++
++// Stmt returns the start position of the statement or pattern that the
++// opcode at the given offset was compiled from, or the zero position if
++// it's not known.
++func (p *Positions) Stmt(offset int) lexer.Position {
++	i := sort.Search(len(p.Stmts), func(i int) bool { return p.Stmts[i].Offset > offset })
++	if i == 0 {
++		return lexer.Position{}
++	}
++	return p.Stmts[i-1].Pos
++}
++
++// Call returns the position of the user-defined function call whose
++// CallUser opcode is at the given offset, or the zero position if there
++// isn't one.
++func (p *Positions) Call(offset int) lexer.Position {
++	i := sort.Search(len(p.Calls), func(i int) bool { return p.Calls[i].Offset >= offset })
++	if i == len(p.Calls) || p.Calls[i].Offset != offset {
++		return lexer.Position{}
++	}
++	return p.Calls[i].Pos
++}
++
++// Append the positions of a block of code that's appended to this one,
++// starting at the given offset.
++func (p *Positions) append(other Positions, offset int) {
++	for _, e := range other.Stmts {
++		p.Stmts = append(p.Stmts, PositionEntry{e.Offset + offset, e.Pos})
++	}
++	for _, e := range other.Calls {
++		p.Calls = append(p.Calls, PositionEntry{e.Offset + offset, e.Pos})
++	}
+ }
+ 
+ // compileError is the internal error type raised in the rare cases when
+@@ -102,34 +157,29 @@ func Compile(resolved *resolver.ResolvedProgram) (compiledProg *Program, err err
+ 		c := compiler{resolved: resolved, program: p, indexes: indexes, funcName: astFunc.Name}
+ 		c.stmts(astFunc.Body)
+ 		p.Functions[i].Body = c.finish()
++		p.Functions[i].Positions = c.positions
+ 	}
+ 
+ 	// Compile BEGIN blocks.
+ 	for _, stmts := range resolved.Begin {
+ 		c := compiler{resolved: resolved, program: p, indexes: indexes}
+ 		c.stmts(stmts)
++		p.BeginPositions.append(c.positions, len(p.Begin))
+ 		p.Begin = append(p.Begin, c.finish()...)
+ 	}
+ 
+ 	// Compile pattern-action blocks.
+ 	for _, action := range resolved.Actions {
+ 		var pattern [][]Opcode
+-		switch len(action.Pattern) {
+-		case 0:
+-			// Always considered a match
+-		case 1:
+-			c := compiler{resolved: resolved, program: p, indexes: indexes}
+-			c.expr(action.Pattern[0])
+-			pattern = [][]Opcode{c.finish()}
+-		case 2:
+-			c := compiler{resolved: resolved, program: p, indexes: indexes}
+-			c.expr(action.Pattern[0])
+-			pattern = append(pattern, c.finish())
+-			c = compiler{resolved: resolved, program: p, indexes: indexes}
+-			c.expr(action.Pattern[1])
++		var patternPositions []Positions
++		for _, expr := range action.Pattern {
++			c := compiler{resolved: resolved, program: p, indexes: indexes, pos: action.Pos}
++			c.expr(expr)
+ 			pattern = append(pattern, c.finish())
++			patternPositions = append(patternPositions, c.positions)
+ 		}
+ 		var body []Opcode
++		var bodyPositions Positions
+ 		switch {
+ 		case action.Stmts == nil:
+ 			// No action block, interpreter will treat this as '{ print $0 }'
+@@ -145,10 +195,13 @@ func Compile(resolved *resolver.ResolvedProgram) (compiledProg *Program, err err
+ 			c := compiler{resolved: resolved, program: p, indexes: indexes}
+ 			c.stmts(action.Stmts)
+ 			body = c.finish()
++			bodyPositions = c.positions
+ 		}
+ 		p.Actions = append(p.Actions, Action{
+-			Pattern: pattern,
+-			Body:    body,
++			Pattern:          pattern,
++			PatternPositions: patternPositions,
++			Body:             body,
++			BodyPositions:    bodyPositions,
+ 		})
+ 	}
+ 
+@@ -161,6 +214,7 @@ func Compile(resolved *resolver.ResolvedProgram) (compiledProg *Program, err err
+ 			// Ensure empty 'END {}' isn't treated as no END.
+ 			c.add(Nop)
+ 		}
++		p.EndPositions.append(c.positions, len(p.End))
+ 		p.End = append(p.End, c.finish()...)
+ 	}
+ 
+@@ -205,6 +259,8 @@ type compiler struct {
+ 	code      []Opcode
+ 	breaks    [][]int
+ 	continues [][]int
++	pos       lexer.Position // start of statement or pattern being compiled
++	positions Positions
+ }
+ 
+ func (c *compiler) scalarInfo(name string) (scope resolver.Scope, index int) {
+@@ -224,6 +280,13 @@ func (c *compiler) arrayInfo(name string) (scope resolver.Scope, index int) {
+ }
+ 
+ func (c *compiler) add(ops ...Opcode) {
++	if len(ops) == 0 {
++		return
++	}
++	n := len(c.positions.Stmts)
++	if n == 0 || c.positions.Stmts[n-1].Pos != c.pos {
++		c.positions.Stmts = append(c.positions.Stmts, PositionEntry{len(c.code), c.pos})
++	}
+ 	c.code = append(c.code, ops...)
+ }
+ 
+@@ -238,6 +301,15 @@ func (c *compiler) stmts(stmts []ast.Stmt) {
+ }
+ 
+ func (c *compiler) stmt(stmt ast.Stmt) {
++	outerPos := c.pos
++	c.pos = stmt.StartPos()
++	c.compileStmt(stmt)
++	c.pos = outerPos
++}
++
++// Compile a statement without changing the current position (used directly
++// for the simple statements in a for loop's header).
++func (c *compiler) compileStmt(stmt ast.Stmt) {
+ 	switch s := stmt.(type) {
+ 	case *ast.ExprStmt:
+ 		// Optimize assignment expressions to avoid the extra Dupe and Drop
+@@ -361,7 +433,7 @@ func (c *compiler) stmt(stmt ast.Stmt) {
+ 
+ 	case *ast.ForStmt:
+ 		if s.Pre != nil {
+-			c.stmt(s.Pre)
++			c.compileStmt(s.Pre)
+ 		}
+ 		c.breaks = append(c.breaks, []int{})
+ 		c.continues = append(c.continues, []int{})
+@@ -380,7 +452,7 @@ func (c *compiler) stmt(stmt ast.Stmt) {
+ 		c.stmts(s.Body)
+ 		c.patchContinues()
+ 		if s.Post != nil {
+-			c.stmt(s.Post)
++			c.compileStmt(s.Post)
+ 		}
+ 
+ 		if s.Cond != nil {
+@@ -962,6 +1034,7 @@ func (c *compiler) expr(expr ast.Expr) {
+ 			if numScalarArgs < f.NumScalars {
+ 				c.add(Nulls, opcodeInt(f.NumScalars-numScalarArgs))
+ 			}
++			c.positions.Calls = append(c.positions.Calls, PositionEntry{len(c.code), e.Pos})
+ 			c.add(CallUser, opcodeInt(funcInfo.Index), opcodeInt(len(arrayOpcodes)/2))
+ 			c.add(arrayOpcodes...)
+ 		}
+diff --git a/interp/interp.go b/interp/interp.go
+index a08a7d8..6719251 100644
+--- a/interp/interp.go
++++ b/interp/interp.go
+@@ -30,6 +30,7 @@ import (
+ 	"github.com/benhoyt/goawk/internal/ast"
+ 	"github.com/benhoyt/goawk/internal/compiler"
+ 	"github.com/benhoyt/goawk/internal/resolver"
++	"github.com/benhoyt/goawk/lexer"
+ 	"github.com/benhoyt/goawk/parser"
+ )
+ 
+@@ -49,15 +50,65 @@ var (
+ // Error (actually *Error) is returned by Exec and Eval functions on
+ // interpreter error, for example FS being set to an invalid regex.
+ type Error struct {
++	// Position is the line and column where the statement or pattern
++	// that was executing when the error occurred starts. It's the zero
++	// value if the error didn't occur while executing a statement or
++	// pattern (for example, when reading input records).
++	Position lexer.Position
++
++	// Frames is the chain of calls to user-defined functions that were
++	// active when the error occurred, innermost call first.
++	Frames []Frame
++
+ 	message string
++	err     error // wrapped error (for example, from a native function)
++	located bool  // true if the position has been recorded
++}
++
++// Frame is a single call to a user-defined function.
++type Frame struct {
++	// Function is the name of the called function.
++	Function string
++	// Position is the line and column of the call.
++	Position lexer.Position
+ }
+ 
+ func (e *Error) Error() string {
+ 	return e.message
+ }
+ 
++// Unwrap returns the underlying error, for example the error returned by a
++// native function, or nil if there isn't one.
++func (e *Error) Unwrap() error {
++	return e.err
++}
++
+ func newError(format string, args ...any) error {
+-	return &Error{fmt.Sprintf(format, args...)}
++	return &Error{message: fmt.Sprintf(format, args...)}
++}
++
++// Record the source position on an error raised while executing a statement
++// or pattern. Control flow "errors" are returned as is.
++func locateError(err error, pos lexer.Position) error {
++	switch err {
++	case errExit, errNext, errNextfile, errBreak:
++		return err
++	}
++	if _, ok := err.(returnValue); ok {
++		return err
++	}
++	e, ok := err.(*Error)
++	if ok && e.located {
++		return err
++	}
++	if ok {
++		e = &Error{message: e.message, err: e.err}
++	} else {
++		e = &Error{message: err.Error(), err: err}
++	}
++	e.Position = pos
++	e.located = true
++	return e
+ }
+ 
+ type returnValue struct {
+@@ -643,7 +694,7 @@ func (p *interp) executeAll() (int, error) {
+ 	defer p.closeAll()
+ 
+ 	// Execute the program: BEGIN, then pattern/actions, then END
+-	err := p.execute(p.program.Compiled.Begin)
++	err := p.execute(p.program.Compiled.Begin, &p.program.Compiled.BeginPositions)
+ 	if err != nil && err != errExit {
+ 		if p.checkCtx {
+ 			ctxErr := p.checkContextNow()
+@@ -668,7 +719,7 @@ func (p *interp) executeAll() (int, error) {
+ 			return 0, err
+ 		}
+ 	}
+-	err = p.execute(p.program.Compiled.End)
++	err = p.execute(p.program.Compiled.End, &p.program.Compiled.EndPositions)
+ 	if err != nil && err != errExit {
+ 		if p.checkCtx {
+ 			ctxErr := p.checkContextNow()
+@@ -726,7 +777,7 @@ lineLoop:
+ 				matched = true
+ 			case 1:
+ 				// Single boolean pattern
+-				err := p.execute(action.Pattern[0])
++				err := p.execute(action.Pattern[0], &actions[i].PatternPositions[0])
+ 				if err != nil {
+ 					return err
+ 				}
+@@ -737,7 +788,7 @@ lineLoop:
+ 					inRange = make([]bool, len(actions))
+ 				}
+ 				if !inRange[i] {
+-					err := p.execute(action.Pattern[0])
++					err := p.execute(action.Pattern[0], &actions[i].PatternPositions[0])
+ 					if err != nil {
+ 						return err
+ 					}
+@@ -745,7 +796,7 @@ lineLoop:
+ 				}
+ 				matched = inRange[i]
+ 				if inRange[i] {
+-					err := p.execute(action.Pattern[1])
++					err := p.execute(action.Pattern[1], &actions[i].PatternPositions[1])
+ 					if err != nil {
+ 						return err
+ 					}
+@@ -766,7 +817,7 @@ lineLoop:
+ 			}
+ 
+ 			// Execute the body statements
+-			err := p.execute(action.Body)
++			err := p.execute(action.Body, &actions[i].BodyPositions)
+ 			switch {
+ 			case err == errNext:
+ 				// "next" statement skips straight to next line
+diff --git a/interp/vm.go b/interp/vm.go
+index 30d206d..f751b97 100644
+--- a/interp/vm.go
++++ b/interp/vm.go
+@@ -27,15 +27,31 @@ import (
+ // reducing the number of opcodes (replacing a couple dozen Call* opcodes with
+ // a single CallBuiltin -- that probably pushed it below a switch binary tree
+ // branch threshold).
+-func (p *interp) execute(code []compiler.Opcode) error {
+-	for ip := 0; ip < len(code); {
++func (p *interp) execute(code []compiler.Opcode, positions *compiler.Positions) error {
++	return p.executeFrom(code, 0, positions)
++}
++
++// Execute a block of instructions starting at the given offset. If an error
++// occurs, record the position of the statement or pattern that raised it.
++func (p *interp) executeFrom(code []compiler.Opcode, ip int, positions *compiler.Positions) error {
++	ip, err := p.run(code, ip, positions)
++	if err != nil {
++		// ip has moved past the opcode that failed (and maybe its
++		// arguments), so look up the position of the previous offset.
++		return locateError(err, positions.Stmt(ip-1))
++	}
++	return nil
++}
++
++func (p *interp) run(code []compiler.Opcode, ip int, positions *compiler.Positions) (int, error) {
++	for ip < len(code) {
+ 		op := code[ip]
+ 		ip++
+ 
+ 		if p.checkCtx {
+ 			err := p.checkContext()
+ 			if err != nil {
+-				return err
++				return ip, err
+ 			}
+ 		}
+ 
+@@ -81,7 +97,7 @@ func (p *interp) execute(code []compiler.Opcode) error {
+ 			fieldName := p.peekTop()
+ 			field, err := p.getFieldByName(p.toString(fieldName))
+ 			if err != nil {
+-				return err
++				return ip, err
+ 			}
+ 			p.replaceTop(field)
+ 
+@@ -91,7 +107,7 @@ func (p *interp) execute(code []compiler.Opcode) error {
+ 			ip++
+ 			field, err := p.getFieldByName(fieldName)
+ 			if err != nil {
+-				return err
++				return ip, err
+ 			}
+ 			p.push(field)
+ 
+@@ -146,7 +162,7 @@ func (p *interp) execute(code []compiler.Opcode) error {
+ 			right, index := p.popTwo()
+ 			err := p.setField(int(index.num()), p.toString(right))
+ 			if err != nil {
+-				return err
++				return ip, err
+ 			}
+ 
+ 		case compiler.AssignFieldSub:
+@@ -157,7 +173,7 @@ func (p *interp) execute(code []compiler.Opcode) error {
+ 			if n.num() > 0 {
+ 				err := p.setField(int(index.num()), p.toString(right))
+ 				if err != nil {
+-					return err
++					return ip, err
+ 				}
+ 			}
+ 
+@@ -176,7 +192,7 @@ func (p *interp) execute(code []compiler.Opcode) error {
+ 			ip++
+ 			err := p.setSpecial(int(index), p.pop())
+ 			if err != nil {
+-				return err
++				return ip, err
+ 			}
+ 
+ 		case compiler.AssignArrayGlobal:
+@@ -217,7 +233,7 @@ func (p *interp) execute(code []compiler.Opcode) error {
+ 			v := p.getField(index)
+ 			err := p.setField(index, p.toString(num(v.num()+float64(amount))))
+ 			if err != nil {
+-				return err
++				return ip, err
+ 			}
+ 
+ 		case compiler.IncrGlobal:
+@@ -239,7 +255,7 @@ func (p *interp) execute(code []compiler.Opcode) error {
+ 			v := p.getSpecial(index)
+ 			err := p.setSpecial(index, num(v.num()+float64(amount)))
+ 			if err != nil {
+-				return err
++				return ip, err
+ 			}
+ 
+ 		case compiler.IncrArrayGlobal:
+@@ -266,11 +282,11 @@ func (p *interp) execute(code []compiler.Opcode) error {
+ 			field := p.getField(index)
+ 			v, err := p.augAssignOp(operation, field, right)
+ 			if err != nil {
+-				return err
++				return ip, err
+ 			}
+ 			err = p.setField(index, p.toString(v))
+ 			if err != nil {
+-				return err
++				return ip, err
+ 			}
+ 
+ 		case compiler.AugAssignGlobal:
+@@ -279,7 +295,7 @@ func (p *interp) execute(code []compiler.Opcode) error {
+ 			ip += 2
+ 			v, err := p.augAssignOp(operation, p.globals[index], p.pop())
+ 			if err != nil {
+-				return err
++				return ip, err
+ 			}
+ 			p.globals[index] = v
+ 
+@@ -289,7 +305,7 @@ func (p *interp) execute(code []compiler.Opcode) error {
+ 			ip += 2
+ 			v, err := p.augAssignOp(operation, p.frame[index], p.pop())
+ 			if err != nil {
+-				return err
++				return ip, err
+ 			}
+ 			p.frame[index] = v
+ 
+@@ -299,11 +315,11 @@ func (p *interp) execute(code []compiler.Opcode) error {
+ 			ip += 2
+ 			v, err := p.augAssignOp(operation, p.getSpecial(index), p.pop())
+ 			if err != nil {
+-				return err
++				return ip, err
+ 			}
+ 			err = p.setSpecial(index, v)
+ 			if err != nil {
+-				return err
++				return ip, err
+ 			}
+ 
+ 		case compiler.AugAssignArrayGlobal:
+@@ -314,7 +330,7 @@ func (p *interp) execute(code []compiler.Opcode) error {
+ 			index := p.toString(p.pop())
+ 			v, err := p.augAssignOp(operation, array[index], p.pop())
+ 			if err != nil {
+-				return err
++				return ip, err
+ 			}
+ 			array[index] = v
+ 
+@@ -327,7 +343,7 @@ func (p *interp) execute(code []compiler.Opcode) error {
+ 			index := p.toString(indexVal)
+ 			v, err := p.augAssignOp(operation, array[index], right)
+ 			if err != nil {
+-				return err
++				return ip, err
+ 			}
+ 			array[index] = v
+ 
+@@ -364,7 +380,7 @@ func (p *interp) execute(code []compiler.Opcode) error {
+ 			l, r := p.peekPop()
+ 			rf := r.num()
+ 			if rf == 0.0 {
+-				return newError("division by zero")
++				return ip, newError("division by zero")
+ 			}
+ 			p.replaceTop(num(l.num() / rf))
+ 
+@@ -376,7 +392,7 @@ func (p *interp) execute(code []compiler.Opcode) error {
+ 			l, r := p.peekPop()
+ 			rf := r.num()
+ 			if rf == 0.0 {
+-				return newError("division by zero in mod")
++				return ip, newError("division by zero in mod")
+ 			}
+ 			p.replaceTop(num(math.Mod(l.num(), rf)))
+ 
+@@ -459,7 +475,7 @@ func (p *interp) execute(code []compiler.Opcode) error {
+ 			l, r := p.peekPop()
+ 			re, err := p.compileRegex(p.toString(r))
+ 			if err != nil {
+-				return err
++				return ip, err
+ 			}
+ 			matched := re.MatchString(p.toString(l))
+ 			p.replaceTop(boolean(matched))
+@@ -468,7 +484,7 @@ func (p *interp) execute(code []compiler.Opcode) error {
+ 			l, r := p.peekPop()
+ 			re, err := p.compileRegex(p.toString(r))
+ 			if err != nil {
+-				return err
++				return ip, err
+ 			}
+ 			matched := re.MatchString(p.toString(l))
+ 			p.replaceTop(boolean(!matched))
+@@ -602,18 +618,18 @@ func (p *interp) execute(code []compiler.Opcode) error {
+ 			}
+ 
+ 		case compiler.Next:
+-			return errNext
++			return ip, errNext
+ 
+ 		case compiler.Nextfile:
+-			return errNextfile
++			return ip, errNextfile
+ 
+ 		case compiler.Exit:
+ 			// Return special errExit value "caught" by top-level executor
+-			return errExit
++			return ip, errExit
+ 
+ 		case compiler.ExitStatus:
+ 			p.exitStatus = int(p.pop().num())
+-			return errExit
++			return ip, errExit
+ 
+ 		case compiler.ForIn:
+ 			varScope := code[ip]
+@@ -623,7 +639,7 @@ func (p *interp) execute(code []compiler.Opcode) error {
+ 			offset := code[ip+4]
+ 			ip += 5
+ 			array := p.array(resolver.Scope(arrayScope), int(arrayIndex))
+-			loopCode := code[ip : ip+int(offset)]
++			loopCode := code[:ip+int(offset)]
+ 			for index := range array {
+ 				switch resolver.Scope(varScope) {
+ 				case resolver.Global:
+@@ -633,28 +649,28 @@ func (p *interp) execute(code []compiler.Opcode) error {
+ 				default: // resolver.Special
+ 					err := p.setSpecial(int(varIndex), str(index))
+ 					if err != nil {
+-						return err
++						return ip, err
+ 					}
+ 				}
+-				err := p.execute(loopCode)
++				err := p.executeFrom(loopCode, ip, positions)
+ 				if err == errBreak {
+ 					break
+ 				}
+ 				if err != nil {
+-					return err
++					return ip, err
+ 				}
+ 			}
+ 			ip += int(offset)
+ 
+ 		case compiler.BreakForIn:
+-			return errBreak
++			return ip, errBreak
+ 
+ 		case compiler.CallBuiltin:
+ 			builtinOp := compiler.BuiltinOp(code[ip])
+ 			ip++
+ 			err := p.callBuiltin(builtinOp)
+ 			if err != nil {
+-				return err
++				return ip, err
+ 			}
+ 
+ 		case compiler.CallLengthArray:
+@@ -671,7 +687,7 @@ func (p *interp) execute(code []compiler.Opcode) error {
+ 			s := p.toString(p.peekTop())
+ 			n, err := p.split(s, resolver.Scope(arrayScope), int(arrayIndex), p.fieldSep, false, p.inputMode)
+ 			if err != nil {
+-				return err
++				return ip, err
+ 			}
+ 			p.replaceTop(num(float64(n)))
+ 
+@@ -684,7 +700,7 @@ func (p *interp) execute(code []compiler.Opcode) error {
+ 			// 3-argument form of split() ignores input mode
+ 			n, err := p.split(p.toString(s), resolver.Scope(arrayScope), int(arrayIndex), p.toString(fieldSep), sepIsRegex, DefaultMode)
+ 			if err != nil {
+-				return err
++				return ip, err
+ 			}
+ 			p.replaceTop(num(float64(n)))
+ 
+@@ -694,18 +710,19 @@ func (p *interp) execute(code []compiler.Opcode) error {
+ 			args := p.popSlice(int(numArgs))
+ 			s, err := p.sprintf(p.toString(args[0]), args[1:])
+ 			if err != nil {
+-				return err
++				return ip, err
+ 			}
+ 			p.push(str(s))
+ 
+ 		case compiler.CallUser:
++			callOffset := ip - 1
+ 			funcIndex := code[ip]
+ 			numArrayArgs := int(code[ip+1])
+ 			ip += 2
+ 
+ 			f := p.program.Compiled.Functions[funcIndex]
+ 			if p.callDepth >= maxCallDepth {
+-				return newError("calling %q exceeded maximum call depth of %d", f.Name, maxCallDepth)
++				return ip, newError("calling %q exceeded maximum call depth of %d", f.Name, maxCallDepth)
+ 			}
+ 
+ 			// Set up frame for scalar arguments
+@@ -729,7 +746,7 @@ func (p *interp) execute(code []compiler.Opcode) error {
+ 
+ 			// Execute the function!
+ 			p.callDepth++
+-			err := p.execute(f.Body)
++			err := p.execute(f.Body, &p.program.Compiled.Functions[funcIndex].Positions)
+ 			p.callDepth--
+ 
+ 			// Pop the locals off the stack
+@@ -741,7 +758,10 @@ func (p *interp) execute(code []compiler.Opcode) error {
+ 			if r, ok := err.(returnValue); ok {
+ 				p.push(r.Value)
+ 			} else if err != nil {
+-				return err
++				if e, ok := err.(*Error); ok {
++					e.Frames = append(e.Frames, Frame{Function: f.Name, Position: positions.Call(callOffset)})
++				}
++				return ip, err
+ 			} else {
+ 				p.push(null())
+ 			}
+@@ -754,16 +774,16 @@ func (p *interp) execute(code []compiler.Opcode) error {
+ 			args := p.popSlice(numArgs)
+ 			r, err := p.callNative(funcIndex, args)
+ 			if err != nil {
+-				return err
++				return ip, err
+ 			}
+ 			p.push(r)
+ 
+ 		case compiler.Return:
+ 			v := p.pop()
+-			return returnValue{v}
++			return ip, returnValue{v}
+ 
+ 		case compiler.ReturnNull:
+-			return returnValue{null()}
++			return ip, returnValue{null()}
+ 
+ 		case compiler.Nulls:
+ 			numNulls := int(code[ip])
+@@ -784,21 +804,21 @@ func (p *interp) execute(code []compiler.Opcode) error {
+ 				dest := p.pop()
+ 				output, err = p.getOutputStream(redirect, dest)
+ 				if err != nil {
+-					return err
++					return ip, err
+ 				}
+ 			}
+ 
+ 			if numArgs > 0 {
+ 				err := p.printArgs(output, args)
+ 				if err != nil {
+-					return err
++					return ip, err
+ 				}
+ 			} else {
+ 				// "print" with no arguments prints the raw value of $0,
+ 				// regardless of output mode.
+ 				err := p.printLine(output, p.line)
+ 				if err != nil {
+-					return err
++					return ip, err
+ 				}
+ 			}
+ 
+@@ -810,7 +830,7 @@ func (p *interp) execute(code []compiler.Opcode) error {
+ 			args := p.popSlice(int(numArgs))
+ 			s, err := p.sprintf(p.toString(args[0]), args[1:])
+ 			if err != nil {
+-				return err
++				return ip, err
+ 			}
+ 
+ 			output := p.output
+@@ -818,12 +838,12 @@ func (p *interp) execute(code []compiler.Opcode) error {
+ 				dest := p.pop()
+ 				output, err = p.getOutputStream(redirect, dest)
+ 				if err != nil {
+-					return err
++					return ip, err
+ 				}
+ 			}
+ 			err = writeOutput(output, s, p.newlineOutputCRLF)
+ 			if err != nil {
+-				return err
++				return ip, err
+ 			}
+ 
+ 		case compiler.Getline:
+@@ -832,7 +852,7 @@ func (p *interp) execute(code []compiler.Opcode) error {
+ 
+ 			ret, line, err := p.getline(redirect)
+ 			if err != nil {
+-				return err
++				return ip, err
+ 			}
+ 			if ret == 1 {
+ 				p.setLine(line, false)
+@@ -845,12 +865,12 @@ func (p *interp) execute(code []compiler.Opcode) error {
+ 
+ 			ret, line, err := p.getline(redirect)
+ 			if err != nil {
+-				return err
++				return ip, err
+ 			}
+ 			if ret == 1 {
+ 				err := p.setField(0, line)
+ 				if err != nil {
+-					return err
++					return ip, err
+ 				}
+ 			}
+ 			p.push(num(ret))
+@@ -862,7 +882,7 @@ func (p *interp) execute(code []compiler.Opcode) error {
+ 
+ 			ret, line, err := p.getline(redirect)
+ 			if err != nil {
+-				return err
++				return ip, err
+ 			}
+ 			if ret == 1 {
+ 				p.globals[index] = numStr(line)
+@@ -876,7 +896,7 @@ func (p *interp) execute(code []compiler.Opcode) error {
+ 
+ 			ret, line, err := p.getline(redirect)
+ 			if err != nil {
+-				return err
++				return ip, err
+ 			}
+ 			if ret == 1 {
+ 				p.frame[index] = numStr(line)
+@@ -890,12 +910,12 @@ func (p *interp) execute(code []compiler.Opcode) error {
+ 
+ 			ret, line, err := p.getline(redirect)
+ 			if err != nil {
+-				return err
++				return ip, err
+ 			}
+ 			if ret == 1 {
+ 				err := p.setSpecial(int(index), numStr(line))
+ 				if err != nil {
+-					return err
++					return ip, err
+ 				}
+ 			}
+ 			p.push(num(ret))
+@@ -908,7 +928,7 @@ func (p *interp) execute(code []compiler.Opcode) error {
+ 
+ 			ret, line, err := p.getline(redirect)
+ 			if err != nil {
+-				return err
++				return ip, err
+ 			}
+ 			index := p.toString(p.peekTop())
+ 			if ret == 1 {
+@@ -919,7 +939,7 @@ func (p *interp) execute(code []compiler.Opcode) error {
+ 		}
+ 	}
+ 
+-	return nil
++	return ip, nil
+ }
+ 
+ func (p *interp) callBuiltin(builtinOp compiler.BuiltinOp) error {
+diff --git a/parser/parser.go b/parser/parser.go
+index 7b6ed45..e3acc82 100644
+--- a/parser/parser.go
++++ b/parser/parser.go
+@@ -172,6 +172,7 @@ func (p *parser) program() *ast.Program {
+ 		default:
+ 			p.inAction = true
+ 			// Allow empty pattern, normal pattern, or range pattern
++			pos := p.pos
+ 			pattern := []ast.Expr{}
+ 			if !p.matches(lexer.LBRACE, lexer.EOF) {
+ 				pattern = append(pattern, p.expr())
+@@ -181,7 +182,7 @@ func (p *parser) program() *ast.Program {
+ 				pattern = append(pattern, p.expr())
+ 			}
+ 			// Or an empty action (equivalent to { print $0 })
+-			action := &ast.Action{Pattern: pattern}
++			action := &ast.Action{Pattern: pattern, Pos: pos}
+ 			if p.tok == lexer.LBRACE {
+ 				action.Stmts = p.stmtsBrace()
+ 			} else {

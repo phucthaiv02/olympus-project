@@ -113,7 +113,7 @@ Rút từ `CHECKLIST.md` mục 1, 2 và 6 (các lỗi thật của những task 
 | G1 | Phần lõi có mẫu sẵn để chép ở tầng, định dạng hay phiên bản bên cạnh trong repo không? | Có thì DROP: networknt Draft 3 chép Draft 4 (126K), thymeleaf TEXT chép markup (81K), pkl Kotlin chép Java (109K) đều quá ngắn khi rollout local |
 | G2 | Phần lõi port được từng dòng từ implementation tham chiếu (C Lua, source của spec, SWI/Scryer) không? | Có thì RISK cao, thường bị Scope Gate đánh "publicly-solved" (go-lua `debug.*`) |
 | G3 | Có PR hoặc branch làm cùng tính năng trên fork không? Đã rà fork mới push và `gh search code` chưa? | Có thì DROP ngay, không chỉ ghi rủi ro (fastjsonschema `unevaluated*`) |
-| G4 | `all_used` > 0 không? | RISK: đã có bài nộp ẩn, thường nhắm đúng chỗ thiếu hiển nhiên nhất (bramble 4/50, cả 5 bài đều là `@defer`); kiểm trùng GitHub không thấy được chúng. Chỉ là cảnh báo, vì Scope Gate đo theo dòng code |
+| G4 | `all_used` > 0 không? | RISK: đã có bài nộp ẩn, thường nhắm đúng chỗ thiếu hiển nhiên nhất (bramble 4/50, cả 5 bài đều là `@defer`); kiểm trùng GitHub không thấy được chúng. Chỉ là cảnh báo, vì Scope Gate đo theo dòng code. `all_used` = 0 cũng **không** có nghĩa là chưa ai làm: goawk 0/50 (2026-12-10) vẫn bị Scope Gate drop "derivative" 44,7% vì một bài cũ làm đúng ý tưởng vị trí lỗi runtime. Repo có nhiều fork mới push dạng benchmark là dấu hiệu đã bị khai thác |
 | G5 | Ý tưởng có đúng kiểu "chỗ thiếu hiển nhiên", "thêm một dialect hay phiên bản spec", hay có bộ test chính thức sẵn không? | RISK: dễ có lối tắt; rollout local kiểm trước khi tốn rollout platform |
 | G6 | **Phạm vi kiến trúc**: liệt kê các tầng hoặc hệ con thay đổi phải đi qua (file hoặc package thật, đã mở ra đọc). Có ≥ 3 tầng, mỗi tầng bắt buộc cho cùng một mục đích, và không tầng nào có mẫu sẵn để chép không? | Ít hơn 3 tầng, hoặc một tầng chỉ để cho đủ số: DROP, hoặc mở rộng ý tưởng theo hướng cắt ngang (hai tính năng tương tác, một thuộc tính đi từ đầu vào đến đầu ra qua nhiều giai đoạn). Không gộp thêm việc không liên quan |
 | G7 | **Phạm vi hành vi**: hành vi mô tả có là 1–2 nhóm quy tắc đóng, nêu được trong ≤ 15 mệnh đề và ≤ 330 từ không? | Không thì thu hẹp phần *hành vi* (jedi: ngữ nghĩa rộng, dính "too many requirements"), không thu hẹp phần *tầng phải sửa*. Hai phạm vi này độc lập: hành vi hẹp mà đi qua nhiều tầng là loại task cần tìm |
@@ -133,8 +133,10 @@ Rút từ `CHECKLIST.md` mục 1, 2 và 6 (các lỗi thật của những task 
 | bramble-defer | 170K | gqlgen có sẵn transport; luồng boundary step chỉ đường |
 | icalendar-vtimezone-resolution | 135K | gói trong một package `timezone/`, có oracle `zoneinfo` của stdlib để tự kiểm |
 | globstar-module-resolution | 56K | module mới độc lập, API đã nêu tên trong description, không phải đọc codebase |
+| codechecker-report-fixits | 87K | 5 file ở 4 tầng nhưng mỗi tầng vài dòng theo mẫu notes có sẵn; xong trong 4 phút |
+| (đối chứng) llgo `//llgo:link` int128, accepted | Vega 576K, Orion 441K | mỗi vòng thử phải build compiler và link qua LLVM; lỗi chỉ lộ khi chạy chương trình đã biên dịch |
 
-Mẫu chung: agent tìm được mẫu sẵn, sửa ít file, tự chạy test của mình và dừng. Cả 4 task đều đã tốn đủ test, solution, prechecks và Scope Gate trước khi biết điều này.
+Mẫu chung: agent tìm được mẫu sẵn, sửa ít file, tự chạy test của mình và dừng. Số tầng trên giấy chưa đủ (codechecker): mỗi tầng phải là việc khó thật. Task dài duy nhất (llgo) có vòng phản hồi đắt (build compiler, link LLVM, chạy chương trình) và lỗi chỉ lộ khi chạy; ưu tiên repo có vòng build/test như vậy. Cả 4 task đều đã tốn đủ test, solution, prechecks và Scope Gate trước khi biết điều này.
 
 Sau cổng, `task.json` dùng mã viết thường (`"language": "go"`, `"category": "feature_request"`).
 

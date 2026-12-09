@@ -1,0 +1,891 @@
+diff --git a/analyzer/tests/unit/test_report_fixits_7c1e5a.py b/analyzer/tests/unit/test_report_fixits_7c1e5a.py
+new file mode 100644
+index 000000000..eed4f91aa
+--- /dev/null
++++ b/analyzer/tests/unit/test_report_fixits_7c1e5a.py
+@@ -0,0 +1,606 @@
++# -------------------------------------------------------------------------
++#
++#  Part of the CodeChecker project, under the Apache License v2.0 with
++#  LLVM Exceptions. See LICENSE for license information.
++#  SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++#
++# -------------------------------------------------------------------------
++
++"""
++Test the fix-its of the reports: reading and writing them in plist files,
++converting clang-tidy YAML replacements, printing them with
++"CodeChecker parse" and applying them with "CodeChecker fixit".
++"""
++
++import json
++import os
++import plistlib
++import shutil
++import subprocess
++import tempfile
++import unittest
++
++from codechecker_analyzer.analyzers.clangsa.result_handler import \
++    ClangSAResultHandler
++
++
++SOURCE = """\
++struct S {
++  virtual void foo();
++  S() { foo(); }
++};
++int *p = 0;
++"""
++
++
++def write(path, content):
++    with open(path, 'w', encoding='utf-8', newline='') as f:
++        f.write(content)
++
++
++def read(path):
++    with open(path, encoding='utf-8', newline='') as f:
++        return f.read()
++
++
++def loc(line, col, file_idx=0):
++    return {'line': line, 'col': col, 'file': file_idx}
++
++
++def clang_fixit(start, end, text, file_idx=0):
++    """ A fix-it as Clang writes it: the end is the last removed character.
++    """
++    return {'remove_range': [loc(*start, file_idx), loc(*end, file_idx)],
++            'insert_string': text}
++
++
++def clang_diagnostic(line, col, fixits=None, event_fixits=None,
++                     checker='optin.cplusplus.VirtualCall',
++                     message='Call to virtual method', file_idx=0,
++                     report_hash=None):
++    event = {
++        'kind': 'event',
++        'location': loc(line, col, file_idx),
++        'ranges': [[loc(line, col, file_idx), loc(line, col + 4, file_idx)]],
++        'depth': 0,
++        'extended_message': message,
++        'message': message}
++    if event_fixits is not None:
++        event['fixits'] = event_fixits
++
++    diag = {
++        'path': [event],
++        'description': message,
++        'category': 'C++ object model',
++        'type': 'Virtual call',
++        'check_name': checker,
++        'issue_hash_content_of_line_in_context':
++            report_hash or f'{checker}-{line}-{col}-{message}',
++        'location': loc(line, col, file_idx)}
++    if fixits is not None:
++        diag['fixits'] = fixits
++
++    return diag
++
++
++def write_plist(path, files, diagnostics):
++    with open(path, 'wb') as f:
++        plistlib.dump({
++            'clang_version': 'clang version 19.1.0',
++            'diagnostics': diagnostics,
++            'files': files}, f)
++
++
++def run(cmd, cwd=None):
++    return subprocess.run(
++        cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
++        stderr=subprocess.PIPE, encoding='utf-8', errors='replace',
++        check=False)
++
++
++def resolve(plist_data, fixits):
++    """ Replace the file indexes of the fix-it locations with file paths. """
++    files = plist_data['files']
++    return [{'remove_range': [
++                {'line': l['line'], 'col': l['col'], 'file': files[l['file']]}
++                for l in fixit['remove_range']],
++             'insert_string': fixit['insert_string']}
++            for fixit in fixits]
++
++
++class FixitTestBase(unittest.TestCase):
++    def setUp(self):
++        self.tmp = os.path.realpath(tempfile.mkdtemp())
++
++    def tearDown(self):
++        shutil.rmtree(self.tmp)
++
++    def mkdir(self, name):
++        path = os.path.join(self.tmp, name)
++        os.makedirs(path, exist_ok=True)
++        return path
++
++    def source(self, name, content=SOURCE):
++        path = os.path.join(self.mkdir('src'), name)
++        write(path, content)
++        return path
++
++
++class ParseFixitsTest(FixitTestBase):
++    """ Fix-its of Clang Static Analyzer plist files in "CodeChecker parse".
++    """
++
++    def make_report_dir(self):
++        main_cpp = self.source('main.cpp')
++        report_dir = self.mkdir('reports')
++        write_plist(
++            os.path.join(report_dir, 'main.cpp_clangsa_1.plist'),
++            [main_cpp],
++            [clang_diagnostic(
++                3, 9,
++                fixits=[clang_fixit((5, 10), (5, 10), 'nullptr')],
++                event_fixits=[clang_fixit((3, 9), (3, 8), 'S::')])])
++        return main_cpp, report_dir
++
++    def test_plaintext_prints_fixits(self):
++        main_cpp, report_dir = self.make_report_dir()
++
++        result = run(['CodeChecker', 'parse', report_dir])
++        lines = [line.strip() for line in result.stdout.splitlines()]
++
++        header = f'{main_cpp}:3:9: Call to virtual method ' \
++                 '[optin.cplusplus.VirtualCall]'
++        header_idx = [i for i, line in enumerate(lines)
++                      if line.endswith(header)]
++        self.assertEqual(len(header_idx), 1, result.stdout)
++
++        fixit_lines = [line for line in lines if line.startswith('Fix-it:')]
++        self.assertEqual(fixit_lines, [
++            f'Fix-it: {main_cpp}:5:10-5:11 "nullptr"',
++            f'Fix-it: {main_cpp}:3:9-3:9 "S::"'], result.stdout)
++
++        first_fixit_idx = lines.index(fixit_lines[0])
++        self.assertGreater(first_fixit_idx, header_idx[0])
++
++    def test_plaintext_replacement_is_a_json_string(self):
++        main_cpp = self.source('main.cpp')
++        report_dir = self.mkdir('reports')
++        write_plist(
++            os.path.join(report_dir, 'main.cpp_clangsa_1.plist'),
++            [main_cpp],
++            [clang_diagnostic(
++                3, 9, fixits=[clang_fixit((4, 1), (4, 2), 'a "b"\n\tc')])])
++
++        result = run(['CodeChecker', 'parse', report_dir])
++        lines = [line.strip() for line in result.stdout.splitlines()]
++        self.assertIn(f'Fix-it: {main_cpp}:4:1-4:3 "a \\"b\\"\\n\\tc"',
++                      lines, result.stdout)
++
++    def test_report_without_fixits_has_no_fixit_line(self):
++        main_cpp = self.source('main.cpp')
++        report_dir = self.mkdir('reports')
++        write_plist(
++            os.path.join(report_dir, 'main.cpp_clangsa_1.plist'),
++            [main_cpp], [clang_diagnostic(3, 9)])
++
++        result = run(['CodeChecker', 'parse', report_dir])
++        self.assertIn('[optin.cplusplus.VirtualCall]', result.stdout)
++        self.assertNotIn('Fix-it:', result.stdout)
++
++    def test_json_output_contains_fixits(self):
++        main_cpp, report_dir = self.make_report_dir()
++        output = os.path.join(self.tmp, 'reports.json')
++
++        run(['CodeChecker', 'parse', report_dir, '-e', 'json',
++             '-o', output])
++        with open(output, encoding='utf-8') as f:
++            data = json.load(f)
++
++        reports = data['reports']
++        self.assertEqual(len(reports), 1)
++        fixits = reports[0]['fixits']
++        self.assertEqual(
++            [(f['file']['path'], f['range'], f['replacement'])
++             for f in fixits],
++            [(main_cpp,
++              {'start_line': 5, 'start_col': 10,
++               'end_line': 5, 'end_col': 11},
++              'nullptr'),
++             (main_cpp,
++              {'start_line': 3, 'start_col': 9,
++               'end_line': 3, 'end_col': 9},
++              'S::')])
++
++    def test_json_output_report_without_fixits(self):
++        main_cpp = self.source('main.cpp')
++        report_dir = self.mkdir('reports')
++        write_plist(
++            os.path.join(report_dir, 'main.cpp_clangsa_1.plist'),
++            [main_cpp], [clang_diagnostic(3, 9)])
++        output = os.path.join(self.tmp, 'reports.json')
++
++        run(['CodeChecker', 'parse', report_dir, '-e', 'json',
++             '-o', output])
++        with open(output, encoding='utf-8') as f:
++            data = json.load(f)
++
++        self.assertEqual(data['reports'][0]['fixits'], [])
++
++    def test_fixit_in_other_file(self):
++        main_cpp = self.source('main.cpp')
++        header = self.source('main.h', 'int *q = 0;\n')
++        report_dir = self.mkdir('reports')
++        write_plist(
++            os.path.join(report_dir, 'main.cpp_clangsa_1.plist'),
++            [main_cpp, header],
++            [clang_diagnostic(
++                3, 9, fixits=[clang_fixit((1, 10), (1, 10), 'nullptr',
++                                          file_idx=1)])])
++
++        result = run(['CodeChecker', 'parse', report_dir])
++        lines = [line.strip() for line in result.stdout.splitlines()]
++        self.assertIn(f'Fix-it: {header}:1:10-1:11 "nullptr"', lines,
++                      result.stdout)
++
++
++class BuildAction:
++    directory = '/tmp'
++    analyzer_type = 'clangsa'
++    original_command = 'g++ main.cpp'
++    source = 'main.cpp'
++
++
++class AnalysisKeepsFixitsTest(FixitTestBase):
++    """ The result file of the analysis keeps the fix-its. """
++
++    def postprocess(self, files, diagnostics, report_hash_type=None):
++        workspace = self.mkdir('workspace')
++        handler = ClangSAResultHandler(
++            BuildAction(), workspace, report_hash_type)
++        handler.analyzed_source_file = files[0]
++        handler.analyzer_returncode = 0
++        write_plist(handler.analyzer_result_file, files, diagnostics)
++
++        handler.postprocess_result(None, None)
++
++        with open(handler.analyzer_result_file, 'rb') as f:
++            return plistlib.load(f)
++
++    def test_diagnostic_and_event_fixits_are_kept(self):
++        main_cpp = self.source('main.cpp')
++        header = self.source('main.h', 'int *q = 0;\n')
++        files = [main_cpp, header]
++        fixits = [clang_fixit((5, 10), (5, 10), 'nullptr'),
++                  clang_fixit((1, 10), (1, 10), 'nullptr', file_idx=1)]
++        event_fixits = [clang_fixit((3, 9), (3, 8), 'S::')]
++        original = {'files': files}
++
++        for report_hash_type in (None, 'context-free'):
++            data = self.postprocess(
++                files,
++                [clang_diagnostic(3, 9, fixits=fixits,
++                                  event_fixits=event_fixits)],
++                report_hash_type)
++
++            diags = data['diagnostics']
++            self.assertEqual(len(diags), 1)
++            self.assertEqual(resolve(data, diags[0]['fixits']),
++                             resolve(original, fixits))
++
++            events = [p for p in diags[0]['path'] if p['kind'] == 'event']
++            self.assertEqual(len(events), 1)
++            self.assertEqual(resolve(data, events[0]['fixits']),
++                             resolve(original, event_fixits))
++
++    def test_multi_line_removal_is_kept(self):
++        main_cpp = self.source('main.cpp')
++        fixits = [clang_fixit((3, 3), (4, 1), ''),
++                  clang_fixit((2, 3), (2, 10), 'void')]
++
++        data = self.postprocess(
++            [main_cpp], [clang_diagnostic(3, 9, fixits=fixits)])
++
++        self.assertEqual(
++            resolve(data, data['diagnostics'][0]['fixits']),
++            resolve({'files': [main_cpp]}, fixits))
++
++    def test_reports_without_fixits_get_no_fixits(self):
++        main_cpp = self.source('main.cpp')
++
++        data = self.postprocess(
++            [main_cpp], [clang_diagnostic(3, 9)])
++
++        diag = data['diagnostics'][0]
++        self.assertEqual(diag.get('fixits', []), [])
++        for piece in diag['path']:
++            self.assertEqual(piece.get('fixits', []), [])
++
++
++TIDY_SOURCE = """\
++int main() {
++  int *p = 0;
++  return p == 0;
++}
++"""
++
++
++class ClangTidyYamlFixitsTest(FixitTestBase):
++    """ clang-tidy YAML replacements become fix-its. """
++
++    def convert(self):
++        test_cpp = self.source('test.cpp', TIDY_SOURCE)
++        yaml_file = os.path.join(self.tmp, 'fixes.yaml')
++        # Offset 24 is the '0' on line 2, offset 36 is the 'p' on line 3.
++        write(yaml_file, f"""\
++---
++MainSourceFile:  '{test_cpp}'
++Diagnostics:
++  - DiagnosticName:  modernize-use-nullptr
++    DiagnosticMessage:
++      Message:         use nullptr
++      FilePath:        '{test_cpp}'
++      FileOffset:      24
++      Replacements:
++        - FilePath:        '{test_cpp}'
++          Offset:          24
++          Length:          1
++          ReplacementText: nullptr
++    Level:           Warning
++    BuildDirectory:  '{self.tmp}'
++  - DiagnosticName:  readability-implicit-bool-conversion
++    DiagnosticMessage:
++      Message:         implicit conversion bool -> 'int'
++      FilePath:        '{test_cpp}'
++      FileOffset:      36
++      Replacements:
++        - FilePath:        '{test_cpp}'
++          Offset:          36
++          Length:          0
++          ReplacementText: 'static_cast<int>('
++        - FilePath:        '{test_cpp}'
++          Offset:          42
++          Length:          0
++          ReplacementText: ')'
++    Level:           Warning
++    BuildDirectory:  '{self.tmp}'
++...
++""")
++        output_dir = self.mkdir('reports')
++        result = run(['report-converter', '-t', 'clang-tidy-yaml',
++                      '-o', output_dir, yaml_file])
++        self.assertEqual(result.returncode, 0, result.stderr)
++        return test_cpp, output_dir
++
++    def test_replacements_are_written_as_fixits(self):
++        test_cpp, output_dir = self.convert()
++
++        plists = [f for f in os.listdir(output_dir) if f.endswith('.plist')]
++        self.assertEqual(len(plists), 1, plists)
++        with open(os.path.join(output_dir, plists[0]), 'rb') as f:
++            data = plistlib.load(f)
++
++        diags = sorted(data['diagnostics'],
++                       key=lambda d: d['location']['line'])
++        self.assertEqual(len(diags), 2)
++
++        target = {'files': [test_cpp]}
++        self.assertEqual(
++            resolve(data, diags[0]['fixits']),
++            resolve(target, [clang_fixit((2, 12), (2, 12), 'nullptr')]))
++        self.assertEqual(
++            resolve(data, diags[1]['fixits']),
++            resolve(target, [clang_fixit((3, 10), (3, 9), 'static_cast<int>('),
++                             clang_fixit((3, 16), (3, 15), ')')]))
++
++        for diag in diags:
++            for note in diag.get('notes', []):
++                self.assertNotIn('(fixit)', note['message'])
++
++    def test_parse_prints_tidy_fixits(self):
++        test_cpp, output_dir = self.convert()
++
++        result = run(['CodeChecker', 'parse', output_dir])
++        lines = [line.strip() for line in result.stdout.splitlines()]
++        fixit_lines = [line for line in lines if line.startswith('Fix-it:')]
++        self.assertEqual(fixit_lines, [
++            f'Fix-it: {test_cpp}:2:12-2:13 "nullptr"',
++            f'Fix-it: {test_cpp}:3:10-3:10 "static_cast<int>("',
++            f'Fix-it: {test_cpp}:3:16-3:16 ")"'], result.stdout)
++        self.assertNotIn('(fixit)', result.stdout)
++
++
++APPLY_SOURCE = """\
++int *p = 0;
++int *q = 0;
++void f(int x) { if (x) return; }
++"""
++
++
++class ApplyFixitsTest(FixitTestBase):
++    """ "CodeChecker fixit --apply" applies the fix-its of plist files. """
++
++    def report_dir(self, name='reports'):
++        return self.mkdir(name)
++
++    def plist(self, report_dir, name, files, diagnostics, mtime=None):
++        path = os.path.join(report_dir, name)
++        write_plist(path, files, diagnostics)
++        if mtime is not None:
++            os.utime(path, (mtime, mtime))
++        return path
++
++    def source_at(self, name, content, mtime):
++        path = self.source(name, content)
++        os.utime(path, (mtime, mtime))
++        return path
++
++    def apply(self, *report_dirs):
++        result = run(['CodeChecker', 'fixit', *report_dirs, '--apply'])
++        return result
++
++    def test_fixits_use_original_positions(self):
++        a_cpp = self.source_at('a.cpp', APPLY_SOURCE, 1000000000)
++        report_dir = self.report_dir()
++        self.plist(report_dir, 'a.plist', [a_cpp], [
++            clang_diagnostic(
++                1, 10,
++                checker='modernize-use-nullptr', message='use nullptr',
++                fixits=[clang_fixit((1, 10), (1, 10), 'nullptr'),
++                        clang_fixit((2, 10), (2, 10), 'nullptr')]),
++            clang_diagnostic(
++                3, 12, checker='readability-rename', message='rename',
++                fixits=[clang_fixit((3, 12), (3, 12), 'value'),
++                        clang_fixit((3, 21), (3, 21), 'value')],
++                event_fixits=[clang_fixit((3, 1), (3, 0), 'static ')])],
++            mtime=1000000100)
++
++        result = self.apply(report_dir)
++
++        self.assertEqual(read(a_cpp), """\
++int *p = nullptr;
++int *q = nullptr;
++static void f(int value) { if (value) return; }
++""", result.stdout + result.stderr)
++
++    def test_multi_line_removal(self):
++        a_cpp = self.source_at('a.cpp', APPLY_SOURCE, 1000000000)
++        report_dir = self.report_dir()
++        self.plist(report_dir, 'a.plist', [a_cpp], [
++            clang_diagnostic(
++                1, 1, fixits=[clang_fixit((1, 1), (2, 11), 'int *r;')])],
++            mtime=1000000100)
++
++        self.apply(report_dir)
++
++        self.assertEqual(read(a_cpp), """\
++int *r;
++void f(int x) { if (x) return; }
++""")
++
++    def test_same_fixit_is_applied_once(self):
++        a_cpp = self.source_at('a.cpp', APPLY_SOURCE, 1000000000)
++        first = self.report_dir('first')
++        second = self.report_dir('second')
++        insert_static = clang_fixit((3, 1), (3, 0), 'static ')
++        insert_const = clang_fixit((1, 1), (1, 0), 'const ')
++        self.plist(first, 'a1.plist', [a_cpp], [
++            clang_diagnostic(3, 6, fixits=[insert_static],
++                             event_fixits=[insert_static]),
++            clang_diagnostic(1, 1, checker='misc-const', message='const',
++                             fixits=[insert_const])], mtime=1000000100)
++        self.plist(first, 'a2.plist', [a_cpp], [
++            clang_diagnostic(3, 6, fixits=[insert_static])],
++            mtime=1000000100)
++        self.plist(second, 'a3.plist', [a_cpp], [
++            clang_diagnostic(1, 1, checker='misc-const', message='const',
++                             event_fixits=[insert_const])],
++            mtime=1000000100)
++
++        self.apply(first, second)
++
++        self.assertEqual(read(a_cpp), """\
++const int *p = 0;
++int *q = 0;
++static void f(int x) { if (x) return; }
++""")
++
++    def test_conflicting_fixits_are_skipped(self):
++        a_cpp = self.source_at('a.cpp', APPLY_SOURCE, 1000000000)
++        report_dir = self.report_dir()
++        self.plist(report_dir, 'a.plist', [a_cpp], [
++            # Overlapping replacements on line 1.
++            clang_diagnostic(1, 1, checker='a', message='a',
++                             fixits=[clang_fixit((1, 6), (1, 10), 'p=0')]),
++            clang_diagnostic(1, 2, checker='b', message='b',
++                             fixits=[clang_fixit((1, 10), (1, 10), '1')]),
++            # Two different insertions at the same position on line 2.
++            clang_diagnostic(2, 1, checker='c', message='c',
++                             fixits=[clang_fixit((2, 1), (2, 0), 'const ')]),
++            clang_diagnostic(2, 2, checker='d', message='d',
++                             fixits=[clang_fixit((2, 1), (2, 0), 'static ')]),
++            # An independent fix-it in the same file.
++            clang_diagnostic(3, 1, checker='e', message='e',
++                             fixits=[clang_fixit((3, 12), (3, 12), 'y')])],
++            mtime=1000000100)
++
++        self.apply(report_dir)
++
++        self.assertEqual(read(a_cpp), """\
++int *p = 0;
++int *q = 0;
++void f(int y) { if (x) return; }
++""")
++
++    def test_insertion_inside_removal_conflicts(self):
++        a_cpp = self.source_at('a.cpp', APPLY_SOURCE, 1000000000)
++        report_dir = self.report_dir()
++        self.plist(report_dir, 'a.plist', [a_cpp], [
++            clang_diagnostic(3, 1, checker='a', message='a',
++                             fixits=[clang_fixit((3, 17), (3, 30), '')]),
++            clang_diagnostic(3, 2, checker='b', message='b',
++                             fixits=[clang_fixit((3, 20), (3, 19), '!')]),
++            clang_diagnostic(1, 1, checker='c', message='c',
++                             fixits=[clang_fixit((1, 10), (1, 10), '1')])],
++            mtime=1000000100)
++
++        self.apply(report_dir)
++
++        self.assertEqual(read(a_cpp), """\
++int *p = 1;
++int *q = 0;
++void f(int x) { if (x) return; }
++""")
++
++    def test_file_modified_after_analysis_is_not_changed(self):
++        a_cpp = self.source_at('a.cpp', APPLY_SOURCE, 1000000200)
++        b_cpp = self.source_at('b.cpp', APPLY_SOURCE, 1000000000)
++        report_dir = self.report_dir()
++        self.plist(report_dir, 'ab.plist', [a_cpp, b_cpp], [
++            clang_diagnostic(
++                1, 10, fixits=[clang_fixit((1, 10), (1, 10), 'nullptr')]),
++            clang_diagnostic(
++                1, 10, file_idx=1,
++                fixits=[clang_fixit((1, 10), (1, 10), 'nullptr',
++                                    file_idx=1)])],
++            mtime=1000000100)
++
++        self.apply(report_dir)
++
++        self.assertEqual(read(a_cpp), APPLY_SOURCE)
++        self.assertEqual(read(b_cpp), APPLY_SOURCE.replace(
++            'int *p = 0;', 'int *p = nullptr;'))
++
++    def test_clang_tidy_yaml_fixits_are_applied(self):
++        test_cpp = self.source_at('test.cpp', TIDY_SOURCE, 1000000000)
++        yaml_file = os.path.join(self.tmp, 'fixes.yaml')
++        write(yaml_file, f"""\
++---
++MainSourceFile:  '{test_cpp}'
++Diagnostics:
++  - DiagnosticName:  readability-implicit-bool-conversion
++    DiagnosticMessage:
++      Message:         implicit conversion bool -> 'int'
++      FilePath:        '{test_cpp}'
++      FileOffset:      36
++      Replacements:
++        - FilePath:        '{test_cpp}'
++          Offset:          36
++          Length:          0
++          ReplacementText: 'static_cast<int>('
++        - FilePath:        '{test_cpp}'
++          Offset:          42
++          Length:          0
++          ReplacementText: ')'
++    Level:           Warning
++    BuildDirectory:  '{self.tmp}'
++...
++""")
++        output_dir = self.mkdir('reports')
++        result = run(['report-converter', '-t', 'clang-tidy-yaml',
++                      '-o', output_dir, yaml_file])
++        self.assertEqual(result.returncode, 0, result.stderr)
++
++        self.apply(output_dir)
++
++        self.assertEqual(read(test_cpp), TIDY_SOURCE.replace(
++            'return p == 0;', 'return static_cast<int>(p == 0);'))
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 000000000..b2ac53070
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,97 @@
++#!/usr/bin/env bash
++# Usage: ./test.sh [--output_path <junit.xml>] <base|new>
++#
++#   base  the unit tests of the report converter and of the analyzer, without
++#         the tests of report fix-its
++#   new   the tests of report fix-its
++set -uo pipefail
++
++OUTPUT_PATH="results.xml"
++if [ "${1:-}" = "--output_path" ]; then
++  OUTPUT_PATH="$2"
++  shift 2
++fi
++MODE="${1:-new}"
++
++# The path may be relative to the caller's directory.
++case "$OUTPUT_PATH" in
++  /*) ;;
++  *) OUTPUT_PATH="$PWD/$OUTPUT_PATH" ;;
++esac
++
++cd /app || exit 1
++
++export PATH="/app/build/CodeChecker/bin:$PATH"
++
++RESULTS_DIR="$(mktemp -d)"
++STATUS=0
++
++# run_pytest <directory> <name> <pytest arguments...>
++# The directory is also the REPO_ROOT of the tests, as in its Makefile: the
++# report converter tests run without the CodeChecker package.
++run_pytest() {
++  dir="$1"
++  name="$2"
++  shift 2
++  if [ "$dir" = analyzer ]; then repo_root=/app; else repo_root="/app/$dir"; fi
++  (cd "$dir" && REPO_ROOT="$repo_root" TEST_PROJ="/app/$dir/tests/projects" \
++    LAYOUT_DIR="/app/$CONVERTER/codechecker_report_converter/report/output/html/static" \
++    python -m pytest -c pytest.ini \
++    -p no:cacheprovider -v --junitxml="$RESULTS_DIR/$name.xml" "$@")
++  status=$?
++  if [ "$status" -ne 0 ]; then
++    STATUS=$status
++  fi
++}
++
++CONVERTER=tools/report-converter
++TIDY_YAML_TESTS=tests/unit/analyzers/test_clang_tidy_yaml_parser.py
++NEW_TESTS=tests/unit/test_report_fixits_7c1e5a.py
++
++case "$MODE" in
++  base)
++    run_pytest "$CONVERTER" report-converter tests/unit \
++      --deselect "$TIDY_YAML_TESTS::ClangTidyYamlAnalyzerResultTestCase::test_tidy3" \
++      --deselect "$TIDY_YAML_TESTS::ClangTidyYamlAnalyzerResultTestCase::test_tidy7"
++    # These tests need the Clang Static Analyzer and clang-tidy binaries,
++    # which are not installed.
++    run_pytest analyzer analyzer tests/unit --ignore="$NEW_TESTS" \
++      --ignore=tests/unit/test_checker_handling.py \
++      --deselect tests/unit/test_analyzer_command.py::AnalyzerCommandClangSATest \
++      --deselect tests/unit/test_env_var.py::EnvVarTest::test_cc_analyzer_internal_env \
++      --deselect tests/unit/test_log_parser.py::LogParserTest::test_target_space_separated_form \
++      --deselect tests/unit/test_option_parser.py::OptionParserTest::test_ignore_warning_flags_clang \
++      --deselect tests/unit/test_option_parser.py::OptionParserTest::test_ignore_xclang_flags_clang \
++      --deselect tests/unit/test_option_parser.py::OptionParserTest::test_keep_clang_flags \
++      --deselect tests/unit/test_option_parser.py::OptionParserTest::test_mllvm_param_is_not_language_clang \
++      --deselect tests/unit/test_option_parser.py::OptionParserTest::test_preprocess_and_compile_with_extra_file_clang \
++      --deselect tests/unit/test_option_parser.py::OptionParserTest::test_target_parsing_clang
++    ;;
++  new)
++    run_pytest "$CONVERTER" report-converter \
++      "$TIDY_YAML_TESTS::ClangTidyYamlAnalyzerResultTestCase::test_tidy3" \
++      "$TIDY_YAML_TESTS::ClangTidyYamlAnalyzerResultTestCase::test_tidy7"
++    run_pytest analyzer analyzer "$NEW_TESTS"
++    ;;
++  *)
++    echo "Unknown mode: $MODE (expected base or new)" >&2
++    exit 2
++    ;;
++esac
++
++# One JUnit XML file with the test suites of both runs.
++python - "$OUTPUT_PATH" "$RESULTS_DIR"/*.xml <<'EOF'
++import sys
++import xml.etree.ElementTree as ET
++
++root = ET.Element('testsuites')
++for path in sys.argv[2:]:
++    tree = ET.parse(path).getroot()
++    suites = [tree] if tree.tag == 'testsuite' else list(tree)
++    root.extend(suites)
++ET.ElementTree(root).write(sys.argv[1], encoding='utf-8',
++                           xml_declaration=True)
++EOF
++
++rm -rf "$RESULTS_DIR"
++exit "$STATUS"
+diff --git a/tools/report-converter/tests/unit/analyzers/tidy_yaml_output_test_files/tidy3_cpp.plist b/tools/report-converter/tests/unit/analyzers/tidy_yaml_output_test_files/tidy3_cpp.plist
+index 7394ca5fb..70af16b5e 100644
+--- a/tools/report-converter/tests/unit/analyzers/tidy_yaml_output_test_files/tidy3_cpp.plist
++++ b/tools/report-converter/tests/unit/analyzers/tidy_yaml_output_test_files/tidy3_cpp.plist
+@@ -11,6 +11,32 @@
+ 			<string>modernize-use-nullptr</string>
+ 			<key>description</key>
+ 			<string>use nullptr</string>
++			<key>fixits</key>
++			<array>
++				<dict>
++					<key>insert_string</key>
++					<string>nullptr</string>
++					<key>remove_range</key>
++					<array>
++						<dict>
++							<key>col</key>
++							<integer>12</integer>
++							<key>file</key>
++							<integer>0</integer>
++							<key>line</key>
++							<integer>4</integer>
++						</dict>
++						<dict>
++							<key>col</key>
++							<integer>12</integer>
++							<key>file</key>
++							<integer>0</integer>
++							<key>line</key>
++							<integer>4</integer>
++						</dict>
++					</array>
++				</dict>
++			</array>
+ 			<key>issue_hash_content_of_line_in_context</key>
+ 			<string>881bd0b5111814b3eaab59f4229eccba</string>
+ 			<key>location</key>
+@@ -22,22 +48,6 @@
+ 				<key>line</key>
+ 				<integer>4</integer>
+ 			</dict>
+-			<key>notes</key>
+-			<array>
+-				<dict>
+-					<key>location</key>
+-					<dict>
+-						<key>col</key>
+-						<integer>12</integer>
+-						<key>file</key>
+-						<integer>0</integer>
+-						<key>line</key>
+-						<integer>4</integer>
+-					</dict>
+-					<key>message</key>
+-					<string>nullptr (fixit)</string>
+-				</dict>
+-			</array>
+ 			<key>path</key>
+ 			<array>
+ 				<dict>
+diff --git a/tools/report-converter/tests/unit/analyzers/tidy_yaml_output_test_files/tidy7.plist b/tools/report-converter/tests/unit/analyzers/tidy_yaml_output_test_files/tidy7.plist
+index 9ea8d0002..0caa35800 100644
+--- a/tools/report-converter/tests/unit/analyzers/tidy_yaml_output_test_files/tidy7.plist
++++ b/tools/report-converter/tests/unit/analyzers/tidy_yaml_output_test_files/tidy7.plist
+@@ -11,6 +11,32 @@
+ 			<string>modernize-use-nullptr</string>
+ 			<key>description</key>
+ 			<string>use nullptr</string>
++			<key>fixits</key>
++			<array>
++				<dict>
++					<key>insert_string</key>
++					<string>nullptr</string>
++					<key>remove_range</key>
++					<array>
++						<dict>
++							<key>col</key>
++							<integer>20</integer>
++							<key>file</key>
++							<integer>0</integer>
++							<key>line</key>
++							<integer>14</integer>
++						</dict>
++						<dict>
++							<key>col</key>
++							<integer>23</integer>
++							<key>file</key>
++							<integer>0</integer>
++							<key>line</key>
++							<integer>14</integer>
++						</dict>
++					</array>
++				</dict>
++			</array>
+ 			<key>issue_hash_content_of_line_in_context</key>
+ 			<string>eddcf362e7943111bd32bc42374dbdd8</string>
+ 			<key>location</key>
+@@ -22,22 +48,6 @@
+ 				<key>line</key>
+ 				<integer>14</integer>
+ 			</dict>
+-			<key>notes</key>
+-			<array>
+-				<dict>
+-					<key>location</key>
+-					<dict>
+-						<key>col</key>
+-						<integer>20</integer>
+-						<key>file</key>
+-						<integer>0</integer>
+-						<key>line</key>
+-						<integer>14</integer>
+-					</dict>
+-					<key>message</key>
+-					<string>nullptr (fixit)</string>
+-				</dict>
+-			</array>
+ 			<key>path</key>
+ 			<array>
+ 				<dict>
+@@ -173,6 +183,32 @@
+ 			<string>clang-diagnostic-error</string>
+ 			<key>description</key>
+ 			<string>expected ';' at end of declaration</string>
++			<key>fixits</key>
++			<array>
++				<dict>
++					<key>insert_string</key>
++					<string>;</string>
++					<key>remove_range</key>
++					<array>
++						<dict>
++							<key>col</key>
++							<integer>19</integer>
++							<key>file</key>
++							<integer>0</integer>
++							<key>line</key>
++							<integer>30</integer>
++						</dict>
++						<dict>
++							<key>col</key>
++							<integer>18</integer>
++							<key>file</key>
++							<integer>0</integer>
++							<key>line</key>
++							<integer>30</integer>
++						</dict>
++					</array>
++				</dict>
++			</array>
+ 			<key>issue_hash_content_of_line_in_context</key>
+ 			<string>aae82361e0407349e455ca1bd831ff86</string>
+ 			<key>location</key>
+@@ -184,22 +220,6 @@
+ 				<key>line</key>
+ 				<integer>30</integer>
+ 			</dict>
+-			<key>notes</key>
+-			<array>
+-				<dict>
+-					<key>location</key>
+-					<dict>
+-						<key>col</key>
+-						<integer>19</integer>
+-						<key>file</key>
+-						<integer>0</integer>
+-						<key>line</key>
+-						<integer>30</integer>
+-					</dict>
+-					<key>message</key>
+-					<string>; (fixit)</string>
+-				</dict>
+-			</array>
+ 			<key>path</key>
+ 			<array>
+ 				<dict>

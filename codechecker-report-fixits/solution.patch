@@ -1,0 +1,556 @@
+diff --git a/analyzer/codechecker_analyzer/cli/fixit.py b/analyzer/codechecker_analyzer/cli/fixit.py
+index 34fff1b6d..dc0ec7eab 100644
+--- a/analyzer/codechecker_analyzer/cli/fixit.py
++++ b/analyzer/codechecker_analyzer/cli/fixit.py
+@@ -11,6 +11,7 @@ Defines the CodeChecker action for applying fixits.
+ 
+ import argparse
+ import json
++import math
+ import os
+ import re
+ import subprocess
+@@ -18,6 +19,8 @@ import sys
+ import tempfile
+ import yaml
+ 
++from codechecker_report_converter.report import report_file
++from codechecker_report_converter.report.output.plaintext import format_fixit
+ from codechecker_report_converter.util import get_last_mod_time
+ 
+ from codechecker_analyzer import analyzer_context
+@@ -115,6 +118,17 @@ def get_location_by_offset(filename, offset):
+     return None
+ 
+ 
++def make_regex(parts):
++    """
++    Transform a list of strings to a regex which matches any of the
++    complete strings possibly containing * joker character.
++    """
++    if not parts:
++        return re.compile('.*')
++    parts = map(lambda part: re.escape(part).replace(r'\*', '.*'), parts)
++    return re.compile('|'.join(parts) + '$')
++
++
+ def clang_tidy_fixit_filter(content, checker_names, file_paths, reports,
+                             modification_time, interactive):
+     """
+@@ -138,16 +152,6 @@ def clang_tidy_fixit_filter(content, checker_names, file_paths, reports,
+     interactive -- Interactive filtering. If True then user will be asked about
+                    each fixit one by one.
+     """
+-    def make_regex(parts):
+-        """
+-        Transform a list of strings to a regex which matches any of the
+-        complete strings possibly containing * joker character.
+-        """
+-        if not parts:
+-            return re.compile('.*')
+-        parts = map(lambda part: re.escape(part).replace(r'\*', '.*'), parts)
+-        return re.compile('|'.join(parts) + '$')
+-
+     def ask_user(item):
+         """
+         Filter function for interactive filtering based on user input.
+@@ -356,13 +360,148 @@ def apply_fixits(inputs, checker_names, file_paths, interactive, reports):
+               file=sys.stderr)
+ 
+ 
++def get_fixit_offsets(fixit, line_offsets):
++    """
++    Returns the start and end offsets of the given fixit in a file of which
++    the lines start at the given offsets. None returns when the range of the
++    fixit is not in the file.
++    """
++    file_range = fixit.range
++    if not 1 <= file_range.start_line <= file_range.end_line < \
++            len(line_offsets):
++        return None
++
++    start = line_offsets[file_range.start_line - 1] + file_range.start_col - 1
++    end = line_offsets[file_range.end_line - 1] + file_range.end_col - 1
++
++    if not 0 <= start <= end <= line_offsets[-1]:
++        return None
++
++    return start, end
++
++
++def apply_fixits_to_file(file_path, fixits):
++    """
++    Applies the given fixits to the given file. The positions of the fixits
++    refer to the original content of the file. Fixits which overlap or start
++    at the same position are not applied. Returns the list of these
++    conflicting fixits.
++    """
++    with open(file_path, 'rb') as f:
++        lines = f.read().splitlines(keepends=True)
++
++    line_offsets = [0]
++    for line in lines:
++        line_offsets.append(line_offsets[-1] + len(line))
++    content = b''.join(lines)
++
++    edits = []
++    for fixit in fixits:
++        offsets = get_fixit_offsets(fixit, line_offsets)
++        if offsets is None:
++            LOG.warning("Fixit out of the range of %s: %s", file_path, fixit)
++            continue
++        edits.append((offsets[0], offsets[1], fixit))
++
++    conflicting = set()
++    for i, (start1, end1, _) in enumerate(edits):
++        for j in range(i + 1, len(edits)):
++            start2, end2, _ = edits[j]
++            if start1 == start2 or (start1 < end2 and start2 < end1):
++                conflicting.update((i, j))
++
++    for i, (start, end, fixit) in sorted(
++            enumerate(edits), key=lambda edit: edit[1][0], reverse=True):
++        if i in conflicting:
++            continue
++        content = content[:start] + fixit.replacement.encode('utf-8') + \
++            content[end:]
++
++    with open(file_path, 'wb') as f:
++        f.write(content)
++
++    return [edits[i][2] for i in sorted(conflicting)]
++
++
++def apply_plist_fixits(inputs, checker_names, file_paths):
++    """
++    This function applies the fixits of the reports in the analyzer result
++    files (.plist) of the given report directories. The same fixit is applied
++    only once even if it belongs to multiple reports. Source files which were
++    modified after an analyzer result file containing one of their fixits are
++    skipped.
++    """
++    checker_names = make_regex(checker_names)
++    file_paths = make_regex(file_paths)
++
++    file_fixits = {}
++    file_result_mtimes = {}
++    for i in inputs:
++        if not os.path.isdir(i):
++            continue
++
++        for result_file in sorted(os.listdir(i)):
++            if not result_file.endswith('.plist'):
++                continue
++
++            result_file = os.path.join(i, result_file)
++            result_mtime = get_last_mod_time(result_file)
++
++            for report in report_file.get_reports(result_file):
++                if not checker_names.match(report.checker_name):
++                    continue
++
++                for fixit in report.all_fixits:
++                    path = fixit.file.original_path
++                    if not file_paths.match(path):
++                        continue
++
++                    file_fixits.setdefault(path, {})[fixit] = None
++                    file_result_mtimes[path] = min(
++                        result_mtime, file_result_mtimes.get(path, math.inf))
++
++    updated_files = set()
++    not_existing_files = set()
++    modified_files = set()
++    conflicting_fixits = []
++
++    for path, fixits in file_fixits.items():
++        if not os.path.isfile(path):
++            not_existing_files.add(path)
++            continue
++
++        if get_last_mod_time(path) > file_result_mtimes[path]:
++            modified_files.add(path)
++            continue
++
++        conflicting_fixits.extend(apply_fixits_to_file(path, list(fixits)))
++        updated_files.add(path)
++
++    if updated_files:
++        print("Updated files:\n{}".format(
++            '\n'.join(sorted(updated_files))),
++            file=sys.stderr)
++    if not_existing_files:
++        print("Not existing files:\n{}".format(
++            '\n'.join(sorted(not_existing_files))),
++            file=sys.stderr)
++    if modified_files:
++        print("Skipped files due to modification since last analysis:\n{}"
++              .format('\n'.join(sorted(modified_files))),
++              file=sys.stderr)
++    if conflicting_fixits:
++        print("Skipped conflicting fixits:\n{}".format(
++            '\n'.join(format_fixit(fixit) for fixit in conflicting_fixits)),
++            file=sys.stderr)
++
++
+ def main(args):
+     """
+     Entry point for the command handling automatic fixes.
+ 
+-    TODO: Currently clang-tidy is the only tool which supports the dumping of
+-    fixit replacements. In this script we assume that the replacement dump
+-    .yaml files are in the format so clang-apply-replacement Clang tool can
++    The fixits of the reports in the analyzer result files are applied
++    directly. Besides these, clang-tidy can dump fixit replacements to .yaml
++    files which are in the format so clang-apply-replacement Clang tool can
+     consume them.
+     """
+ 
+@@ -370,10 +509,6 @@ def main(args):
+ 
+     context = analyzer_context.get_context()
+ 
+-    if not context.replacer_binary:
+-        LOG.error("clang-apply-replacements tool is not found")
+-        return
+-
+     if not sys.stdin.isatty() and args.interactive:
+         LOG.error("Interactive mode can't be used in case of JSON data "
+                   "arriving from standard input.")
+@@ -396,7 +531,15 @@ def main(args):
+     if reports is not None and 'version' in reports:
+         reports = reports['reports']
+ 
++    if 'apply' in args and not args.interactive:
++        apply_plist_fixits(args.input, args.checker_name, args.file)
++
+     if 'apply' in args or args.interactive:
++        if not context.replacer_binary:
++            LOG.info("clang-apply-replacements tool is not found, fixits "
++                     "of clang-tidy .yaml files are not applied")
++            return
++
+         apply_fixits(args.input, args.checker_name, args.file,
+                      args.interactive, reports)
+     else:
+diff --git a/tools/report-converter/codechecker_report_converter/analyzers/clang_tidy_yaml/parser.py b/tools/report-converter/codechecker_report_converter/analyzers/clang_tidy_yaml/parser.py
+index 8b5fd4326..16652f8f2 100644
+--- a/tools/report-converter/codechecker_report_converter/analyzers/clang_tidy_yaml/parser.py
++++ b/tools/report-converter/codechecker_report_converter/analyzers/clang_tidy_yaml/parser.py
+@@ -11,8 +11,8 @@ import yaml
+ import logging
+ from typing import Iterator
+ 
+-from codechecker_report_converter.report import BugPathEvent, \
+-    get_or_create_file, Report
++from codechecker_report_converter.report import BugPathEvent, FixIt, \
++    get_or_create_file, Range, Report
+ 
+ from ..parser import BaseParser
+ 
+@@ -76,14 +76,16 @@ class Parser(BaseParser):
+             replacement_path = os.path.abspath(replacement['FilePath'])
+             replacement_file_obj = get_or_create_file(replacement_path,
+                                                       self._file_cache)
+-            fixit_line, fixit_col = get_location_by_offset(
+-                replacement_path, replacement['Offset'])
+-            report.notes.append(
+-                BugPathEvent(
+-                    f"{replacement['ReplacementText']} (fixit)",
++            offset = int(replacement['Offset'])
++            start_line, start_col = get_location_by_offset(
++                replacement_path, offset)
++            end_line, end_col = get_location_by_offset(
++                replacement_path, offset + int(replacement['Length']))
++            report.fixits.append(
++                FixIt(
+                     replacement_file_obj,
+-                    fixit_line,
+-                    fixit_col
++                    Range(start_line, start_col, end_line, end_col),
++                    replacement['ReplacementText']
+                 )
+             )
+ 
+diff --git a/tools/report-converter/codechecker_report_converter/report/__init__.py b/tools/report-converter/codechecker_report_converter/report/__init__.py
+index 9bd77905b..547dd5ea7 100644
+--- a/tools/report-converter/codechecker_report_converter/report/__init__.py
++++ b/tools/report-converter/codechecker_report_converter/report/__init__.py
+@@ -180,6 +180,52 @@ class Range:
+         return json.dumps(self.to_json())
+ 
+ 
++class FixIt:
++    """
++    Represents an automatic fix of a report.
++
++    The fix replaces the text of the given range with the replacement text.
++    The end of the range is the position right after the last replaced
++    character, so the start and the end of an insertion are the same.
++    """
++    def __init__(
++        self,
++        file: File,
++        file_range: Range,
++        replacement: str
++    ):
++        self.file = file
++        self.range = file_range
++        self.replacement = replacement
++
++    def to_json(self) -> dict:
++        """ Creates a JSON dictionary. """
++        return {
++            "file": self.file.to_json(),
++            "range": self.range.to_json(),
++            "replacement": self.replacement
++        }
++
++    def __eq__(self, other):
++        if isinstance(other, FixIt):
++            return self.file == other.file and \
++                self.range == other.range and \
++                self.replacement == other.replacement
++
++        raise NotImplementedError(
++            f"Comparison FixIt object with '{type(other)}' is not supported")
++
++    def __hash__(self) -> int:
++        return builtins.hash((
++            self.file,
++            self.range.start_line, self.range.start_col,
++            self.range.end_line, self.range.end_col,
++            self.replacement))
++
++    def __repr__(self):
++        return json.dumps(self.to_json())
++
++
+ class BugPathPosition:
+     def __init__(
+         self,
+@@ -216,7 +262,8 @@ class BugPathEvent(BugPathPosition):
+         file: File,
+         line: int,
+         column: int,
+-        file_range: Range | None = None
++        file_range: Range | None = None,
++        fixits: list[FixIt] | None = None
+     ):
+         super().__init__(file, file_range)
+ 
+@@ -226,6 +273,7 @@ class BugPathEvent(BugPathPosition):
+         self.column = column
+ 
+         self.message = message
++        self.fixits = fixits if fixits is not None else []
+ 
+     def to_json(self) -> dict:
+         """ Creates a JSON dictionary. """
+@@ -320,6 +368,7 @@ class Report:
+         macro_expansions: list[MacroExpansion] | None = None,
+         annotations: dict[str, str] | None = None,
+         static_message: str | None = None,
++        fixits: list[FixIt] | None = None,
+         review_status: SourceReviewStatus | None = SourceReviewStatus()
+     ):
+         """
+@@ -359,6 +408,7 @@ class Report:
+         self.notes = notes if notes is not None else []
+         self.macro_expansions = macro_expansions \
+             if macro_expansions is not None else []
++        self.fixits = fixits if fixits is not None else []
+ 
+         self.review_status = review_status
+ 
+@@ -395,7 +445,8 @@ class Report:
+             self.bug_path_events,
+             self.bug_path_positions,
+             self.notes,
+-            self.macro_expansions
++            self.macro_expansions,
++            self.all_fixits
+         ):
+             event.file.trim(path_prefixes)
+ 
+@@ -411,12 +462,23 @@ class Report:
+             self.bug_path_events,
+             self.bug_path_positions,
+             self.notes,
+-            self.macro_expansions
++            self.macro_expansions,
++            self.all_fixits
+         ):
+             self.__files.add(event.file)
+ 
+         return self.__files
+ 
++    @property
++    def all_fixits(self) -> list[FixIt]:
++        """
++        Returns the fixits of the report followed by the fixits of the bug
++        path events.
++        """
++        return list(itertools.chain(
++            self.fixits,
++            *(event.fixits for event in self.bug_path_events)))
++
+     @property
+     def trimmed_files(self) -> set[str]:
+         """ Returns all referenced trimmed file paths. """
+@@ -509,6 +571,7 @@ class Report:
+                 p.to_json() for p in self.bug_path_positions],
+             "notes": [n.to_json() for n in self.notes],
+             "macro_expansions": [m.to_json() for m in self.macro_expansions],
++            "fixits": [f.to_json() for f in self.all_fixits],
+             "annotations": self.annotations if self.annotations else {}
+         }
+ 
+diff --git a/tools/report-converter/codechecker_report_converter/report/output/plaintext.py b/tools/report-converter/codechecker_report_converter/report/output/plaintext.py
+index 3d17e8e45..d0f3137f9 100644
+--- a/tools/report-converter/codechecker_report_converter/report/output/plaintext.py
++++ b/tools/report-converter/codechecker_report_converter/report/output/plaintext.py
+@@ -7,6 +7,7 @@
+ # -------------------------------------------------------------------------
+ """ Helper and converter functions for plain text format. """
+ 
++import json
+ import logging
+ import math
+ import os
+@@ -14,7 +15,7 @@ import sys
+ 
+ from collections import defaultdict
+ 
+-from codechecker_report_converter.report import BugPathEvent, \
++from codechecker_report_converter.report import BugPathEvent, FixIt, \
+     InvalidFileContentMsg, MacroExpansion, Report
+ 
+ 
+@@ -76,6 +77,15 @@ def format_note(note: BugPathEvent) -> str:
+     return f"{file_name}:{note.line}:{note.column}: {note.message}"
+ 
+ 
++def format_fixit(fixit: FixIt) -> str:
++    """ Format fixit. """
++    file_range = fixit.range
++    return f"Fix-it: {fixit.file.path}:" \
++           f"{file_range.start_line}:{file_range.start_col}-" \
++           f"{file_range.end_line}:{file_range.end_col} " \
++           f"{json.dumps(fixit.replacement)}"
++
++
+ def format_macro_expansion(macro: MacroExpansion) -> str:
+     """ Format macro expansions. """
+     file_name = os.path.basename(macro.file.path)
+@@ -182,6 +192,9 @@ def convert(
+ 
+             output.write("\n")
+ 
++            for fixit in report.all_fixits:
++                output.write(f"{format_fixit(fixit)}\n")
++
+             if print_steps:
+                 print_details(report)
+ 
+diff --git a/tools/report-converter/codechecker_report_converter/report/parser/plist.py b/tools/report-converter/codechecker_report_converter/report/parser/plist.py
+index 5ec418d63..523a46554 100644
+--- a/tools/report-converter/codechecker_report_converter/report/parser/plist.py
++++ b/tools/report-converter/codechecker_report_converter/report/parser/plist.py
+@@ -24,7 +24,7 @@ import lxml
+ 
+ from codechecker_report_converter.report import \
+     BugPathEvent, BugPathPosition, \
+-    File, \
++    File, FixIt, \
+     MacroExpansion, \
+     Range, Report, \
+     UnknownChecker, \
+@@ -267,7 +267,8 @@ class Parser(BaseParser):
+             bug_path_positions=self.__get_bug_path_positions(diag, files),
+             notes=self.__get_notes(diag, files),
+             macro_expansions=self.__get_macro_expansions(diag, files),
+-            annotations=report_annotation)
++            annotations=report_annotation,
++            fixits=self.__get_fixits(diag, files))
+ 
+     def __get_analyzer_name(
+         self,
+@@ -317,10 +318,34 @@ class Parser(BaseParser):
+                 column=location['col'],
+                 file_range=Range(
+                     start_loc['line'], start_loc['col'],
+-                    end_loc['line'], end_loc['col'])))
++                    end_loc['line'], end_loc['col']),
++                fixits=self.__get_fixits(item, files)))
+ 
+         return events
+ 
++    def __get_fixits(
++        self,
++        item: PlistItem,
++        files: dict[int, File]
++    ) -> list[FixIt]:
++        """ Get fixits of a diagnostic or a bug path event.
++
++        The end location of a remove range is the last removed character, so
++        an end column one less than the start column means an insertion.
++        """
++        fixits = []
++
++        for fixit in item.get('fixits', []):
++            start_loc, end_loc = fixit['remove_range']
++            fixits.append(FixIt(
++                file=files[start_loc['file']],
++                file_range=Range(
++                    start_loc['line'], start_loc['col'],
++                    end_loc['line'], end_loc['col'] + 1),
++                replacement=fixit.get('insert_string', '')))
++
++        return fixits
++
+     def __get_bug_path_positions(
+         self,
+         diag,
+@@ -515,6 +540,10 @@ class Parser(BaseParser):
+                         self._create_macro_expansion(
+                             macro_expansion, file_index_map))
+ 
++            if report.fixits:
++                diagnostic['fixits'] = self._create_fixits(
++                    report.fixits, file_index_map)
++
+             if report.annotations:
+                 diagnostic["report-annotation"] = {}
+                 for key, value in report.annotations.items():
+@@ -568,6 +597,30 @@ class Parser(BaseParser):
+             data['ranges'] = [self._create_range(
+                 event.range, file_index_map[event.file.original_path])]
+ 
++        if event.fixits:
++            data['fixits'] = self._create_fixits(event.fixits, file_index_map)
++
++        return data
++
++    def _create_fixits(
++        self,
++        fixits: list[FixIt],
++        file_index_map: dict[str, int]
++    ) -> list[dict]:
++        """ Creates fixits in the format of Clang Static Analyzer. """
++        data = []
++        for fixit in fixits:
++            file_idx = file_index_map[fixit.file.original_path]
++            data.append({
++                'remove_range': [
++                    self._create_location(
++                        fixit.range.start_line, fixit.range.start_col,
++                        file_idx),
++                    self._create_location(
++                        fixit.range.end_line, fixit.range.end_col - 1,
++                        file_idx)],
++                'insert_string': fixit.replacement})
++
+         return data
+ 
+     def _create_control_edges(self, edges: list[dict]) -> dict:
