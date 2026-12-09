@@ -9,8 +9,11 @@ Mức độ: HIGH (chặn, phải sửa) / MEDIUM (reviewer có thể bắt, nê
 |---|---|---|---|---|---|---|---|---|
 | R1 | task-generator (Mode A) | 2026-12-10 | v1 | PASS | 0 | 2 | 1 | |
 | R1 | quality-check (rút gọn) | 2026-12-10 | v1 | PARTIAL | 0 | 0 | 3 | |
+| R1 | quality-check (bổ sung: base chạy lại + mutant cache) | 2026-12-10 | v1 (test.patch e24adbd5…) | PASS | 0 | 1 | 0 | |
 | R1 | 3 platform prechecks | 2026-12-10 | v1 (platform v0) | PASS (1 WARN) | 0 | 0 | 2 | |
 | R1 | 4 Scope Gate | 2026-12-10 | v1 (platform v0) | PASS (med, 0/155) | 0 | 0 | 0 | |
+| R1 | 4b local rollout | 2026-12-10 | v1 (platform v0) | FAIL (163K) | 2 | 0 | 1 | |
+| R1 | 2 quality-check bổ sung (base rerun + mutant) | 2026-12-10 | v1 | PARTIAL | 0 | 1 | 1 | |
 
 ## Entries
 
@@ -59,3 +62,37 @@ Mức độ: HIGH (chặn, phải sửa) / MEDIUM (reviewer có thể bắt, nê
 - Findings: không có finding chặn. Nguyên văn: "Pass: no older candidate covers the path-rewriting core, and repository evidence treats -trimpath as pending support rather than a declined or removed capability." Confidence med; hai ứng viên gần nhất (build-info, integer-layout llgo) đều 0/155 dòng trùng.
 - Counts: HIGH 0, MEDIUM 0, LOW 0
 - Next: stage 4b local rollout.
+
+### [R1] quality-check (bổ sung) — v1 — 2026-12-10 05:18
+- Result: PASS (base chạy lại 1 lần; flakiness vẫn chỉ 1 lần)
+- Inputs: test.patch bản cuối (e24adbd5…, có `-skip '^TestBuildDo_DepFingerprintAndVersion$'`), solution.patch (ced95ea1…), image fbd6cab1f65b.
+- Run: `scratchpad/base2.sh` dưới `dlock.sh` (non-root, `--network none`), artifacts `checks/base-rerun-0510/`.
+- Kết quả: base không solution exit=0, 7 package ok, 0 failure trong junit (`base-sol0.xml`); base có solution exit=0, 7 package ok, 0 failure (`base-sol1.xml`). Mutant "solution bỏ dòng `m.common.TrimPath = ...` trong internal/build/collect.go": `TestTrimPathCacheSeparation` vẫn PASS (`mutant-cache.log`).
+- Findings:
+  - [MEDIUM] check 6 (test strength) — mutant bỏ khoá cache `TRIMPATH` vẫn sống: build có/không `-trimpath` vẫn ra đúng đường dẫn, nhiều khả năng vì fingerprint đã chứa build flags (`-trimpath` nằm trong GoBuildFlags) hoặc runtime globals đổi theo chế độ, nên dòng đó trong solution là thừa và test cache chỉ kiểm hành vi chứ không bắt được lỗi chỉ ở field này — evidence: `checks/base-rerun-0510/mutant-cache.log` `--- PASS: TestTrimPathCacheSeparation (54.95s)` — fix: chưa sửa; hoặc bỏ dòng thừa khỏi solution, hoặc chấp nhận (mệnh đề cache vẫn được kiểm bằng hành vi). Chưa xác minh nguyên nhân.
+- Counts: HIGH 0, MEDIUM 1, LOW 0
+- Next: như entry trước (prechecks/Scope Gate đã có file trong `checks/` do người khác chạy; local rollout).
+- Reference result:
+- Agreement:
+
+### [R1] stage 4b Local rollout — v1 (platform v0) — 2026-12-10
+- Result: FAIL
+- Inputs: model `sonnet[1m]` (Claude Code 2.1.340), image `olympus-task-llgo-trimpath:a89e24eee0c9` (fbd6cab1f65b), run `llgo-trimpath/rollouts/20261210-051819/` (`evaluation.md`).
+- Số liệu: sequence length 163.081 (ngưỡng 500.000), cửa sổ [163081], 0 compact, 75 request, 32 phút, $1,88.
+- Findings:
+  - [HIGH] quá ngắn — 33% ngưỡng, dưới 250K — evidence: `summary.txt` "KẾT QUẢ: FAIL"; `analysis.md` SHORT.
+  - [HIGH] agent tìm đủ các điểm phát đường dẫn bằng grep (13 file nguồn, gần khớp solution) rồi dừng sau test end-to-end tự viết — evidence: `workspace.diff`; `analysis.md` STOPPED_EARLY.
+  - [LOW] 28 request ra ngoài bị chặn (WASI SDK, proxy.golang.org); agent bỏ dở `cl` và `cmd/llgo` — evidence: `egress.log`; lời cuối "the `cl` test package failed and I couldn't finish checking `cmd/llgo`".
+- Counts: HIGH 2, MEDIUM 0, LOW 1
+- Next: quay về task-generator, Mode A.
+- Reference result:
+- Agreement:
+
+### [R1] stage 2 quality-check bổ sung (chạy lại base + mutant) — v1 — 2026-12-10
+- Result: PARTIAL
+- Inputs: `checks/base-rerun-0510/` (`base-sol0.xml`, `base-sol1.xml`, `mutant-cache.log`), image `olympus-task-llgo-trimpath:a89e24eee0c9`, `--network none`.
+- Findings:
+  - [LOW] base sau khi thêm `-skip '^TestBuildDo_DepFingerprintAndVersion$'` sạch — evidence: base-sol0 564 testcase / 0 failure; base-sol1 564 / 0.
+  - [MEDIUM] `TestTrimPathCacheSeparation` không bắt được mutant bỏ dòng cache-identity — evidence: `mutant-cache.log` "--- PASS: TestTrimPathCacheSeparation (54.95s)" với solution thiếu thay đổi fingerprint. Test cache yếu; mệnh đề "không dùng lại cache giữa bản trim và không trim" không được test ép.
+- Counts: HIGH 0, MEDIUM 1, LOW 1
+- Next: không áp dụng (task đã FAIL ở 4b, Mode A).
