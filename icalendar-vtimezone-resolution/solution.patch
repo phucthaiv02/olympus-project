@@ -1,0 +1,664 @@
+diff --git a/news/+vtimezone-rfc-5545.bugfix b/news/+vtimezone-rfc-5545.bugfix
+new file mode 100644
+index 00000000..a0749685
+--- /dev/null
++++ b/news/+vtimezone-rfc-5545.bugfix
+@@ -0,0 +1 @@
++A DATE-TIME with a TZID now refers to the instant that :rfc:`5545` defines, with both the zoneinfo and the pytz timezone provider. A local time that occurs twice is its first occurrence, and a local time in a gap uses the UTC offset before the gap (:rfc:`5545#section-3.3.5`). Timezones created from a VTIMEZONE use all onsets of a STANDARD or DAYLIGHT component, from DTSTART, RRULE and RDATE, and compare an RRULE UNTIL in UTC (:rfc:`5545#section-3.6.5`). With zoneinfo, they support the ``fold`` attribute of :pep:`495`. :meth:`Timezone.from_tzinfo <icalendar.cal.timezone.Timezone.from_tzinfo>` writes each onset as the local time before the change. Timezones that pytz creates from a VTIMEZONE can be pickled.
+diff --git a/src/icalendar/cal/timezone.py b/src/icalendar/cal/timezone.py
+index 2c8818a9..4e3737bf 100644
+--- a/src/icalendar/cal/timezone.py
++++ b/src/icalendar/cal/timezone.py
+@@ -3,7 +3,8 @@
+ from __future__ import annotations
+ 
+ from collections import defaultdict
+-from datetime import date, datetime, timedelta, tzinfo
++from datetime import date, datetime, time, timedelta, tzinfo
++from datetime import timezone as dt_timezone
+ 
+ import dateutil.rrule
+ import dateutil.tz
+@@ -19,6 +20,7 @@ from icalendar.cal.examples import get_example
+ from icalendar.prop import vUTCOffset
+ from icalendar.timezone import TZP, tzp
+ from icalendar.timezone.tzid import tzid_from_tzinfo
++from icalendar.timezone.vtimezone import Observance
+ from icalendar.tools import to_datetime
+ 
+ 
+@@ -71,6 +73,65 @@ class Timezone(Component):
+         """
+         return cls.from_ical(get_example("timezones", name))
+ 
++    @staticmethod
++    def _round_offset(offset: timedelta) -> timedelta:
++        """Round a UTC offset to the minute.
++
++        :meta private:
++
++        Offsets need to be rounded to the next minute, we might loose up
++        to 30 seconds accuracy, but it can't be helped (datetime
++        supposedly cannot handle smaller offsets).
++        """
++        seconds = int((offset.seconds + 30) / 60) * 60
++        return timedelta(days=offset.days, seconds=seconds)
++
++    @staticmethod
++    def _onsets(
++        component: TimezoneDaylight | TimezoneStandard, offset_from: timedelta
++    ) -> dateutil.rrule.rruleset:
++        """Return the onsets of a STANDARD or DAYLIGHT component.
++
++        :meta private:
++
++        The onsets are ``DTSTART`` and every instance of the ``RRULE`` and
++        ``RDATE`` properties, see :rfc:`5545#section-3.6.5`.
++        They are local times, so they get ``offset_from`` as their UTC offset.
++        This way, they compare as the UTC instants of the onsets.
++        A ``RRULE`` ``UNTIL`` in UTC is compared to these UTC instants.
++        """
++        local = dt_timezone(offset_from)
++
++        def localize(value: date | datetime) -> datetime:
++            value = to_datetime(value)
++            if value.tzinfo is None:
++                return value.replace(tzinfo=local)
++            return value.astimezone(local)
++
++        start = localize(component.DTSTART)
++        onsets = dateutil.rrule.rruleset(cache=True)
++        onsets.rdate(start)
++        for rrule in component.rrules:
++            parts = [
++                part
++                for part in rrule.to_ical().decode("utf-8").split(";")
++                if not part.upper().startswith("UNTIL=")
++            ]
++            rule = dateutil.rrule.rrulestr(";".join(parts), dtstart=start)
++            until = rrule.get("UNTIL")
++            if until:
++                until = until[0] if isinstance(until, list) else until
++                if not isinstance(until, datetime):
++                    # A date includes all onsets of that day.
++                    until = datetime.combine(until, time.max)
++                rule = rule.replace(until=localize(until))
++            onsets.rrule(rule)
++        for rdate, _ in component.rdates:
++            onsets.rdate(localize(rdate))
++        for exdate in component.exdates:
++            onsets.exdate(localize(exdate))
++        return onsets
++
+     @staticmethod
+     def _extract_offsets(component: TimezoneDaylight | TimezoneStandard, tzname: str):
+         """Extract offsets and transition times from a VTIMEZONE component.
+@@ -85,46 +146,24 @@ class Timezone(Component):
+             A tuple containing whether the component represents daylight saving
+             time and its transition information.
+         """
+-        offsetfrom = component.TZOFFSETFROM
+-        offsetto = component.TZOFFSETTO
+-        dtstart = component.DTSTART
+-
+-        # offsets need to be rounded to the next minute, we might loose up
+-        # to 30 seconds accuracy, but it can't be helped (datetime
+-        # supposedly cannot handle smaller offsets)
+-        offsetto_s = int((offsetto.seconds + 30) / 60) * 60
+-        offsetto = timedelta(days=offsetto.days, seconds=offsetto_s)
+-        offsetfrom_s = int((offsetfrom.seconds + 30) / 60) * 60
+-        offsetfrom = timedelta(days=offsetfrom.days, seconds=offsetfrom_s)
+-
+-        # expand recurrences
+-        if "RRULE" in component:
+-            # to be paranoid about correct weekdays
+-            # evaluate the rrule with the current offset
+-            tzi = dateutil.tz.tzoffset("(offsetfrom)", offsetfrom)
+-            rrstart = dtstart.replace(tzinfo=tzi)
+-
+-            rrulestr = component["RRULE"].to_ical().decode("utf-8")
+-            rrule = dateutil.rrule.rrulestr(rrulestr, dtstart=rrstart)
+-            tzp.fix_rrule_until(rrule, component["RRULE"])
+-
+-            # constructing the timezone requires UTC transition times.
+-            # here we construct local times without tzinfo, the offset to UTC
+-            # gets subtracted in to_tz().
+-            transtimes = [dt.replace(tzinfo=None) for dt in rrule]
+-
+-        # or rdates
+-        elif "RDATE" in component:
+-            if not isinstance(component["RDATE"], list):
+-                rdates = [component["RDATE"]]
+-            else:
+-                rdates = component["RDATE"]
+-            transtimes = [dtstart] + [leaf.dt for tree in rdates for leaf in tree.dts]
++        offsetfrom = Timezone._round_offset(component.TZOFFSETFROM)
++        offsetto = Timezone._round_offset(component.TZOFFSETTO)
++        onsets = Timezone._onsets(component, offsetfrom)
++        if all(rule._count or rule._until for rule in onsets._rrule):
++            transtimes = list(onsets)
+         else:
+-            transtimes = [dtstart]
+-
++            # Timezone implementations with a list of transitions do not know
++            # any transition dates after 2038.
++            last = datetime(2038, 12, 31, tzinfo=dt_timezone.utc)
++            transtimes = onsets.between(
++                datetime.min.replace(tzinfo=dt_timezone.utc), last, inc=True
++            )
++        # constructing the timezone requires UTC transition times.
++        # here we construct local times without tzinfo, the offset to UTC
++        # gets subtracted in to_tz().
+         transitions = [
+-            (transtime, offsetfrom, offsetto, tzname) for transtime in set(transtimes)
++            (transtime.replace(tzinfo=None), offsetfrom, offsetto, tzname)
++            for transtime in set(transtimes)
+         ]
+ 
+         if component.name == "STANDARD":
+@@ -133,6 +172,41 @@ class Timezone(Component):
+             is_dst = 1
+         return is_dst, transitions
+ 
++    def get_observances(self) -> list[Observance]:
++        """Return the STANDARD and DAYLIGHT sub-components with their onsets.
++
++        The onsets follow :rfc:`5545#section-3.6.5`.
++        Each onset is the local time before the change, in TZOFFSETFROM.
++
++        Example:
++            .. code-block:: pycon
++
++                >>> from icalendar import Timezone
++                >>> observance = Timezone.example().get_observances()[1]
++                >>> print(observance.offset_from, observance.offset_to)
++                13:00:00 12:00:00
++                >>> print(next(iter(observance.onsets)))
++                2014-01-19 02:00:00+13:00
++        """
++        observances = []
++        for component in self.walk():
++            if component.name not in ("STANDARD", "DAYLIGHT"):
++                continue
++            offset_from = self._round_offset(component.TZOFFSETFROM)
++            tzname = component.get("TZNAME")
++            if isinstance(tzname, list):
++                tzname = tzname[0] if tzname else None
++            observances.append(
++                Observance(
++                    offset_from,
++                    self._round_offset(component.TZOFFSETTO),
++                    None if tzname is None else str(tzname),
++                    component.name == "DAYLIGHT",
++                    self._onsets(component, offset_from),
++                )
++            )
++        return observances
++
+     @staticmethod
+     def _make_unique_tzname(tzname: str, tznames: set[str]) -> str:
+         """Make a unique tzname and add it to ``tznames``.
+@@ -282,6 +356,31 @@ class Timezone(Component):
+         timedelta(seconds=1),
+     ]
+ 
++    @staticmethod
++    def _find_change(
++        timezone: tzinfo, before: datetime, after: datetime, offset: timedelta
++    ) -> datetime:
++        """Return the UTC instant at which the timezone changes to ``offset``.
++
++        :meta private:
++
++        ``before`` is in the previous offset and ``after`` in the new one.
++        """
++        low = before.astimezone(dt_timezone.utc)
++        high = after.astimezone(dt_timezone.utc)
++        if high <= low:
++            low = high - timedelta(days=2)
++        while high - low > timedelta(seconds=1):
++            middle = low + (high - low) / 2
++            middle = middle.replace(microsecond=0)
++            if middle <= low:
++                middle = low + timedelta(seconds=1)
++            if middle.astimezone(timezone).utcoffset() == offset:
++                high = middle
++            else:
++                low = middle
++        return high
++
+     @classmethod
+     def from_tzinfo(
+         cls,
+@@ -332,6 +431,7 @@ class Timezone(Component):
+         )
+         start = first_datetime
+         offset_to = None
++        previous_start = None
+         while start < last_datetime:
+             offset_from = offset_to
+             end = start
+@@ -358,7 +458,14 @@ class Timezone(Component):
+             # if first_key in offsets:
+             #     # remove the first one and claim it changes at that day
+             #     offsets[first_key] = offsets.pop(first_key)
+-            offsets[key].append(start.replace(tzinfo=None))
++            if offset_from is None:
++                onset = start.replace(tzinfo=None)
++            else:
++                # The onset is the local time before the change, see RFC 5545 3.6.5.
++                change = cls._find_change(timezone, previous_start, start, offset_to)
++                onset = (change + offset_from).replace(tzinfo=None)
++            offsets[key].append(onset)
++            previous_start = start
+             start = normalize(end + cls._from_tzinfo_skip_search[-1])
+         tz = cls()
+         tz.add("TZID", tzid)
+diff --git a/src/icalendar/timezone/pytz.py b/src/icalendar/timezone/pytz.py
+index c145f70b..8a73b54a 100644
+--- a/src/icalendar/timezone/pytz.py
++++ b/src/icalendar/timezone/pytz.py
+@@ -32,9 +32,24 @@ class PYTZ(TZProvider):
+         return pytz.utc.localize(dt)
+ 
+     def localize(self, dt: datetime, tz: tzinfo) -> datetime:
+-        """Localize a datetime to a timezone."""
++        """Localize a datetime to a timezone.
++
++        As :rfc:`5545#section-3.3.5` defines, a local time that occurs twice
++        refers to its first occurrence, and a local time that does not occur
++        uses the UTC offset before the gap.
++        """
+         if hasattr(tz, "localize"):
+-            return tz.localize(dt)
++            try:
++                return tz.localize(dt, is_dst=None)
++            except pytz.AmbiguousTimeError:
++                return min(
++                    tz.localize(dt, is_dst=True),
++                    tz.localize(dt, is_dst=False),
++                    key=lambda candidate: candidate.astimezone(pytz.utc),
++                )
++            except pytz.NonExistentTimeError:
++                # pytz takes the offset from before the gap for is_dst=False.
++                return tz.localize(dt, is_dst=False)
+         return normalize_pytz(dt.replace(tzinfo=tz))
+ 
+     def knows_timezone_id(self, tzid: str) -> bool:
+@@ -52,6 +67,13 @@ class PYTZ(TZProvider):
+         """Create a pytz timezone from the given information."""
+         transition_times, transition_info = tz.get_transitions()
+         name = tz.tz_name
++        ical = tz.to_ical()
++
++        def __reduce__(self):  # noqa: N807
++            # pytz can only unpickle the timezones it knows by name.
++            info = (self._utcoffset, self._dst, self._tzname)
++            return (_unpickle_vtimezone, (ical, info))
++
+         cls = type(
+             name,
+             (DstTzInfo,),
+@@ -59,6 +81,7 @@ class PYTZ(TZProvider):
+                 "zone": name,
+                 "_utc_transition_times": transition_times,
+                 "_transition_info": transition_info,
++                "__reduce__": __reduce__,
+             },
+         )
+         return cls()
+@@ -79,4 +102,15 @@ class PYTZ(TZProvider):
+         return False
+ 
+ 
++def _unpickle_vtimezone(ical: bytes, info: tuple) -> tzinfo:
++    """Recreate a pytz timezone that was created from a VTIMEZONE.
++
++    :meta private:
++    """
++    from icalendar.cal.timezone import Timezone
++
++    tz = PYTZ().create_timezone(Timezone.from_ical(ical))
++    return tz._tzinfos.get(info, tz)  # noqa: SLF001
++
++
+ __all__ = ["PYTZ"]
+diff --git a/src/icalendar/timezone/tzid.py b/src/icalendar/timezone/tzid.py
+index bcbda3f1..1a88a8ee 100644
+--- a/src/icalendar/timezone/tzid.py
++++ b/src/icalendar/timezone/tzid.py
+@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
+ from dateutil.tz import tz
+ 
+ from icalendar.timezone import equivalent_timezone_ids_result
++from icalendar.timezone.vtimezone import VTimezoneInfo
+ from icalendar.timezone.windows_to_olson import WINDOWS_TO_OLSON
+ from icalendar.tools import is_date
+ 
+@@ -54,6 +55,8 @@ def tzids_from_tzinfo(tzinfo: tzinfo | None) -> tuple[str]:
+         return _get_equivalent_tzids(tzinfo.zone)  # pytz implementation
+     if hasattr(tzinfo, "key"):
+         return _get_equivalent_tzids(tzinfo.key)  # ZoneInfo implementation
++    if isinstance(tzinfo, VTimezoneInfo):
++        return _get_equivalent_tzids(tzinfo.tzid)
+     if isinstance(tzinfo, tz._tzicalvtz):  # noqa: SLF001
+         return _get_equivalent_tzids(tzinfo._tzid)  # noqa: SLF001
+     if isinstance(tzinfo, tz.tzstr):
+diff --git a/src/icalendar/timezone/vtimezone.py b/src/icalendar/timezone/vtimezone.py
+new file mode 100644
+index 00000000..c42eb531
+--- /dev/null
++++ b/src/icalendar/timezone/vtimezone.py
+@@ -0,0 +1,280 @@
++"""A :class:`datetime.tzinfo` that follows the rules of a VTIMEZONE component.
++
++:rfc:`5545#section-3.6.5` defines a time zone as a set of observances.
++Each observance switches the UTC offset from ``TZOFFSETFROM`` to
++``TZOFFSETTO`` at its onsets: ``DTSTART`` and every instance of its
++``RRULE`` and ``RDATE`` properties.
++
++:rfc:`5545#section-3.3.5` defines which instant a local time refers to:
++
++- A local time that occurs twice refers to the first occurrence.
++- A local time that does not occur is interpreted using the UTC offset
++  before the gap.
++
++This matches :pep:`495` with ``fold=0``.
++``fold=1`` selects the second occurrence and the offset after the gap.
++"""
++
++from __future__ import annotations
++
++import bisect
++import heapq
++import itertools
++from datetime import datetime, timedelta, timezone, tzinfo
++from typing import TYPE_CHECKING, NamedTuple
++
++if TYPE_CHECKING:
++    from collections.abc import Iterator, Sequence
++
++    from dateutil.rrule import rruleset
++
++    from icalendar.cal.timezone import Timezone
++
++#: The UTC instants of a local time lie within this distance of it.
++_SEARCH_WINDOW = timedelta(days=3)
++
++#: Compute transitions this far ahead of the latest instant asked for.
++_EXTEND_BY = timedelta(days=366 * 10)
++
++#: Rules without an end are not followed further.
++_LAST_TRANSITION = datetime(9000, 1, 1)  # noqa: DTZ001
++
++
++class Observance(NamedTuple):
++    """A STANDARD or DAYLIGHT sub-component of a VTIMEZONE.
++
++    ``onsets`` contains timezone-aware datetimes.
++    Each of them is the onset in local time, with the
++    ``offset_from`` as its UTC offset, so it compares as the UTC instant
++    of the onset.
++    """
++
++    offset_from: timedelta
++    offset_to: timedelta
++    name: str | None
++    is_dst: bool
++    onsets: rruleset
++
++
++def _add(dt: datetime, delta: timedelta) -> datetime:
++    """Add a timedelta, staying within the range of datetime."""
++    try:
++        return dt + delta
++    except OverflowError:
++        return datetime.max if delta > timedelta(0) else datetime.min  # noqa: DTZ901
++
++
++class _State(NamedTuple):
++    """The UTC offset, DST offset and name in effect."""
++
++    offset: timedelta
++    dst: timedelta
++    name: str | None
++
++
++def initial_state(observances: Sequence[Observance]) -> _State:
++    """Return the state before the first onset of all observances.
++
++    Before its first onset, the zone is in the state that this onset
++    changes to, as timezones with a list of transitions behave.
++    """
++    firsts = []
++    for index, observance in enumerate(observances):
++        first = next(iter(observance.onsets), None)
++        if first is not None:
++            firsts.append((first, index, observance))
++    observance = min(firsts)[2] if firsts else observances[0]
++    dst = observance.offset_to - observance.offset_from
++    return _State(
++        observance.offset_to,
++        dst if observance.is_dst else timedelta(0),
++        observance.name,
++    )
++
++
++class VTimezoneInfo(tzinfo):
++    """A timezone created from a VTIMEZONE component.
++
++    Use :meth:`icalendar.cal.timezone.Timezone.to_tz` to create it.
++    """
++
++    def __init__(self, tzid: str, observances: Sequence[Observance], ical: bytes):
++        """Create a timezone from its observances.
++
++        Parameters:
++            tzid: The ``TZID`` of the VTIMEZONE.
++            observances: The STANDARD and DAYLIGHT sub-components.
++            ical: The VTIMEZONE serialized, used for pickling.
++        """
++        if not observances:
++            raise ValueError(f"The VTIMEZONE {tzid!r} has no STANDARD or DAYLIGHT.")
++        self.tzid = tzid
++        self._observances = tuple(observances)
++        self._ical = ical
++        self._initial = initial_state(self._observances)
++        # The transitions in UTC, computed up to the horizon when needed.
++        self._times: list[datetime] = []
++        self._observance_at: list[Observance] = []
++        self._states: list[_State] = []
++        self._pending = []
++        for index, observance in enumerate(self._observances):
++            onsets = iter(observance.onsets)
++            self._push(onsets, index, observance)
++        self._horizon = datetime.min  # noqa: DTZ901
++        self._first_standard_offset = self._compute_first_standard_offset()
++
++    @classmethod
++    def from_component(cls, component: Timezone) -> VTimezoneInfo:
++        """Create the timezone from a VTIMEZONE component."""
++        return cls(component.tz_name, component.get_observances(), component.to_ical())
++
++    @classmethod
++    def _from_ical(cls, ical: bytes) -> VTimezoneInfo:
++        """Recreate the timezone from the serialized VTIMEZONE.
++
++        :meta private:
++        """
++        from icalendar.cal.timezone import Timezone
++
++        return cls.from_component(Timezone.from_ical(ical))
++
++    def __reduce__(self):
++        return (self._from_ical, (self._ical,))
++
++    def __repr__(self) -> str:
++        return f"{self.__class__.__name__}({self.tzid!r})"
++
++    def __str__(self) -> str:
++        return self.tzid
++
++    def _push(self, onsets: Iterator[datetime], index: int, observance: Observance):
++        """Queue the next onset of an observance."""
++        for onset in onsets:
++            instant = onset.astimezone(timezone.utc).replace(tzinfo=None)
++            heapq.heappush(self._pending, (instant, index, observance, onsets))
++            return
++
++    def _compute_first_standard_offset(self) -> timedelta | None:
++        firsts = []
++        for observance in self._observances:
++            if observance.is_dst:
++                continue
++            first = next(iter(observance.onsets), None)
++            if first is not None:
++                firsts.append((first, observance.offset_to))
++        return min(firsts)[1] if firsts else None
++
++    def _extend(self, utc: datetime) -> None:
++        """Compute the transitions until after the naive UTC datetime ``utc``."""
++        if utc < self._horizon:
++            return
++        if utc >= _LAST_TRANSITION - _EXTEND_BY:
++            horizon = _LAST_TRANSITION
++        else:
++            horizon = utc + _EXTEND_BY
++        while self._pending and self._pending[0][0] <= horizon:
++            instant, index, observance, onsets = heapq.heappop(self._pending)
++            self._push(onsets, index, observance)
++            if self._times and self._times[-1] == instant:
++                # Two onsets at the same instant: the later sub-component wins.
++                self._times.pop()
++                self._observance_at.pop()
++                self._states.pop()
++            self._times.append(instant)
++            self._observance_at.append(observance)
++            self._states.append(self._state_of(observance, len(self._times) - 1))
++        self._horizon = horizon
++
++    def _state_of(self, observance: Observance, position: int) -> _State:
++        """The state after the transition at ``position``."""
++        if not observance.is_dst:
++            dst = timedelta(0)
++        else:
++            # The DST offset is the difference to the last standard time.
++            standard_offset = None
++            for previous in range(position - 1, -1, -1):
++                if not self._observance_at[previous].is_dst:
++                    standard_offset = self._observance_at[previous].offset_to
++                    break
++            if standard_offset is None:
++                standard_offset = self._first_standard_offset
++            if standard_offset is None:
++                standard_offset = observance.offset_from
++            dst = observance.offset_to - standard_offset
++        return _State(observance.offset_to, dst, observance.name)
++
++    # Computing the state at an instant
++
++    def _state_at_utc(self, utc: datetime) -> _State:
++        """The state in effect at the naive UTC datetime ``utc``."""
++        self._extend(utc)
++        position = bisect.bisect_right(self._times, utc)
++        return self._states[position - 1] if position else self._initial
++
++    def _segments(self, local: datetime) -> list[tuple[datetime, datetime, _State]]:
++        """The UTC intervals with a constant state around a naive local time."""
++        start = _add(local, -_SEARCH_WINDOW)
++        end = _add(local, _SEARCH_WINDOW)
++        self._extend(end)
++        first = bisect.bisect_right(self._times, start)
++        last = bisect.bisect_left(self._times, end)
++        segments = []
++        segment_start = start
++        state = self._states[first - 1] if first else self._initial
++        for position in range(first, last):
++            instant = self._times[position]
++            segments.append((segment_start, instant, state))
++            segment_start = instant
++            state = self._states[position]
++        segments.append((segment_start, end, state))
++        return segments
++
++    def _resolve(self, local: datetime, fold: int) -> _State:
++        """The state for a naive local time, following :pep:`495`."""
++        segments = self._segments(local)
++        matches = [
++            state
++            for start, end, state in segments
++            if start + state.offset <= local < end + state.offset
++        ]
++        if matches:
++            return matches[-1] if fold else matches[0]
++        # The local time is in a gap.
++        for (_, end, before), (start, _, after) in itertools.pairwise(segments):
++            if end + before.offset <= local < start + after.offset:
++                return after if fold else before
++        return self._state_at_utc(local - self._initial.offset)
++
++    # The tzinfo interface
++
++    def _local_state(self, dt: datetime | None) -> _State | None:
++        if dt is None:
++            return None
++        return self._resolve(dt.replace(tzinfo=None), dt.fold)
++
++    def utcoffset(self, dt: datetime | None) -> timedelta | None:
++        state = self._local_state(dt)
++        return None if state is None else state.offset
++
++    def dst(self, dt: datetime | None) -> timedelta | None:
++        state = self._local_state(dt)
++        return None if state is None else state.dst
++
++    def tzname(self, dt: datetime | None) -> str | None:
++        state = self._local_state(dt)
++        return None if state is None else state.name
++
++    def fromutc(self, dt: datetime) -> datetime:
++        if not isinstance(dt, datetime):
++            raise TypeError("fromutc() requires a datetime argument")
++        if dt.tzinfo is not self:
++            raise ValueError("dt.tzinfo is not self")
++        utc = dt.replace(tzinfo=None)
++        state = self._state_at_utc(utc)
++        local = utc + state.offset
++        first = self._resolve(local, 0)
++        fold = 0 if local - first.offset == utc else 1
++        return local.replace(tzinfo=self, fold=fold)
++
++
++__all__ = ["Observance", "VTimezoneInfo", "initial_state"]
+diff --git a/src/icalendar/timezone/zoneinfo.py b/src/icalendar/timezone/zoneinfo.py
+index 4fcdd275..09dc262a 100644
+--- a/src/icalendar/timezone/zoneinfo.py
++++ b/src/icalendar/timezone/zoneinfo.py
+@@ -8,16 +8,15 @@ import functools
+ import threading
+ import zoneinfo
+ from datetime import datetime, tzinfo
+-from io import StringIO
+ from typing import TYPE_CHECKING
+ 
+ from dateutil.rrule import rrule, rruleset
+-from dateutil.tz import tzical
+ from dateutil.tz.tz import _tzicalvtz
+ 
+ from icalendar.tools import is_date, to_datetime
+ 
+ from .provider import TZProvider
++from .vtimezone import VTimezoneInfo
+ 
+ if TYPE_CHECKING:
+     from icalendar import prop
+@@ -117,8 +116,7 @@ class ZONEINFO(TZProvider):
+ 
+         :meta private:
+         """
+-        file = StringIO(tz.to_ical().decode("UTF-8", "replace"))
+-        return tzical(file).get()
++        return VTimezoneInfo.from_component(tz)
+ 
+     def uses_pytz(self) -> bool:
+         """Whether we use pytz."""
