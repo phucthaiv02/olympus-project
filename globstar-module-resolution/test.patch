@@ -1,0 +1,929 @@
+diff --git a/analysis/module_graph_6916f8_test.go b/analysis/module_graph_6916f8_test.go
+new file mode 100644
+index 0000000..e53f79c
+--- /dev/null
++++ b/analysis/module_graph_6916f8_test.go
+@@ -0,0 +1,757 @@
++package analysis
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++// mgFile parses `source` as if it were stored at `path`, using the language
++// that globstar associates with the file extension.
++func mgFile(t *testing.T, path, source string) *ParseResult {
++	t.Helper()
++	lang := LanguageFromFilePath(path)
++	require.NotEqual(t, LangUnknown, lang, path)
++	parsed, err := Parse(path, []byte(source), lang, lang.Grammar())
++	require.NoError(t, err)
++	return parsed
++}
++
++// mgProject parses every file of a project (path -> source) and builds the
++// module graph of all of them.
++func mgProject(t *testing.T, sources map[string]string) (*ModuleGraph, map[string]*ParseResult) {
++	t.Helper()
++	files := make(map[string]*ParseResult)
++	var all []*ParseResult
++	for path, source := range sources {
++		f := mgFile(t, path, source)
++		files[path] = f
++		all = append(all, f)
++	}
++	g := BuildModuleGraph(all)
++	require.NotNil(t, g)
++	return g, files
++}
++
++// mgVar returns the module-level variable `name` of a file.
++func mgVar(t *testing.T, file *ParseResult, name string) *Variable {
++	t.Helper()
++	require.NotNil(t, file.ScopeTree)
++	scope := file.ScopeTree.GetScope(file.Ast)
++	require.NotNil(t, scope)
++	v, ok := scope.Variables[name]
++	require.True(t, ok, "no module-level variable %q in %s", name, file.FilePath)
++	require.NotNil(t, v)
++	return v
++}
++
++func mgAssertDecl(t *testing.T, gotFile *ParseResult, gotVar *Variable, wantFile *ParseResult, wantName string) {
++	t.Helper()
++	require.NotNil(t, gotFile, "expected a resolution to %s in %s", wantName, wantFile.FilePath)
++	require.NotNil(t, gotVar, "expected a resolution to %s in %s", wantName, wantFile.FilePath)
++	assert.Same(t, wantFile, gotFile)
++	assert.Same(t, mgVar(t, wantFile, wantName), gotVar)
++}
++
++// mgNone returns a function asserting that a resolution found nothing.
++func mgNone(t *testing.T) func(*ParseResult, *Variable) {
++	return func(gotFile *ParseResult, gotVar *Variable) {
++		t.Helper()
++		assert.Nil(t, gotFile)
++		assert.Nil(t, gotVar)
++	}
++}
++
++func TestModuleGraphResolveModuleExactAndExtensions(t *testing.T) {
++	g, f := mgProject(t, map[string]string{
++		"src/app.js":       "",
++		"src/a.js":         "",
++		"src/util.js":      "",
++		"src/util.ts":      "",
++		"src/view.tsx":     "",
++		"src/view.jsx":     "",
++		"src/legacy.jsx":   "",
++		"src/types.d.ts":   "",
++		"src/data.json.js": "",
++	})
++	app := f["src/app.js"]
++
++	assert.Same(t, f["src/a.js"], g.ResolveModule(app, "./a.js"))
++	assert.Same(t, f["src/a.js"], g.ResolveModule(app, "./a"))
++	// .ts is tried before .tsx, .js and .jsx
++	assert.Same(t, f["src/util.ts"], g.ResolveModule(app, "./util"))
++	// .tsx is tried before .js and .jsx
++	assert.Same(t, f["src/view.tsx"], g.ResolveModule(app, "./view"))
++	assert.Same(t, f["src/legacy.jsx"], g.ResolveModule(app, "./legacy"))
++	// an exact match wins over an extension that is tried later
++	assert.Same(t, f["src/util.js"], g.ResolveModule(app, "./util.js"))
++	assert.Same(t, f["src/types.d.ts"], g.ResolveModule(app, "./types.d"))
++	assert.Same(t, f["src/data.json.js"], g.ResolveModule(app, "./data.json"))
++}
++
++func TestModuleGraphResolveModuleIndexFiles(t *testing.T) {
++	g, f := mgProject(t, map[string]string{
++		"app/main.ts":               "",
++		"app/lib/index.js":          "",
++		"app/lib/index.tsx":         "",
++		"app/widgets/index.jsx":     "",
++		"app/shared.js":             "",
++		"app/shared/index.ts":       "",
++		"app/components/index.ts":   "",
++		"app/components/Button.tsx": "",
++	})
++	main := f["app/main.ts"]
++
++	assert.Same(t, f["app/lib/index.tsx"], g.ResolveModule(main, "./lib"))
++	assert.Same(t, f["app/widgets/index.jsx"], g.ResolveModule(main, "./widgets"))
++	// a file with an extension is tried before the index file of a directory
++	assert.Same(t, f["app/shared.js"], g.ResolveModule(main, "./shared"))
++	assert.Same(t, f["app/components/index.ts"], g.ResolveModule(main, "./components"))
++	assert.Same(t, f["app/components/Button.tsx"], g.ResolveModule(main, "./components/Button"))
++	assert.Same(t, f["app/lib/index.js"], g.ResolveModule(main, "./lib/index.js"))
++}
++
++func TestModuleGraphResolveModuleParentDirectories(t *testing.T) {
++	g, f := mgProject(t, map[string]string{
++		"pkg/a/b/deep.ts":  "",
++		"pkg/a/sibling.js": "",
++		"pkg/root.tsx":     "",
++		"pkg/a/c/index.js": "",
++	})
++	deep := f["pkg/a/b/deep.ts"]
++
++	assert.Same(t, f["pkg/a/sibling.js"], g.ResolveModule(deep, "../sibling"))
++	assert.Same(t, f["pkg/root.tsx"], g.ResolveModule(deep, "../../root"))
++	assert.Same(t, f["pkg/a/c/index.js"], g.ResolveModule(deep, "../c"))
++	assert.Same(t, f["pkg/a/sibling.js"], g.ResolveModule(deep, "./../sibling"))
++	assert.Same(t, f["pkg/root.tsx"], g.ResolveModule(f["pkg/a/sibling.js"], "../root"))
++}
++
++func TestModuleGraphResolveModuleUnresolvable(t *testing.T) {
++	g, f := mgProject(t, map[string]string{
++		"src/app.js":          "",
++		"src/react.js":        "",
++		"src/node_modules.js": "",
++		"src/helpers.py":      "",
++		"src/lib/style.css":   "",
++	})
++	app := f["src/app.js"]
++
++	// bare and absolute specifiers are never resolved
++	assert.Nil(t, g.ResolveModule(app, "react"))
++	assert.Nil(t, g.ResolveModule(app, "node:fs"))
++	assert.Nil(t, g.ResolveModule(app, "@scope/pkg"))
++	assert.Nil(t, g.ResolveModule(app, "/src/react"))
++	assert.Nil(t, g.ResolveModule(app, "src/react"))
++	// missing files
++	assert.Nil(t, g.ResolveModule(app, "./missing"))
++	assert.Nil(t, g.ResolveModule(app, "./lib"))
++	// files that are not JavaScript, JSX, TypeScript or TSX are not modules
++	assert.Nil(t, g.ResolveModule(app, "./helpers"))
++	assert.Nil(t, g.ResolveModule(app, "./helpers.py"))
++	assert.Nil(t, g.ResolveModule(f["src/helpers.py"], "./react"))
++}
++
++func TestModuleGraphResolveModuleAcrossLanguages(t *testing.T) {
++	g, f := mgProject(t, map[string]string{
++		"web/page.tsx":  "",
++		"web/store.ts":  "",
++		"web/legacy.js": "",
++	})
++
++	assert.Same(t, f["web/store.ts"], g.ResolveModule(f["web/legacy.js"], "./store"))
++	assert.Same(t, f["web/legacy.js"], g.ResolveModule(f["web/page.tsx"], "./legacy"))
++	assert.Same(t, f["web/page.tsx"], g.ResolveModule(f["web/store.ts"], "./page"))
++}
++
++func TestModuleGraphLocalNamedExports(t *testing.T) {
++	g, f := mgProject(t, map[string]string{
++		"lib.js": `
++export const k = 1, m = 2
++export let counter = 0
++export var legacy = true
++export function helper() {}
++export class Service {}
++export const { host, port: listenPort } = config
++const hidden = 3
++function internal() {}
++`,
++	})
++	lib := f["lib.js"]
++
++	for _, name := range []string{"k", "m", "counter", "legacy", "helper", "Service", "host"} {
++		file, v := g.ResolveExport(lib, name)
++		mgAssertDecl(t, file, v, lib, name)
++	}
++
++	file, v := g.ResolveExport(lib, "listenPort")
++	mgAssertDecl(t, file, v, lib, "listenPort")
++	_, fn := g.ResolveExport(lib, "helper")
++	assert.Equal(t, VarKindFunction, fn.Kind)
++
++	mgNone(t)(g.ResolveExport(lib, "port"))
++	mgNone(t)(g.ResolveExport(lib, "hidden"))
++	mgNone(t)(g.ResolveExport(lib, "internal"))
++	mgNone(t)(g.ResolveExport(lib, "default"))
++}
++
++func TestModuleGraphExportClauseWithAliases(t *testing.T) {
++	g, f := mgProject(t, map[string]string{
++		"lib.ts": `
++function foo() {}
++const baz = 1
++let qux = 2
++export { foo as bar, baz }
++export { qux as default }
++export { ghost }
++`,
++	})
++	lib := f["lib.ts"]
++
++	file, v := g.ResolveExport(lib, "bar")
++	mgAssertDecl(t, file, v, lib, "foo")
++	file, v = g.ResolveExport(lib, "baz")
++	mgAssertDecl(t, file, v, lib, "baz")
++	file, v = g.ResolveExport(lib, "default")
++	mgAssertDecl(t, file, v, lib, "qux")
++
++	// the local name of an aliased export is not exported
++	mgNone(t)(g.ResolveExport(lib, "foo"))
++	mgNone(t)(g.ResolveExport(lib, "qux"))
++	// exporting a name the module does not declare
++	mgNone(t)(g.ResolveExport(lib, "ghost"))
++}
++
++func TestModuleGraphStringExportNames(t *testing.T) {
++	g, f := mgProject(t, map[string]string{
++		"lib.js": `
++const value = 42
++export { value as "the answer", value as 'single' }
++`,
++		"reexport.js": `export { "the answer" as answer, 'single' as "also single" } from './lib'`,
++		"main.js": `
++import { "the answer" as answer, single } from './lib'
++import { "also single" as again } from './reexport'
++`,
++	})
++	lib, main := f["lib.js"], f["main.js"]
++
++	file, v := g.ResolveExport(lib, "the answer")
++	mgAssertDecl(t, file, v, lib, "value")
++	file, v = g.ResolveExport(f["reexport.js"], "answer")
++	mgAssertDecl(t, file, v, lib, "value")
++
++	file, v = g.ResolveImport(main, mgVar(t, main, "answer"))
++	mgAssertDecl(t, file, v, lib, "value")
++	file, v = g.ResolveImport(main, mgVar(t, main, "single"))
++	mgAssertDecl(t, file, v, lib, "value")
++	file, v = g.ResolveImport(main, mgVar(t, main, "again"))
++	mgAssertDecl(t, file, v, lib, "value")
++}
++
++func TestModuleGraphDefaultExportOfNamedDeclaration(t *testing.T) {
++	g, f := mgProject(t, map[string]string{
++		"fn.js":    "export default function render() {}\n",
++		"cls.ts":   "export default class Store {}\n",
++		"ident.js": "const config = {}\nexport default config\n",
++	})
++
++	file, v := g.ResolveExport(f["fn.js"], "default")
++	mgAssertDecl(t, file, v, f["fn.js"], "render")
++	assert.Equal(t, VarKindFunction, v.Kind)
++
++	file, v = g.ResolveExport(f["cls.ts"], "default")
++	mgAssertDecl(t, file, v, f["cls.ts"], "Store")
++	assert.Equal(t, VarKindClass, v.Kind)
++
++	file, v = g.ResolveExport(f["ident.js"], "default")
++	mgAssertDecl(t, file, v, f["ident.js"], "config")
++
++	// a default-exported declaration is not also exported under its own name
++	mgNone(t)(g.ResolveExport(f["fn.js"], "render"))
++	mgNone(t)(g.ResolveExport(f["cls.ts"], "Store"))
++	mgNone(t)(g.ResolveExport(f["ident.js"], "config"))
++}
++
++func TestModuleGraphAnonymousDefaultExports(t *testing.T) {
++	g, f := mgProject(t, map[string]string{
++		"fn.js":    "export default function () {}\n",
++		"arrow.ts": "export default (a, b) => a + b\n",
++		"cls.js":   "export default class {}\n",
++		"expr.ts":  "const a = 1\nexport default a + 2\n",
++		"obj.js":   "export default { a: 1 }\n",
++	})
++
++	cases := []struct {
++		path string
++		kind VarKind
++	}{
++		{"fn.js", VarKindFunction},
++		{"arrow.ts", VarKindFunction},
++		{"cls.js", VarKindClass},
++		{"expr.ts", VarKindVariable},
++		{"obj.js", VarKindVariable},
++	}
++
++	for _, c := range cases {
++		file, v := g.ResolveExport(f[c.path], "default")
++		require.NotNil(t, v, c.path)
++		assert.Same(t, f[c.path], file, c.path)
++		assert.Equal(t, "default", v.Name, c.path)
++		assert.Equal(t, c.kind, v.Kind, c.path)
++		require.NotNil(t, v.DeclNode, c.path)
++
++		// the declaration node is the exported expression itself
++		stmt := f[c.path].Ast.NamedChild(int(f[c.path].Ast.NamedChildCount()) - 1)
++		require.Equal(t, "export_statement", stmt.Type())
++		assert.Equal(t, stmt.ChildByFieldName("value"), v.DeclNode, c.path)
++
++		// the same variable is returned every time
++		_, again := g.ResolveExport(f[c.path], "default")
++		assert.Same(t, v, again, c.path)
++	}
++}
++
++func TestModuleGraphNamedReexportChain(t *testing.T) {
++	g, f := mgProject(t, map[string]string{
++		"src/core/impl.ts": "export function run() {}\nexport const VERSION = '1'\n",
++		"src/core/index.ts": `
++export { run as start, VERSION } from './impl'
++export { start as begin } from './index'
++`,
++		"src/api.js": "export { begin as launch, VERSION as version } from './core'\n",
++	})
++	impl := f["src/core/impl.ts"]
++
++	file, v := g.ResolveExport(f["src/core/index.ts"], "start")
++	mgAssertDecl(t, file, v, impl, "run")
++	file, v = g.ResolveExport(f["src/core/index.ts"], "begin")
++	mgAssertDecl(t, file, v, impl, "run")
++	file, v = g.ResolveExport(f["src/api.js"], "launch")
++	mgAssertDecl(t, file, v, impl, "run")
++	file, v = g.ResolveExport(f["src/api.js"], "version")
++	mgAssertDecl(t, file, v, impl, "VERSION")
++
++	// names that are only re-exported under another name
++	mgNone(t)(g.ResolveExport(f["src/core/index.ts"], "run"))
++	mgNone(t)(g.ResolveExport(f["src/api.js"], "begin"))
++}
++
++func TestModuleGraphReexportOfDefault(t *testing.T) {
++	g, f := mgProject(t, map[string]string{
++		"button.tsx": "export default function Button() {}\n",
++		"index.ts": `
++export { default } from './button'
++export { default as Button } from './button'
++`,
++		"named.js": "export { Button as default } from './index'\n",
++	})
++	button := f["button.tsx"]
++
++	file, v := g.ResolveExport(f["index.ts"], "default")
++	mgAssertDecl(t, file, v, button, "Button")
++	file, v = g.ResolveExport(f["index.ts"], "Button")
++	mgAssertDecl(t, file, v, button, "Button")
++	file, v = g.ResolveExport(f["named.js"], "default")
++	mgAssertDecl(t, file, v, button, "Button")
++}
++
++func TestModuleGraphStarExports(t *testing.T) {
++	g, f := mgProject(t, map[string]string{
++		"math.js":  "export const add = 1\nexport default function mul() {}\n",
++		"str.ts":   "export function upper() {}\n",
++		"index.js": "export * from './math'\nexport * from './str'\n",
++		"top.ts":   "export * from './index'\n",
++	})
++
++	file, v := g.ResolveExport(f["index.js"], "add")
++	mgAssertDecl(t, file, v, f["math.js"], "add")
++	file, v = g.ResolveExport(f["index.js"], "upper")
++	mgAssertDecl(t, file, v, f["str.ts"], "upper")
++	file, v = g.ResolveExport(f["top.ts"], "upper")
++	mgAssertDecl(t, file, v, f["str.ts"], "upper")
++
++	// `export *` never re-exports a default export
++	mgNone(t)(g.ResolveExport(f["index.js"], "default"))
++	mgNone(t)(g.ResolveExport(f["top.ts"], "default"))
++	mgNone(t)(g.ResolveExport(f["index.js"], "mul"))
++	mgNone(t)(g.ResolveExport(f["index.js"], "missing"))
++}
++
++func TestModuleGraphNamespaceReexport(t *testing.T) {
++	g, f := mgProject(t, map[string]string{
++		"utils.ts": "export const id = 1\n",
++		"index.ts": "export * as utils from './utils'\nexport * as gone from './gone'\n",
++		"star.js":  "export * from './index'\n",
++	})
++
++	file, v := g.ResolveExport(f["index.ts"], "utils")
++	assert.Same(t, f["utils.ts"], file)
++	assert.Nil(t, v)
++
++	// a namespace re-export is a named export, so `export *` forwards it
++	file, v = g.ResolveExport(f["star.js"], "utils")
++	assert.Same(t, f["utils.ts"], file)
++	assert.Nil(t, v)
++
++	mgNone(t)(g.ResolveExport(f["index.ts"], "gone"))
++	mgNone(t)(g.ResolveExport(f["index.ts"], "id"))
++}
++
++func TestModuleGraphLocalExportsShadowStarExports(t *testing.T) {
++	g, f := mgProject(t, map[string]string{
++		"a.js": "export const shared = 'a'\nexport const onlyA = 1\n",
++		"b.js": "export const shared = 'b'\n",
++		"index.js": `
++export * from './a'
++export * from './b'
++export const shared = 'index'
++`,
++		"named.js": `
++export * from './a'
++export { shared } from './b'
++`,
++	})
++
++	file, v := g.ResolveExport(f["index.js"], "shared")
++	mgAssertDecl(t, file, v, f["index.js"], "shared")
++	file, v = g.ResolveExport(f["named.js"], "shared")
++	mgAssertDecl(t, file, v, f["b.js"], "shared")
++	file, v = g.ResolveExport(f["index.js"], "onlyA")
++	mgAssertDecl(t, file, v, f["a.js"], "onlyA")
++}
++
++func TestModuleGraphAmbiguousStarExports(t *testing.T) {
++	g, f := mgProject(t, map[string]string{
++		"a.js":     "export const dup = 'a'\nexport const fromA = 1\n",
++		"b.ts":     "export function dup() {}\nexport const fromB = 1\n",
++		"index.js": "export * from './a'\nexport * from './b'\n",
++		"main.js":  "import { dup, fromB } from './index'\n",
++	})
++
++	mgNone(t)(g.ResolveExport(f["index.js"], "dup"))
++	mgNone(t)(g.ResolveImport(f["main.js"], mgVar(t, f["main.js"], "dup")))
++
++	// other names of the same star exports still resolve
++	file, v := g.ResolveExport(f["index.js"], "fromA")
++	mgAssertDecl(t, file, v, f["a.js"], "fromA")
++	file, v = g.ResolveImport(f["main.js"], mgVar(t, f["main.js"], "fromB"))
++	mgAssertDecl(t, file, v, f["b.ts"], "fromB")
++}
++
++func TestModuleGraphSameBindingThroughSeveralStarExports(t *testing.T) {
++	g, f := mgProject(t, map[string]string{
++		"base.ts":  "export const token = 1\n",
++		"left.ts":  "export * from './base'\n",
++		"right.ts": "export { token } from './base'\n",
++		"alias.ts": "import { token } from './base'\nexport { token }\n",
++		"index.ts": "export * from './left'\nexport * from './right'\nexport * from './alias'\n",
++	})
++
++	file, v := g.ResolveExport(f["index.ts"], "token")
++	mgAssertDecl(t, file, v, f["base.ts"], "token")
++}
++
++func TestModuleGraphCircularReexports(t *testing.T) {
++	g, f := mgProject(t, map[string]string{
++		"a.js":    "export { x } from './b'\nexport * from './b'\nexport const own = 1\n",
++		"b.js":    "export { x } from './a'\nexport * from './a'\nexport const other = 2\n",
++		"self.ts": "export { loop } from './self'\n",
++		"c.js":    "export { y as z } from './d'\n",
++		"d.js":    "export { z as y } from './c'\n",
++	})
++
++	mgNone(t)(g.ResolveExport(f["a.js"], "x"))
++	mgNone(t)(g.ResolveExport(f["self.ts"], "loop"))
++	mgNone(t)(g.ResolveExport(f["c.js"], "z"))
++	mgNone(t)(g.ResolveExport(f["a.js"], "nothing"))
++
++	// star exports that loop back still find the names declared on the way
++	file, v := g.ResolveExport(f["a.js"], "other")
++	mgAssertDecl(t, file, v, f["b.js"], "other")
++	file, v = g.ResolveExport(f["b.js"], "own")
++	mgAssertDecl(t, file, v, f["a.js"], "own")
++}
++
++func TestModuleGraphUnresolvableReexportSources(t *testing.T) {
++	g, f := mgProject(t, map[string]string{
++		"real.js": "export const ok = 1\n",
++		"index.js": `
++export { useState } from 'react'
++export { gone } from './missing'
++export * from 'lodash'
++export * from './nowhere'
++export * from './real'
++`,
++	})
++
++	mgNone(t)(g.ResolveExport(f["index.js"], "useState"))
++	mgNone(t)(g.ResolveExport(f["index.js"], "gone"))
++
++	// unresolvable star sources contribute nothing but do not hide others
++	file, v := g.ResolveExport(f["index.js"], "ok")
++	mgAssertDecl(t, file, v, f["real.js"], "ok")
++}
++
++func TestModuleGraphExportOfImportedBinding(t *testing.T) {
++	g, f := mgProject(t, map[string]string{
++		"impl.ts": "export const engine = 1\nexport default function boot() {}\n",
++		"facade.ts": `
++import { engine as e } from './impl'
++import boot from './impl'
++import * as everything from './impl'
++import { thing } from './missing'
++export { e as engine, everything, thing }
++export default boot
++`,
++		"main.tsx": `
++import start, { engine, everything as all, thing } from './facade'
++`,
++	})
++	impl, facade, main := f["impl.ts"], f["facade.ts"], f["main.tsx"]
++
++	file, v := g.ResolveExport(facade, "engine")
++	mgAssertDecl(t, file, v, impl, "engine")
++	file, v = g.ResolveExport(facade, "default")
++	mgAssertDecl(t, file, v, impl, "boot")
++	file, v = g.ResolveExport(facade, "everything")
++	assert.Same(t, impl, file)
++	assert.Nil(t, v)
++	mgNone(t)(g.ResolveExport(facade, "thing"))
++
++	file, v = g.ResolveImport(main, mgVar(t, main, "start"))
++	mgAssertDecl(t, file, v, impl, "boot")
++	file, v = g.ResolveImport(main, mgVar(t, main, "engine"))
++	mgAssertDecl(t, file, v, impl, "engine")
++	file, v = g.ResolveImport(main, mgVar(t, main, "all"))
++	assert.Same(t, impl, file)
++	assert.Nil(t, v)
++	mgNone(t)(g.ResolveImport(main, mgVar(t, main, "thing")))
++}
++
++func TestModuleGraphResolveImportForms(t *testing.T) {
++	g, f := mgProject(t, map[string]string{
++		"src/lib.ts": `
++export default class Client {}
++export function connect() {}
++export const timeout = 30
++`,
++		"src/app.js": `
++import Client from './lib'
++import { connect, timeout as limit } from './lib'
++import { default as Same } from './lib'
++import * as lib from './lib'
++import Again, * as ns from './lib'
++import Other, { nope } from './lib'
++Client(); connect(); limit; Same; lib.connect(); Again; ns.timeout; Other; nope
++`,
++	})
++	lib, app := f["src/lib.ts"], f["src/app.js"]
++
++	file, v := g.ResolveImport(app, mgVar(t, app, "Client"))
++	mgAssertDecl(t, file, v, lib, "Client")
++	file, v = g.ResolveImport(app, mgVar(t, app, "connect"))
++	mgAssertDecl(t, file, v, lib, "connect")
++	file, v = g.ResolveImport(app, mgVar(t, app, "limit"))
++	mgAssertDecl(t, file, v, lib, "timeout")
++	file, v = g.ResolveImport(app, mgVar(t, app, "Same"))
++	mgAssertDecl(t, file, v, lib, "Client")
++	file, v = g.ResolveImport(app, mgVar(t, app, "Again"))
++	mgAssertDecl(t, file, v, lib, "Client")
++
++	for _, name := range []string{"lib", "ns"} {
++		file, v = g.ResolveImport(app, mgVar(t, app, name))
++		assert.Same(t, lib, file, name)
++		assert.Nil(t, v, name)
++	}
++
++	mgNone(t)(g.ResolveImport(app, mgVar(t, app, "nope")))
++	file, v = g.ResolveImport(app, mgVar(t, app, "Other"))
++	mgAssertDecl(t, file, v, lib, "Client")
++}
++
++func TestModuleGraphNamespaceImportIsDeclared(t *testing.T) {
++	app := mgFile(t, "app.js", `
++import * as ns from './lib'
++import d, * as both from './lib'
++ns.run()
++`)
++	ns := mgVar(t, app, "ns")
++	assert.Equal(t, VarKindImport, ns.Kind)
++	assert.Equal(t, "ns", ns.Name)
++	assert.Len(t, ns.Refs, 1)
++
++	both := mgVar(t, app, "both")
++	assert.Equal(t, VarKindImport, both.Kind)
++	assert.Empty(t, both.Refs)
++	assert.Equal(t, VarKindImport, mgVar(t, app, "d").Kind)
++}
++
++func TestModuleGraphResolveImportUnresolvable(t *testing.T) {
++	g, f := mgProject(t, map[string]string{
++		"lib.js": "export const a = 1\n",
++		"app.js": `
++import React, { useState } from 'react'
++import * as fs from 'node:fs'
++import { a } from './lib'
++import { b } from './lib'
++import gone from './gone'
++const local = 1
++function fn(param) {}
++`,
++		"other.js": "import { a } from './lib'\n",
++	})
++	app := f["app.js"]
++
++	for _, name := range []string{"React", "useState", "fs", "b", "gone"} {
++		mgNone(t)(g.ResolveImport(app, mgVar(t, app, name)))
++	}
++
++	// variables that are not import bindings of the given file
++	mgNone(t)(g.ResolveImport(app, mgVar(t, app, "local")))
++	mgNone(t)(g.ResolveImport(app, mgVar(t, app, "fn")))
++	mgNone(t)(g.ResolveImport(app, mgVar(t, f["other.js"], "a")))
++	mgNone(t)(g.ResolveImport(app, nil))
++
++	file, v := g.ResolveImport(app, mgVar(t, app, "a"))
++	mgAssertDecl(t, file, v, f["lib.js"], "a")
++	file, v = g.ResolveImport(f["other.js"], mgVar(t, f["other.js"], "a"))
++	mgAssertDecl(t, file, v, f["lib.js"], "a")
++}
++
++func TestModuleGraphFilesOutsideTheGraph(t *testing.T) {
++	g, f := mgProject(t, map[string]string{
++		"lib.js": "export const a = 1\n",
++		"app.js": "import { a } from './lib'\n",
++	})
++	outside := mgFile(t, "app.js", "import { a } from './lib'\n")
++
++	assert.Nil(t, g.ResolveModule(outside, "./lib"))
++	mgNone(t)(g.ResolveExport(outside, "a"))
++	mgNone(t)(g.ResolveImport(outside, mgVar(t, outside, "a")))
++
++	empty := BuildModuleGraph(nil)
++	require.NotNil(t, empty)
++	assert.Nil(t, empty.ResolveModule(f["app.js"], "./lib"))
++	mgNone(t)(empty.ResolveExport(f["lib.js"], "a"))
++}
++
++func TestModuleGraphPassModules(t *testing.T) {
++	dir := t.TempDir()
++	write := func(rel, content string) {
++		path := filepath.Join(dir, filepath.FromSlash(rel))
++		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
++		require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
++	}
++	write("web/app.js", "import { helper } from './util'\nimport Card from './ui'\nhelper(); Card()\n")
++	write("web/util.ts", "export function helper() {}\n")
++	write("web/ui/index.tsx", "export default function Card() {}\n")
++	write("web/script.py", "import os\n")
++
++	type seen struct {
++		file     string
++		modules  *ModuleGraph
++		resolved map[string]string
++	}
++	var jsSeen []seen
++	var pyModules []*ModuleGraph
++
++	jsAnalyzer := &Analyzer{
++		Name:     "module_graph_probe_js",
++		Language: LangJs,
++		Run: func(pass *Pass) (any, error) {
++			s := seen{file: filepath.Base(pass.FileContext.FilePath), modules: pass.Modules, resolved: map[string]string{}}
++			if pass.Modules != nil {
++				scope := pass.FileContext.ScopeTree.GetScope(pass.FileContext.Ast)
++				for _, name := range []string{"helper", "Card"} {
++					if v, ok := scope.Variables[name]; ok {
++						file, decl := pass.Modules.ResolveImport(pass.FileContext, v)
++						if file != nil && decl != nil {
++							rel, _ := filepath.Rel(dir, file.FilePath)
++							s.resolved[name] = filepath.ToSlash(rel) + ":" + decl.Name
++						}
++					}
++				}
++			}
++			jsSeen = append(jsSeen, s)
++			return nil, nil
++		},
++	}
++	pyAnalyzer := &Analyzer{
++		Name:     "module_graph_probe_py",
++		Language: LangPy,
++		Run: func(pass *Pass) (any, error) {
++			pyModules = append(pyModules, pass.Modules)
++			return nil, nil
++		},
++	}
++
++	_, err := RunAnalyzers(dir, []*Analyzer{jsAnalyzer, pyAnalyzer}, nil)
++	require.NoError(t, err)
++
++	require.Len(t, jsSeen, 1)
++	assert.Equal(t, "app.js", jsSeen[0].file)
++	require.NotNil(t, jsSeen[0].modules)
++	assert.Equal(t, map[string]string{
++		"helper": "web/util.ts:helper",
++		"Card":   "web/ui/index.tsx:Card",
++	}, jsSeen[0].resolved)
++
++	require.Len(t, pyModules, 1)
++	assert.Nil(t, pyModules[0])
++}
++
++func TestModuleGraphPassModulesSharedAcrossLanguages(t *testing.T) {
++	dir := t.TempDir()
++	require.NoError(t, os.WriteFile(filepath.Join(dir, "a.ts"), []byte("export const shared = 1\n"), 0o644))
++	require.NoError(t, os.WriteFile(filepath.Join(dir, "b.tsx"), []byte("import { shared } from './a'\n"), 0o644))
++	require.NoError(t, os.WriteFile(filepath.Join(dir, "c.js"), []byte("import { shared } from './b'\n"), 0o644))
++
++	graphs := map[Language]*ModuleGraph{}
++	var tsxResolved string
++	makeAnalyzer := func(lang Language) *Analyzer {
++		return &Analyzer{
++			Name:     "module_graph_probe",
++			Language: lang,
++			Run: func(pass *Pass) (any, error) {
++				graphs[lang] = pass.Modules
++				if lang == LangTsx && pass.Modules != nil {
++					scope := pass.FileContext.ScopeTree.GetScope(pass.FileContext.Ast)
++					file, v := pass.Modules.ResolveImport(pass.FileContext, scope.Variables["shared"])
++					if file != nil && v != nil {
++						tsxResolved = filepath.Base(file.FilePath) + ":" + v.Name
++					}
++				}
++				return nil, nil
++			},
++		}
++	}
++
++	_, err := RunAnalyzers(dir, []*Analyzer{makeAnalyzer(LangTs), makeAnalyzer(LangTsx)}, nil)
++	require.NoError(t, err)
++	require.NotNil(t, graphs[LangTs])
++	require.NotNil(t, graphs[LangTsx])
++	assert.Equal(t, "a.ts:shared", tsxResolved)
++
++	// files of a JavaScript-family language without analyzers are still modules
++	var aFile, cFile *ParseResult
++	_, err = RunAnalyzers(dir, []*Analyzer{{
++		Name:     "module_graph_probe_ts_only",
++		Language: LangTs,
++		Run: func(pass *Pass) (any, error) {
++			aFile = pass.FileContext
++			if pass.Modules != nil {
++				cFile = pass.Modules.ResolveModule(pass.FileContext, "./c")
++			}
++			return nil, nil
++		},
++	}}, nil)
++	require.NoError(t, err)
++	require.NotNil(t, aFile)
++	require.NotNil(t, cFile)
++	assert.Equal(t, "c.js", filepath.Base(cFile.FilePath))
++	assert.Equal(t, LangJs, cFile.Language)
++}
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 0000000..b3f2481
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,160 @@
++#!/usr/bin/env bash
++# Runs the Go test suite and writes a single JUnit XML report.
++#
++# Usage:
++#   ./test.sh [--output_path <junit.xml>] <base|new>
++#
++#   base  every existing test of the project (regression check)
++#   new   the module graph tests
++set -uo pipefail
++
++OUTPUT_PATH=""
++MODE=""
++while [ $# -gt 0 ]; do
++  case "$1" in
++    --output_path) OUTPUT_PATH="$2"; shift 2 ;;
++    base|new) MODE="$1"; shift ;;
++    *) echo "unknown argument: $1 (usage: ./test.sh [--output_path <file>] <base|new>)" >&2; exit 2 ;;
++  esac
++done
++MODE="${MODE:-new}"
++
++# Resolve the report path before changing directory.
++if [ -n "$OUTPUT_PATH" ]; then
++  mkdir -p "$(dirname "$OUTPUT_PATH")"
++  OUTPUT_PATH="$(cd "$(dirname "$OUTPUT_PATH")" && pwd)/$(basename "$OUTPUT_PATH")"
++fi
++
++cd "$(dirname "$0")"
++
++# The container has no network; every module was downloaded when the image was built.
++export GOPROXY=off
++export CGO_CFLAGS="-w"
++
++NEW_TEST_FILES=(analysis/module_graph_6916f8_test.go)
++NEW_TEST_PATTERN='^TestModuleGraph'
++
++# The built-in checker registry is generated (and ignored by git), as in `make test`.
++go run ./cmd/genregistry/main.go --dir ./checkers >/dev/null
++
++JSON_OUT="$(mktemp)"
++STASH="$(mktemp -d)"
++restore() {
++  for f in "${NEW_TEST_FILES[@]}"; do
++    if [ -f "$STASH/$(basename "$f")" ]; then
++      mv "$STASH/$(basename "$f")" "$f"
++    fi
++  done
++}
++trap restore EXIT
++
++case "$MODE" in
++  base)
++    # Same package selection as `make test`, without the new test files.
++    for f in "${NEW_TEST_FILES[@]}"; do
++      [ -f "$f" ] && mv "$f" "$STASH/$(basename "$f")"
++    done
++    PKGS=$(go list -e ./... | grep -v -E "(checkers/go|checkers/discover/custom_analyzer_stub)")
++    go test -json -count=1 $PKGS > "$JSON_OUT"
++    STATUS=$?
++    ;;
++  new)
++    go test -json -count=1 -run "$NEW_TEST_PATTERN" ./analysis/ > "$JSON_OUT"
++    STATUS=$?
++    ;;
++  *)
++    echo "unknown mode: $MODE (expected base or new)" >&2
++    exit 2
++    ;;
++esac
++
++if [ -n "$OUTPUT_PATH" ]; then
++  # Convert `go test -json` events into JUnit XML: one testcase per test or
++  # subtest, classname = Go package. If the new tests do not compile, each new
++  # test function is reported as failed with the build output.
++  python3 - "$JSON_OUT" "$OUTPUT_PATH" "$MODE" "${NEW_TEST_FILES[@]}" <<'PY'
++import json, re, sys
++import xml.etree.ElementTree as ET
++
++json_path, output, mode, new_files = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
++results = {}   # (pkg, test) -> [status, elapsed, output]
++pkg_fail = {}  # pkg -> output of a package that failed without running tests
++pkg_out = {}
++build_out = []
++with open(json_path, encoding="utf-8", errors="replace") as fh:
++    for line in fh:
++        line = line.strip()
++        if not line.startswith("{"):
++            build_out.append(line)
++            continue
++        try:
++            ev = json.loads(line)
++        except ValueError:
++            build_out.append(line)
++            continue
++        action, pkg, test = ev.get("Action"), ev.get("Package", ""), ev.get("Test")
++        if action == "build-output":
++            build_out.append(ev.get("Output", "").rstrip("\n"))
++            continue
++        if test is None:
++            if action == "output":
++                pkg_out.setdefault(pkg, []).append(ev.get("Output", ""))
++            elif action == "fail":
++                pkg_fail[pkg] = "".join(pkg_out.get(pkg, []))
++            continue
++        rec = results.setdefault((pkg, test), ["run", 0.0, []])
++        if action == "output":
++            rec[2].append(ev.get("Output", ""))
++        elif action in ("pass", "fail", "skip"):
++            rec[0] = action
++            rec[1] = ev.get("Elapsed", 0.0)
++
++root = ET.Element("testsuites")
++suites = {}
++def suite(pkg):
++    if pkg not in suites:
++        suites[pkg] = ET.SubElement(root, "testsuite", name=pkg)
++    return suites[pkg]
++
++for (pkg, test), (status, elapsed, out) in sorted(results.items()):
++    tc = ET.SubElement(suite(pkg), "testcase", classname=pkg, name=test, time="%.3f" % elapsed)
++    text = "".join(out)
++    if status == "fail" or status == "run":
++        ET.SubElement(tc, "failure", message="failed" if status == "fail" else "did not finish").text = text
++    elif status == "skip":
++        ET.SubElement(tc, "skipped").text = text
++
++# Packages that failed without reporting any test (build failures, panics in init).
++failed_pkgs = {p for p in pkg_fail if not any(k[0] == p for k in results)}
++if mode == "new" and failed_pkgs:
++    names = []
++    for path in new_files:
++        try:
++            with open(path, encoding="utf-8") as src:
++                names += re.findall(r"^func (Test\w+)\(t \*testing\.T\)", src.read(), re.M)
++        except OSError:
++            pass
++    detail = "\n".join(build_out) + "\n" + "\n".join(pkg_fail.values())
++    for pkg in sorted(failed_pkgs):
++        for name in names:
++            if (pkg, name) in results:
++                continue
++            tc = ET.SubElement(suite(pkg), "testcase", classname=pkg, name=name, time="0.000")
++            ET.SubElement(tc, "failure", message="package failed to build or run").text = detail
++else:
++    for pkg in sorted(failed_pkgs):
++        tc = ET.SubElement(suite(pkg), "testcase", classname=pkg, name="[package]", time="0.000")
++        ET.SubElement(tc, "failure", message="package failed to build or run").text = \
++            "\n".join(build_out) + "\n" + pkg_fail[pkg]
++
++for s in suites.values():
++    cases = s.findall("testcase")
++    s.set("tests", str(len(cases)))
++    s.set("failures", str(sum(1 for c in cases if c.find("failure") is not None)))
++    s.set("skipped", str(sum(1 for c in cases if c.find("skipped") is not None)))
++ET.ElementTree(root).write(output, encoding="utf-8", xml_declaration=True)
++PY
++fi
++
++rm -f "$JSON_OUT"
++exit $STATUS
