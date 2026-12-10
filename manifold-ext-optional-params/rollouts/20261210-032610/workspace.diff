@@ -1,0 +1,640 @@
+ .../java/manifold/internal/javac/ClassSymbols.java |   2 +
+ .../internal/javac/ParamsParserFactory.java        |  86 ++++++++++++++
+ .../java/manifold/internal/javac/SrcClassUtil.java |  52 ++++++++
+ .../src/main/java/manifold/ext/ExtCodeGen.java     | 132 +++++++++++++++++++++
+ .../manifold-params-middle-test/pom.xml            |  12 ++
+ .../util/StringJoiner/StringJoinerParamsExt.java   |  47 ++++++++
+ .../java/manifold/ext/params/middle/ExtTarget.java |   6 +
+ manifold-deps-parent/manifold-params-test/pom.xml  |   5 +
+ .../ext/params/middle/ExtTarget/ExtTargetExt.java  |  14 +++
+ .../java/manifold/ext/params/ExtParamsTest.java    | 111 +++++++++++++++++
+ .../java/manifold/ext/params/ParamsProcessor.java  |  23 +++-
+ 11 files changed, 489 insertions(+), 1 deletion(-)
+diff --git a/manifold-core-parent/manifold/src/main/java/manifold/internal/javac/ClassSymbols.java b/manifold-core-parent/manifold/src/main/java/manifold/internal/javac/ClassSymbols.java
+index 82ee574..f35d323 100644
+--- a/manifold-core-parent/manifold/src/main/java/manifold/internal/javac/ClassSymbols.java
++++ b/manifold-core-parent/manifold/src/main/java/manifold/internal/javac/ClassSymbols.java
+@@ -86,6 +86,8 @@ public class ClassSymbols
+       StringWriter errors = new StringWriter();
+       BasicJavacTask task = (BasicJavacTask)_javacTool.getTask( errors, _fm, null, makeJavacArgs(), null, null );
+       pushModuleSymbol( task );
++      // parse with Manifold's parser so source such as optional parameter default values (e.g., in extension classes) is understood
++      ParamsParserFactory.install( task.getContext() );
+       if( errors.getBuffer().length() > 0 )
+       {
+         // report errors to console
+diff --git a/manifold-core-parent/manifold/src/main/java/manifold/internal/javac/ParamsParserFactory.java b/manifold-core-parent/manifold/src/main/java/manifold/internal/javac/ParamsParserFactory.java
+new file mode 100644
+index 0000000..baa2824
+--- /dev/null
++++ b/manifold-core-parent/manifold/src/main/java/manifold/internal/javac/ParamsParserFactory.java
+@@ -0,0 +1,86 @@
++/*
++ * Copyright (c) 2025 - Manifold Systems LLC
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *       http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package manifold.internal.javac;
++
++import com.sun.tools.javac.main.JavaCompiler;
++import com.sun.tools.javac.parser.JavacParser;
++import com.sun.tools.javac.parser.Lexer;
++import com.sun.tools.javac.parser.ParserFactory;
++import com.sun.tools.javac.parser.ScannerFactory;
++import com.sun.tools.javac.util.Context;
++import manifold.util.JreUtil;
++import manifold.util.ReflectUtil;
++
++/**
++ * A minimal {@link ParserFactory} for the auxiliary javac tasks Manifold uses to read source files outside the main
++ * compilation e.g., to make a stub of an extension class. It differs from the standard factory only in that it creates a
++ * {@code ManJavacParser}, so syntax such as optional parameter default values parses correctly. Unlike
++ * {@code ManParserFactory}, it does not depend on a task event, and does not preprocess or process fragments.
++ */
++public class ParamsParserFactory extends ParserFactory
++{
++  /**
++   * Replace the parser factory in {@code ctx}, the context of an auxiliary javac task. Does nothing if the Manifold
++   * parser is not available.
++   */
++  public static void install( Context ctx )
++  {
++    String parserClass = JreUtil.isJava27orLater()
++                         ? "com.sun.tools.javac.parser.ManJavacParser_27"
++                         : "com.sun.tools.javac.parser.ManJavacParser";
++    try
++    {
++      // the parser is defined in javac's loader by the javac plugin, otherwise not available e.g., at runtime
++      Class.forName( parserClass, false, JavacParser.class.getClassLoader() );
++    }
++    catch( ClassNotFoundException e )
++    {
++      return;
++    }
++
++    ctx.put( parserFactoryKey, (ParserFactory)null );
++    ParserFactory factory = new ParamsParserFactory( ctx );
++    ReflectUtil.field( JavaCompiler.instance( ctx ), "parserFactory" ).set( factory );
++  }
++
++  private ParamsParserFactory( Context ctx )
++  {
++    super( ctx );
++  }
++
++  @Override
++  public JavacParser newParser( CharSequence input, boolean keepDocComments, boolean keepEndPos, boolean keepLineMap )
++  {
++    return newParser( input, keepDocComments, keepEndPos, keepLineMap, false );
++  }
++
++  //override Java 9+
++  @SuppressWarnings("unused")
++  public JavacParser newParser( CharSequence input, boolean keepDocComments, boolean keepEndPos, boolean keepLineMap, boolean parseModuleInfo )
++  {
++    Lexer lexer = ((ScannerFactory)ReflectUtil.field( this, "scannerFactory" ).get()).newScanner( input, keepDocComments );
++    if( JreUtil.isJava27orLater() )
++    {
++      return (JavacParser)ReflectUtil.constructor( "com.sun.tools.javac.parser.ManJavacParser_27",
++          ParserFactory.class, Lexer.class, boolean.class, boolean.class, boolean.class )
++        .newInstance( this, lexer, keepDocComments, keepEndPos, keepLineMap );
++    }
++    return (JavacParser)ReflectUtil.constructor( "com.sun.tools.javac.parser.ManJavacParser",
++        ParserFactory.class, Lexer.class, boolean.class, boolean.class, boolean.class, boolean.class )
++      .newInstance( this, lexer, keepDocComments, keepLineMap, keepEndPos, parseModuleInfo );
++  }
++}
+diff --git a/manifold-core-parent/manifold/src/main/java/manifold/internal/javac/SrcClassUtil.java b/manifold-core-parent/manifold/src/main/java/manifold/internal/javac/SrcClassUtil.java
+index 741f104..69c801c 100644
+--- a/manifold-core-parent/manifold/src/main/java/manifold/internal/javac/SrcClassUtil.java
++++ b/manifold-core-parent/manifold/src/main/java/manifold/internal/javac/SrcClassUtil.java
+@@ -23,6 +23,7 @@ import com.sun.tools.javac.code.*;
+ import com.sun.tools.javac.code.Attribute.Array;
+ import com.sun.tools.javac.code.Attribute.Class;
+ import com.sun.tools.javac.code.Attribute.Enum;
++import com.sun.tools.javac.api.JavacTrees;
+ import com.sun.tools.javac.tree.JCTree;
+ import com.sun.tools.javac.util.List;
+ import com.sun.tools.javac.util.Pair;
+@@ -406,6 +407,56 @@ public class SrcClassUtil
+     return value;
+   }
+ 
++  /**
++   * Source for an extension class having optional parameters is not compiled when its stub is made (it is only parsed),
++   * therefore the {@code @params} annotation the compiler would otherwise add to the method is missing. Add it here so
++   * optional parameters are identified the same way for both source and compiled extension classes.
++   */
++  private void addOptionalParamsAnnotation( SrcMethod srcMethod, Symbol.MethodSymbol method, BasicJavacTask javacTask )
++  {
++    final String paramsAnno = "manifold.ext.params.rt.params";
++    if( method.isConstructor() || !(method.owner instanceof Symbol.ClassSymbol) ||
++        (method.flags() & Flags.STATIC) == 0 || method.params().isEmpty() ||
++        srcMethod.getAnnotations().stream().anyMatch( a -> a.getAnnotationType().equals( paramsAnno ) ) )
++    {
++      return;
++    }
++
++    boolean extensionClass = method.owner.getAnnotationMirrors().stream().anyMatch(
++      a -> a.getAnnotationType().toString().equals( "manifold.ext.rt.api.Extension" ) );
++    if( !extensionClass )
++    {
++      return;
++    }
++
++    JCTree tree = JavacTrees.instance( javacTask.getContext() ).getTree( method );
++    if( !(tree instanceof JCTree.JCMethodDecl) )
++    {
++      return;
++    }
++
++    boolean optional = false;
++    StringBuilder names = new StringBuilder();
++    for( JCTree.JCVariableDecl param: ((JCTree.JCMethodDecl)tree).params )
++    {
++      if( names.length() > 0 )
++      {
++        names.append( ',' );
++      }
++      if( param.init != null )
++      {
++        optional = true;
++        names.append( "opt$" );
++      }
++      names.append( param.name );
++    }
++    if( optional )
++    {
++      srcMethod.addAnnotation( new SrcAnnotationExpression( paramsAnno )
++                                 .addArgument( "value", String.class, names.toString() ) );
++    }
++  }
++
+   private void addMethod( IModule module, SrcClass srcClass, Symbol.MethodSymbol method, BasicJavacTask javacTask )
+   {
+     String name = method.flatName().toString();
+@@ -455,6 +506,7 @@ public class SrcClassUtil
+       addAnnotations( srcParam, param );
+     }
+     removeParamAnnotationsIntendedForParamType( srcMethod );
++    addOptionalParamsAnnotation( srcMethod, method, javacTask );
+     List<Type> thrownTypes = method.getThrownTypes();
+     for( int i = 0; i < thrownTypes.size(); i++ )
+     {
+diff --git a/manifold-deps-parent/manifold-ext/src/main/java/manifold/ext/ExtCodeGen.java b/manifold-deps-parent/manifold-ext/src/main/java/manifold/ext/ExtCodeGen.java
+index c2e8dd5..bf4d971 100644
+--- a/manifold-deps-parent/manifold-ext/src/main/java/manifold/ext/ExtCodeGen.java
++++ b/manifold-deps-parent/manifold-ext/src/main/java/manifold/ext/ExtCodeGen.java
+@@ -587,6 +587,13 @@ class ExtCodeGen
+       return;
+     }
+ 
++    if( isGeneratedParamsMethod( method ) )
++    {
++      // default value and telescoping methods generated for optional parameters in a compiled extension class;
++      // the corresponding stubs are made along with the method having the optional parameters, see addOptionalParamsMethods()
++      return;
++    }
++
+     // the class is a produced class, therefore we must delegate the calls since calls are not replaced
+     boolean delegateCalls = !_existingSource.isEmpty() && !_genStubs;
+ 
+@@ -666,6 +673,15 @@ class ExtCodeGen
+         srcMethod.addParam( p );
+       }
+ 
++      List<String> optionalParams = getOptionalParams( method );
++      if( optionalParams != null )
++      {
++        // preserve the parameter names and which are optional for use at call sites (named args and default values),
++        // note the extended instance (@This) or class (@ThisClass) is not a parameter of the extension method
++        srcMethod.addAnnotation( new SrcAnnotationExpression( PARAMS_ANNO )
++          .addArgument( "value", String.class, String.join( ",", optionalParams.subList( firstParam, optionalParams.size() ) ) ) );
++      }
++
+       for( Object throwType : method.getThrowTypes() )
+       {
+         srcMethod.addThrowType( (SrcType) throwType );
+@@ -688,6 +704,11 @@ class ExtCodeGen
+       }
+ 
+       extendedType.addMethod( srcMethod );
++
++      if( optionalParams != null )
++      {
++        addOptionalParamsMethods( method, optionalParams, extendedType, errorHandler, isExtensionSource );
++      }
+     }
+ 
+     if( !delegateCalls )
+@@ -708,6 +729,117 @@ class ExtCodeGen
+ 
+   }
+ 
++  private static final String PARAMS_ANNO = "manifold.ext.params.rt.params";
++  private static final String PARAM_DEFAULT_ANNO = "manifold.ext.params.rt.param_default";
++  private static final String PARAM_OVERLOAD_ANNO = "manifold.ext.params.rt.param_overload";
++
++  private boolean isGeneratedParamsMethod( AbstractSrcMethod<?> method )
++  {
++    return method.hasAnnotation( PARAM_DEFAULT_ANNO ) || method.hasAnnotation( PARAM_OVERLOAD_ANNO );
++  }
++
++  /**
++   * @return The names of the parameters of {@code method}, including the extended instance/class parameter, where the
++   * name of an optional parameter is prefixed with {@code opt$}. Or null if the method does not have optional parameters.
++   */
++  private List<String> getOptionalParams( AbstractSrcMethod<?> method )
++  {
++    SrcAnnotationExpression anno = method.getAnnotations().stream()
++      .filter( a -> a.getAnnotationType().equals( PARAMS_ANNO ) )
++      .findFirst().orElse( null );
++    if( anno == null || anno.getArgument( "value" ) == null )
++    {
++      return null;
++    }
++
++    String value = anno.getArgument( "value" ).getValue().toString();
++    if( value.length() > 1 && value.startsWith( "\"" ) && value.endsWith( "\"" ) )
++    {
++      value = value.substring( 1, value.length() - 1 );
++    }
++    List<String> names = value.isEmpty() ? Collections.emptyList() : Arrays.asList( value.split( "," ) );
++    if( names.size() != method.getParameters().size() || names.stream().noneMatch( n -> n.startsWith( "opt$" ) ) )
++    {
++      return null;
++    }
++    return names;
++  }
++
++  /**
++   * An extension method having optional parameters is like any method having optional parameters, in addition to the
++   * method itself, the following are available to calls on the extended type:
++   * <ul>
++   * <li>A default value method for each optional parameter. It takes the parameters preceding the optional parameter and
++   *     returns the default value.</li>
++   * <li>Telescoping overloads, the parameters of which consist of all the required parameters, and zero or more of the
++   *     optional parameters from left to right. These handle calls having only positional arguments.</li>
++   * </ul>
++   * Note the compiler generates the corresponding methods in the extension class, ExtensionTransformer replaces calls to
++   * the stubs made here with calls to the generated methods.
++   */
++  private void addOptionalParamsMethods( AbstractSrcMethod<?> method, List<String> paramNames, SrcClass extendedType,
++                                         DiagnosticListener<JavaFileObject> errorHandler, boolean isExtensionSource )
++  {
++    //noinspection unchecked
++    List<SrcParameter> params = method.getParameters();
++    String name = method.getSimpleName();
++
++    // default value methods
++    for( int i = 0; i < params.size(); i++ )
++    {
++      if( paramNames.get( i ).startsWith( "opt$" ) )
++      {
++        SrcMethod defaultMethod = makeDerivedMethod( method, "$" + name + "_" + paramNames.get( i ).substring( "opt$".length() ),
++                                                     params.subList( 0, i ), params.get( i ).getType() );
++        addExtensionMethod( defaultMethod, extendedType, errorHandler, isExtensionSource );
++      }
++    }
++
++    // telescoping methods
++    int optionalCount = (int)paramNames.stream().filter( n -> n.startsWith( "opt$" ) ).count();
++    for( int optInSig = 0; optInSig < optionalCount; optInSig++ )
++    {
++      List<SrcParameter> telescopeParams = new ArrayList<>();
++      int optSeen = 0;
++      for( int i = 0; i < params.size(); i++ )
++      {
++        if( !paramNames.get( i ).startsWith( "opt$" ) || optSeen++ < optInSig )
++        {
++          telescopeParams.add( params.get( i ) );
++        }
++      }
++      SrcMethod telescopeMethod = makeDerivedMethod( method, name, telescopeParams, method.getReturnType() );
++      addExtensionMethod( telescopeMethod, extendedType, errorHandler, isExtensionSource );
++    }
++  }
++
++  private SrcMethod makeDerivedMethod( AbstractSrcMethod<?> method, String name, List<SrcParameter> params, SrcType returnType )
++  {
++    SrcMethod derived = new SrcMethod( (AbstractSrcClass)method.getOwner() );
++    derived.modifiers( method.getModifiers() );
++    derived.name( name );
++    derived.returns( returnType );
++    //noinspection unchecked
++    for( SrcType typeVar : (List<SrcType>)method.getTypeVariables() )
++    {
++      derived.addTypeVar( typeVar );
++    }
++    for( SrcParameter param : params )
++    {
++      SrcParameter p = new SrcParameter( param.getSimpleName(), param.getType() );
++      for( SrcAnnotationExpression anno : param.getAnnotations() )
++      {
++        p.addAnnotation( anno );
++      }
++      derived.addParam( p );
++    }
++    for( Object throwType : method.getThrowTypes() )
++    {
++      derived.addThrowType( (SrcType)throwType );
++    }
++    return derived;
++  }
++
+   private void delegateCall( AbstractSrcMethod method, boolean isInstanceExtensionMethod, AbstractSrcMethod<?> srcMethod )
+   {
+     StringBuilder call = new StringBuilder();
+diff --git a/manifold-deps-parent/manifold-params-middle-test/pom.xml b/manifold-deps-parent/manifold-params-middle-test/pom.xml
+index e66ef26..f636018 100644
+--- a/manifold-deps-parent/manifold-params-middle-test/pom.xml
++++ b/manifold-deps-parent/manifold-params-middle-test/pom.xml
+@@ -27,6 +27,18 @@
+ 
+   <build>
+     <plugins>
++      <plugin>
++        <groupId>org.apache.maven.plugins</groupId>
++        <artifactId>maven-jar-plugin</artifactId>
++        <configuration>
++          <archive>
++            <manifestEntries>
++              <!--class files as source must be available for extension method classes-->
++              <Contains-Sources>java,class</Contains-Sources>
++            </manifestEntries>
++          </archive>
++        </configuration>
++      </plugin>
+       <plugin>
+         <groupId>org.apache.maven.plugins</groupId>
+         <artifactId>maven-compiler-plugin</artifactId>
+diff --git a/manifold-deps-parent/manifold-params-middle-test/src/main/java/extensions/java/util/StringJoiner/StringJoinerParamsExt.java b/manifold-deps-parent/manifold-params-middle-test/src/main/java/extensions/java/util/StringJoiner/StringJoinerParamsExt.java
+new file mode 100644
+index 0000000..d009ee3
+--- /dev/null
++++ b/manifold-deps-parent/manifold-params-middle-test/src/main/java/extensions/java/util/StringJoiner/StringJoinerParamsExt.java
+@@ -0,0 +1,47 @@
++package extensions.java.util.StringJoiner;
++
++import manifold.ext.rt.api.Extension;
++import manifold.ext.rt.api.This;
++import manifold.ext.rt.api.ThisClass;
++
++import java.util.StringJoiner;
++
++/**
++ * Extension methods having optional parameters, compiled in a module separate from the calling code.
++ */
++@Extension
++public class StringJoinerParamsExt
++{
++  public static String describe( @This StringJoiner sj, String prefix = "", String suffix = "!", int times = 1 )
++  {
++    StringBuilder result = new StringBuilder();
++    for( int i = 0; i < times; i++ )
++    {
++      result.append( prefix ).append( sj ).append( suffix );
++    }
++    return result.toString();
++  }
++
++  public static String refs( @This StringJoiner sj, String text = sj.toString(), int width = text.length(), String name )
++  {
++    return name + ":" + text + ":" + width;
++  }
++
++  public static <T> T pick( @This StringJoiner sj, T first, T second = first, boolean useSecond = false )
++  {
++    return useSecond ? second : first;
++  }
++
++  public static void put( @This StringJoiner sj, String s, String sep = "-", int times = 1 )
++  {
++    for( int i = 0; i < times; i++ )
++    {
++      sj.add( sep + s );
++    }
++  }
++
++  public static String staticOne( @ThisClass Class<?> cls, String a = "A", String b )
++  {
++    return cls.getSimpleName() + a + b;
++  }
++}
+diff --git a/manifold-deps-parent/manifold-params-middle-test/src/main/java/manifold/ext/params/middle/ExtTarget.java b/manifold-deps-parent/manifold-params-middle-test/src/main/java/manifold/ext/params/middle/ExtTarget.java
+new file mode 100644
+index 0000000..0a667a4
+--- /dev/null
++++ b/manifold-deps-parent/manifold-params-middle-test/src/main/java/manifold/ext/params/middle/ExtTarget.java
+@@ -0,0 +1,6 @@
++package manifold.ext.params.middle;
++
++public class ExtTarget
++{
++  public String getName() { return "tgt"; }
++}
+diff --git a/manifold-deps-parent/manifold-params-test/pom.xml b/manifold-deps-parent/manifold-params-test/pom.xml
+index a6f8015..35d9ec6 100644
+--- a/manifold-deps-parent/manifold-params-test/pom.xml
++++ b/manifold-deps-parent/manifold-params-test/pom.xml
+@@ -12,6 +12,11 @@
+   <name>Manifold :: ParamsTest</name>
+   
+   <dependencies>
++    <dependency>
++      <groupId>systems.manifold</groupId>
++      <artifactId>manifold-ext</artifactId>
++      <version>${project.version}</version>
++    </dependency>
+     <dependency>
+       <groupId>systems.manifold</groupId>
+       <artifactId>manifold-params-middle-test</artifactId>
+diff --git a/manifold-deps-parent/manifold-params-test/src/test/java/extensions/manifold/ext/params/middle/ExtTarget/ExtTargetExt.java b/manifold-deps-parent/manifold-params-test/src/test/java/extensions/manifold/ext/params/middle/ExtTarget/ExtTargetExt.java
+new file mode 100644
+index 0000000..2e1f101
+--- /dev/null
++++ b/manifold-deps-parent/manifold-params-test/src/test/java/extensions/manifold/ext/params/middle/ExtTarget/ExtTargetExt.java
+@@ -0,0 +1,14 @@
++package extensions.manifold.ext.params.middle.ExtTarget;
++
++import manifold.ext.params.middle.ExtTarget;
++import manifold.ext.rt.api.Extension;
++import manifold.ext.rt.api.This;
++
++@Extension
++public class ExtTargetExt
++{
++  public static String test( @This ExtTarget foo, String bar = "", String foobar )
++  {
++    return foo.getName() + "|" + bar + "|" + foobar;
++  }
++}
+diff --git a/manifold-deps-parent/manifold-params-test/src/test/java/manifold/ext/params/ExtParamsTest.java b/manifold-deps-parent/manifold-params-test/src/test/java/manifold/ext/params/ExtParamsTest.java
+new file mode 100644
+index 0000000..a03b7c1
+--- /dev/null
++++ b/manifold-deps-parent/manifold-params-test/src/test/java/manifold/ext/params/ExtParamsTest.java
+@@ -0,0 +1,111 @@
++package manifold.ext.params;
++
++import junit.framework.TestCase;
++import java.util.StringJoiner;
++import manifold.ext.params.middle.ExtTarget;
++
++/**
++ * Optional params and named args with extension methods:
++ * - ExtTarget is extended by an extension class in this module, see ExtTargetExt
++ * - StringJoiner is extended by an extension class compiled in another module (used via jar), see StringBuilderParamsExt
++ */
++public class ExtParamsTest extends TestCase
++{
++  private static int _count;
++
++  private static ExtTarget target()
++  {
++    _count++;
++    return new ExtTarget();
++  }
++
++  public void testSameModule()
++  {
++    assertEquals( "tgt||x", new ExtTarget().test( foobar: "x" ) );
++    assertEquals( "tgt|b|x", new ExtTarget().test( bar: "b", foobar: "x" ) );
++    assertEquals( "tgt|b|x", new ExtTarget().test( foobar: "x", bar: "b" ) );
++    assertEquals( "tgt||x", new ExtTarget().test( "x" ) );
++    assertEquals( "tgt|b|x", new ExtTarget().test( "b", "x" ) );
++    assertEquals( "tgt|b|x", new ExtTarget().test( "b", foobar: "x" ) );
++  }
++
++  public void testReceiverEvaluatedOnce()
++  {
++    _count = 0;
++    assertEquals( "tgt||x", target().test( foobar: "x" ) );
++    assertEquals( 1, _count );
++    assertEquals( "tgt|b|x", target().test( bar: "b", foobar: "x" ) );
++    assertEquals( 2, _count );
++    assertEquals( "tgt||x", target().test( "x" ) );
++    assertEquals( 3, _count );
++  }
++
++  public void testJar_Positional()
++  {
++    StringJoiner sb = new StringJoiner( "," ).add( "sb" );
++    assertEquals( "sb!", sb.describe() );
++    assertEquals( "[sb!", sb.describe( "[" ) );
++    assertEquals( "[sb?", sb.describe( "[", "?" ) );
++    assertEquals( "[sb?[sb?", sb.describe( "[", "?", 2 ) );
++  }
++
++  public void testJar_Named()
++  {
++    StringJoiner sb = new StringJoiner( "," ).add( "sb" );
++    assertEquals( "sb!", sb.describe( ) );
++    assertEquals( "sb!sb!", sb.describe( times: 2 ) );
++    assertEquals( "sb?", sb.describe( suffix: "?" ) );
++    assertEquals( "<sb?<sb?<sb?", sb.describe( times: 3, suffix: "?", prefix: "<" ) );
++    assertEquals( "<sb?<sb?", sb.describe( "<", times: 2, suffix: "?" ) );
++  }
++
++  public void testJar_DefaultsUseReceiverAndPrecedingParams()
++  {
++    StringJoiner sb = new StringJoiner( "," ).add( "hello" );
++    assertEquals( "n:hello:5", sb.refs( name: "n" ) );
++    assertEquals( "n:hi:2", sb.refs( text: "hi", name: "n" ) );
++    assertEquals( "n:hi:9", sb.refs( text: "hi", width: 9, name: "n" ) );
++    assertEquals( "n:hello:7", sb.refs( width: 7, name: "n" ) );
++    assertEquals( "n:hello:5", sb.refs( "n" ) );
++  }
++
++  public void testJar_ReceiverEvaluatedOnce()
++  {
++    int[] count = {0};
++    java.util.function.Supplier<StringJoiner> s = () -> { count[0]++; return new StringJoiner( "," ).add( "ab" ); };
++    assertEquals( "n:ab:2", s.get().refs( name: "n" ) );
++    assertEquals( 1, count[0] );
++    assertEquals( "n:ab:2", s.get().refs( "n" ) );
++    assertEquals( 2, count[0] );
++  }
++
++  public void testJar_Generic()
++  {
++    StringJoiner sb = new StringJoiner( "," );
++    assertEquals( "a", sb.pick( "a" ) );
++    assertEquals( "a", sb.pick( first: "a" ) );
++    assertEquals( "a", sb.pick( "a", useSecond: true ) );
++    assertEquals( "b", sb.pick( "a", "b", true ) );
++    assertEquals( "b", sb.pick( second: "b", useSecond: true, first: "a" ) );
++    Integer i = sb.pick( 1 );
++    assertEquals( 1, (int)i );
++  }
++
++  public void testJar_Void()
++  {
++    StringJoiner sb = new StringJoiner( "," );
++    sb.put( "a", times: 2 );
++    assertEquals( "-a,-a", sb.toString() );
++    sb.put( s: "b", sep: "+" );
++    assertEquals( "-a,-a,+b", sb.toString() );
++    sb.put( "c" );
++    assertEquals( "-a,-a,+b,-c", sb.toString() );
++  }
++
++  public void testJar_Static()
++  {
++    assertEquals( "StringJoinerAxB", StringJoiner.staticOne( b: "xB" ) );
++    assertEquals( "StringJoinerQ1", StringJoiner.staticOne( "Q", "1" ) );
++    assertEquals( "StringJoinerA1", StringJoiner.staticOne( "1" ) );
++  }
++}
+diff --git a/manifold-deps-parent/manifold-params/src/main/java/manifold/ext/params/ParamsProcessor.java b/manifold-deps-parent/manifold-params/src/main/java/manifold/ext/params/ParamsProcessor.java
+index 8286a03..1f8b5fc 100644
+--- a/manifold-deps-parent/manifold-params/src/main/java/manifold/ext/params/ParamsProcessor.java
++++ b/manifold-deps-parent/manifold-params/src/main/java/manifold/ext/params/ParamsProcessor.java
+@@ -1009,7 +1009,8 @@ public class ParamsProcessor implements ICompilerComponent, TaskListener
+       ArrayList<JCExpression> args = new ArrayList<>();
+       for( JCVariableDecl reqParam : reqParams )
+       {
+-        params.add( make.VarDef( make.Modifiers( Flags.PARAMETER ), reqParam.name, reqParam.vartype, null ) );
++        params.add( make.VarDef( make.Modifiers( Flags.PARAMETER, extensionReceiverAnnotations( targetMethod, reqParam ) ),
++                                 reqParam.name, reqParam.vartype, null ) );
+         args.addAll( makeTupleArg( make, reqParam.name ) );
+       }
+       for( int i = 0; i < optParamsInSig; i++ )
+@@ -1053,6 +1054,26 @@ public class ParamsProcessor implements ICompilerComponent, TaskListener
+       return copy;
+     }
+ 
++    // For an extension method, the telescoping methods must also be extension methods, so preserve @This/@ThisClass.
++    private List<JCAnnotation> extensionReceiverAnnotations( JCMethodDecl targetMethod, JCVariableDecl param )
++    {
++      if( targetMethod.params.isEmpty() || targetMethod.params.get( 0 ).name != param.name )
++      {
++        return List.nil();
++      }
++      List<JCAnnotation> result = List.nil();
++      for( JCAnnotation anno : param.mods.annotations )
++      {
++        String type = anno.annotationType.toString();
++        if( type.equals( "This" ) || type.equals( "ThisClass" ) ||
++            type.equals( "manifold.ext.rt.api.This" ) || type.equals( "manifold.ext.rt.api.ThisClass" ) )
++        {
++          result = result.append( anno );
++        }
++      }
++      return result;
++    }
++
+     private List<JCExpression> makeTupleArg( TreeMaker make, Name name )
+     {
+       return List.of( make.Apply( List.nil(), make.Ident( getNames().fromString( "$manifold_label" ) ), List.of( make.Ident( name ) ) ),

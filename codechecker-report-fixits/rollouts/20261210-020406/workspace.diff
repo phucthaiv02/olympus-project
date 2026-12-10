@@ -1,0 +1,939 @@
+ analyzer/codechecker_analyzer/cli/fixit.py         | 235 ++++++++++++++++++++-
+ docs/analyzer/user_guide.md                        |  11 +
+ .../analyzers/clang_tidy_yaml/parser.py            |  59 ++++--
+ .../report/__init__.py                             |  73 ++++++-
+ .../report/output/plaintext.py                     |  13 +-
+ .../report/parser/plist.py                         |  61 +++++-
+ .../tidy_yaml_output_test_files/tidy3_cpp.plist    |  42 ++--
+ .../tidy_yaml_output_test_files/tidy7.plist        |  84 +++++---
+ .../tests/unit/report_fixit_test.py                |  90 ++++++++
+ 9 files changed, 592 insertions(+), 76 deletions(-)
+diff --git a/analyzer/codechecker_analyzer/cli/fixit.py b/analyzer/codechecker_analyzer/cli/fixit.py
+index 34fff1b..4b60459 100644
+--- a/analyzer/codechecker_analyzer/cli/fixit.py
++++ b/analyzer/codechecker_analyzer/cli/fixit.py
+@@ -18,6 +18,9 @@ import sys
+ import tempfile
+ import yaml
+ 
++from codechecker_report_converter.report import report_file
++from codechecker_report_converter.report.output.plaintext import \
++    format_fixit
+ from codechecker_report_converter.util import get_last_mod_time
+ 
+ from codechecker_analyzer import analyzer_context
+@@ -115,6 +118,213 @@ def get_location_by_offset(filename, offset):
+     return None
+ 
+ 
++def make_name_regex(parts):
++    """
++    Transform a list of strings to a regex which matches any of the complete
++    strings possibly containing * joker character.
++    """
++    if not parts:
++        return re.compile('.*')
++    parts = map(lambda part: re.escape(part).replace(r'\*', '.*'), parts)
++    return re.compile('(?:' + '|'.join(parts) + ')$')
++
++
++def collect_plist_fixits(inputs, checker_names, file_paths, interactive,
++                         reports):
++    """
++    Collect the fix-its of the plist files directly in the given directories.
++    Returns a dict which maps a file path to the set of
++    (start line, start col, end line, end col, replacement) tuples, and the
++    sets of not existing files and files modified after the plist file
++    containing a fix-it for them was written.
++
++    The arguments are the same as for clang_tidy_fixit_filter().
++    """
++    checker_regex = make_name_regex(checker_names)
++    file_regex = make_name_regex(file_paths)
++
++    fixits = {}
++    not_existing_files = set()
++    modified_files = set()
++
++    for i in inputs:
++        if not os.path.isdir(i):
++            LOG.warning("Not a directory: %s", i)
++            continue
++
++        for name in sorted(os.listdir(i)):
++            plist_path = os.path.join(i, name)
++            if not name.endswith('.plist') or not os.path.isfile(plist_path):
++                continue
++
++            plist_mtime = get_last_mod_time(plist_path)
++            if plist_mtime is None:
++                continue
++
++            for report in report_file.get_reports(plist_path):
++                if not checker_regex.match(report.checker_name):
++                    continue
++
++                report_fixits = [
++                    fixit for fixit in report.all_fixits
++                    if file_regex.match(fixit.file.original_path)]
++                if not report_fixits:
++                    continue
++
++                if reports and not any(
++                        r.get('line') == report.line and
++                        r.get('column') == report.column and
++                        r.get('checkedFile') == report.file.original_path
++                        for r in reports):
++                    continue
++
++                if interactive:
++                    print(f"{report.file.original_path}:{report.line}:"
++                          f"{report.column}: {report.message} "
++                          f"[{report.checker_name}]")
++                    for fixit in report_fixits:
++                        print(format_fixit(fixit))
++                    prompt = "y/<Enter> - Yes\nOther     - No\n" \
++                             "Ctrl-C    - Cancel\nApply: "
++                    if input(prompt) not in ('Y', 'y', ''):
++                        continue
++
++                for fixit in report_fixits:
++                    path = fixit.file.original_path
++                    file_mtime = get_last_mod_time(path)
++                    if file_mtime is None:
++                        not_existing_files.add(path)
++                        continue
++                    if file_mtime > plist_mtime:
++                        modified_files.add(path)
++                        continue
++
++                    r = fixit.range
++                    fixits.setdefault(path, set()).add(
++                        (r.start_line, r.start_col, r.end_line, r.end_col,
++                         fixit.replacement))
++
++    return fixits, not_existing_files, modified_files
++
++
++def apply_fixits_to_content(content, fixits):
++    """
++    Apply the given fix-its on the given file content (bytes). Positions are
++    (line, column) pairs counted in bytes, the end of a range being right
++    after the removed text. Fix-its starting at the same position or where one
++    starts inside the range of another are all skipped, as well as the
++    invalid ones. Returns the new content and the number of applied fix-its.
++    """
++    line_starts = [0]
++    for idx, byte in enumerate(content):
++        if byte == 0x0a:
++            line_starts.append(idx + 1)
++
++    def offset(line, col):
++        if not 1 <= line <= len(line_starts):
++            return None
++        pos = line_starts[line - 1] + col - 1
++        return pos if 0 <= pos <= len(content) else None
++
++    edits = []
++    for sl, sc, el, ec, replacement in fixits:
++        start, end = offset(sl, sc), offset(el, ec)
++        if start is None or end is None or end < start:
++            LOG.warning("Skipping fix-it with invalid range %d:%d-%d:%d",
++                        sl, sc, el, ec)
++            continue
++        edits.append((start, end, replacement.encode('utf-8')))
++
++    edits.sort()
++
++    conflicting = set()
++    for a, (a_start, a_end, _) in enumerate(edits):
++        for b in range(a + 1, len(edits)):
++            b_start = edits[b][0]
++            if b_start == a_start or b_start < a_end:
++                conflicting.add(a)
++                conflicting.add(b)
++            else:
++                break
++
++    result = bytearray(content)
++    applied = 0
++    for idx in range(len(edits) - 1, -1, -1):
++        if idx in conflicting:
++            continue
++        start, end, replacement = edits[idx]
++        result[start:end] = replacement
++        applied += 1
++
++    return bytes(result), applied
++
++
++def apply_plist_fixits(inputs, checker_names, file_paths, interactive,
++                       reports):
++    """
++    Apply the fix-its stored in the plist files of the given directories.
++    """
++    fixits, not_existing_files, modified_files = collect_plist_fixits(
++        inputs, checker_names, file_paths, interactive, reports)
++
++    updated_files = set()
++    for path, file_fixits in sorted(fixits.items()):
++        try:
++            with open(path, 'rb') as f:
++                content = f.read()
++
++            new_content, applied = apply_fixits_to_content(
++                content, file_fixits)
++
++            if applied and new_content != content:
++                with open(path, 'wb') as f:
++                    f.write(new_content)
++                updated_files.add(path)
++        except OSError as ex:
++            LOG.error("Failed to apply fix-its to %s: %s", path, ex)
++
++    print_file_summary(updated_files, not_existing_files, modified_files)
++
++
++def list_plist_fixits(inputs, checker_names, file_paths, interactive,
++                      reports):
++    """ Print the fix-its stored in the plist files. """
++    for i in inputs:
++        if not os.path.isdir(i):
++            continue
++
++        for name in sorted(os.listdir(i)):
++            plist_path = os.path.join(i, name)
++            if not name.endswith('.plist') or not os.path.isfile(plist_path):
++                continue
++
++            checker_regex = make_name_regex(checker_names)
++            file_regex = make_name_regex(file_paths)
++            for report in report_file.get_reports(plist_path):
++                if not checker_regex.match(report.checker_name):
++                    continue
++                for fixit in report.all_fixits:
++                    if file_regex.match(fixit.file.original_path):
++                        print(f"[{report.checker_name}] "
++                              f"{format_fixit(fixit)}")
++
++
++def print_file_summary(existing_files, not_existing_files, modified_files):
++    """ Print the summary of an apply to stderr. """
++    if existing_files:
++        print("Updated files:\n{}".format(
++            '\n'.join(sorted(existing_files))),
++            file=sys.stderr)
++    if not_existing_files:
++        print("Not existing files:\n{}".format(
++            '\n'.join(sorted(not_existing_files))),
++            file=sys.stderr)
++    if modified_files:
++        print("Skipped files due to modification since last analysis:\n{}"
++              .format('\n'.join(sorted(modified_files))),
++              file=sys.stderr)
++
++
+ def clang_tidy_fixit_filter(content, checker_names, file_paths, reports,
+                             modification_time, interactive):
+     """
+@@ -370,10 +580,6 @@ def main(args):
+ 
+     context = analyzer_context.get_context()
+ 
+-    if not context.replacer_binary:
+-        LOG.error("clang-apply-replacements tool is not found")
+-        return
+-
+     if not sys.stdin.isatty() and args.interactive:
+         LOG.error("Interactive mode can't be used in case of JSON data "
+                   "arriving from standard input.")
+@@ -396,9 +602,22 @@ def main(args):
+     if reports is not None and 'version' in reports:
+         reports = reports['reports']
+ 
++    # The clang-tidy YAML replacements are handled by clang-apply-replacements,
++    # the fix-its in the plist files are applied directly.
++    use_replacer = bool(context.replacer_binary)
++    if not use_replacer:
++        LOG.debug("clang-apply-replacements tool is not found, only the "
++                  "fix-its of the plist files are used.")
++
+     if 'apply' in args or args.interactive:
+-        apply_fixits(args.input, args.checker_name, args.file,
+-                     args.interactive, reports)
++        if use_replacer:
++            apply_fixits(args.input, args.checker_name, args.file,
++                         args.interactive, reports)
++        apply_plist_fixits(args.input, args.checker_name, args.file,
++                           args.interactive, reports)
+     else:
+-        list_fixits(args.input, args.checker_name, args.file,
+-                    args.interactive, reports)
++        if use_replacer:
++            list_fixits(args.input, args.checker_name, args.file,
++                        args.interactive, reports)
++        list_plist_fixits(args.input, args.checker_name, args.file,
++                          args.interactive, reports)
+diff --git a/docs/analyzer/user_guide.md b/docs/analyzer/user_guide.md
+index 9350d08..bfbb260 100644
+--- a/docs/analyzer/user_guide.md
++++ b/docs/analyzer/user_guide.md
+@@ -2337,6 +2337,17 @@ For example there is a ClangTidy checker which suggests using
+ simple changes can be applied directy in the source code. `CodeChecker fixit`
+ command handles these automatic fixes.
+ 
++The Clang Static Analyzer also suggests fixes in its plist output (`fixits`
++key). These are part of the reports: `CodeChecker parse` prints them below the
++source line as `Fix-it: <path>:<start line>:<start col>-<end line>:<end col>
++<replacement>` (the replacement being a JSON string, the end of the range being
++the position right after the removed text), and `-e json` lists them in the
++`fixits` field of the reports. `CodeChecker fixit <DIR> --apply` applies the
++fix-its of the plist files in `DIR` without needing `clang-apply-replacements`.
++A fix-it appearing multiple times is applied once, conflicting fix-its (same
++start, or starting inside the range of another one) are skipped, and files
++modified after the plist file was written are left untouched.
++
+ <details>
+   <summary>
+     <i>$ <b>CodeChecker fixit --help</b> (click to expand)</i>
+diff --git a/tools/report-converter/codechecker_report_converter/analyzers/clang_tidy_yaml/parser.py b/tools/report-converter/codechecker_report_converter/analyzers/clang_tidy_yaml/parser.py
+index 8b5fd43..c0a8a0d 100644
+--- a/tools/report-converter/codechecker_report_converter/analyzers/clang_tidy_yaml/parser.py
++++ b/tools/report-converter/codechecker_report_converter/analyzers/clang_tidy_yaml/parser.py
+@@ -6,13 +6,14 @@
+ #
+ # -------------------------------------------------------------------------
+ 
++import bisect
+ import os
+ import yaml
+ import logging
+ from typing import Iterator
+ 
+-from codechecker_report_converter.report import BugPathEvent, \
+-    get_or_create_file, Report
++from codechecker_report_converter.report import BugPathEvent, Fixit, \
++    get_or_create_file, Range, Report
+ 
+ from ..parser import BaseParser
+ 
+@@ -37,6 +38,34 @@ def get_location_by_offset(filename, offset):
+     return None
+ 
+ 
++def get_location_range(filename, offset, length):
++    """
++    Returns the (line, column) pair of the given offset and the one of the
++    position right after the given length. Offsets are in bytes, like columns
++    in Clang. None returns when the file can't be read or the range is outside
++    of the file.
++    """
++    try:
++        with open(filename, 'rb') as f:
++            content = f.read()
++    except OSError:
++        return None
++
++    if offset < 0 or length < 0 or offset + length > len(content):
++        return None
++
++    line_starts = [0]
++    for i, byte in enumerate(content):
++        if byte == 0x0a:
++            line_starts.append(i + 1)
++
++    def location(pos):
++        row = bisect.bisect_right(line_starts, pos)
++        return row, pos - line_starts[row - 1] + 1
++
++    return location(offset), location(offset + length)
++
++
+ class Parser(BaseParser):
+     """Parser for clang-tidy YAML output."""
+ 
+@@ -74,18 +103,20 @@ class Parser(BaseParser):
+         # Parse replacements (fixits) (if any)
+         for replacement in diagnostic_message.get('Replacements', []):
+             replacement_path = os.path.abspath(replacement['FilePath'])
+-            replacement_file_obj = get_or_create_file(replacement_path,
+-                                                      self._file_cache)
+-            fixit_line, fixit_col = get_location_by_offset(
+-                replacement_path, replacement['Offset'])
+-            report.notes.append(
+-                BugPathEvent(
+-                    f"{replacement['ReplacementText']} (fixit)",
+-                    replacement_file_obj,
+-                    fixit_line,
+-                    fixit_col
+-                )
+-            )
++            location_range = get_location_range(
++                replacement_path,
++                int(replacement['Offset']),
++                int(replacement.get('Length', 0)))
++            if location_range is None:
++                LOG.warning("Can't determine the range of a replacement in "
++                            "%s", replacement_path)
++                continue
++
++            (start_line, start_col), (end_line, end_col) = location_range
++            report.fixits.append(Fixit(
++                get_or_create_file(replacement_path, self._file_cache),
++                Range(start_line, start_col, end_line, end_col),
++                replacement.get('ReplacementText', '')))
+ 
+         # Parse notes (if any)
+         for note in diagnostic.get('Notes', []):
+diff --git a/tools/report-converter/codechecker_report_converter/report/__init__.py b/tools/report-converter/codechecker_report_converter/report/__init__.py
+index 9bd7790..cf79934 100644
+--- a/tools/report-converter/codechecker_report_converter/report/__init__.py
++++ b/tools/report-converter/codechecker_report_converter/report/__init__.py
+@@ -180,6 +180,49 @@ class Range:
+         return json.dumps(self.to_json())
+ 
+ 
++class Fixit:
++    """
++    A suggested source modification. The range covers the text to remove, its
++    end being the position right after the removed text (so an insertion has
++    the same start and end). The range is replaced by the replacement string.
++    """
++    def __init__(
++        self,
++        file: File,
++        file_range: Range,
++        replacement: str
++    ):
++        self.file = file
++        self.range = file_range
++        self.replacement = replacement
++
++    def to_json(self) -> dict:
++        """ Creates a JSON dictionary. """
++        return {
++            "file": self.file.to_json(),
++            "range": self.range.to_json(),
++            "replacement": self.replacement}
++
++    def __eq__(self, other):
++        if isinstance(other, Fixit):
++            return self.file == other.file and \
++                self.range == other.range and \
++                self.replacement == other.replacement
++
++        raise NotImplementedError(
++            f"Comparison Fixit object with '{type(other)}' is not supported")
++
++    def __hash__(self) -> int:
++        return builtins.hash((
++            self.file,
++            self.range.start_line, self.range.start_col,
++            self.range.end_line, self.range.end_col,
++            self.replacement))
++
++    def __repr__(self):
++        return json.dumps(self.to_json())
++
++
+ class BugPathPosition:
+     def __init__(
+         self,
+@@ -216,10 +259,13 @@ class BugPathEvent(BugPathPosition):
+         file: File,
+         line: int,
+         column: int,
+-        file_range: Range | None = None
++        file_range: Range | None = None,
++        fixits: list[Fixit] | None = None
+     ):
+         super().__init__(file, file_range)
+ 
++        self.fixits = fixits if fixits is not None else []
++
+         # Range can provide more precise location information than line and
+         # column. Use that instead of these fields.
+         self.line = line
+@@ -320,7 +366,8 @@ class Report:
+         macro_expansions: list[MacroExpansion] | None = None,
+         annotations: dict[str, str] | None = None,
+         static_message: str | None = None,
+-        review_status: SourceReviewStatus | None = SourceReviewStatus()
++        review_status: SourceReviewStatus | None = SourceReviewStatus(),
++        fixits: list[Fixit] | None = None
+     ):
+         """
+         This constructor populates the members of the Report object.
+@@ -362,6 +409,10 @@ class Report:
+ 
+         self.review_status = review_status
+ 
++        # Fix-its of the diagnostic itself. Fix-its of the bug path events
++        # are stored in the events. See all_fixits.
++        self.fixits = fixits if fixits is not None else []
++
+         self.__source_line: str | None = source_line
+         self.__files: set[File] | None = None
+         self.__changed_files: set[str] | None = None
+@@ -387,10 +438,24 @@ class Report:
+         if self.__source_line is None:
+             self.__source_line = source_line
+ 
++    @property
++    def all_fixits(self) -> list[Fixit]:
++        """
++        Fix-its of the report: the ones of the diagnostic followed by the ones
++        of the bug path events in path order.
++        """
++        fixits = list(self.fixits)
++        for event in self.bug_path_events:
++            fixits.extend(event.fixits)
++        return fixits
++
+     def trim_path_prefixes(self, path_prefixes: list[str] | None = None):
+         """ Removes the longest matching leading path from the file paths. """
+         self.file.trim(path_prefixes)
+ 
++        for fixit in self.all_fixits:
++            fixit.file.trim(path_prefixes)
++
+         for event in itertools.chain(
+             self.bug_path_events,
+             self.bug_path_positions,
+@@ -415,6 +480,9 @@ class Report:
+         ):
+             self.__files.add(event.file)
+ 
++        for fixit in self.all_fixits:
++            self.__files.add(fixit.file)
++
+         return self.__files
+ 
+     @property
+@@ -509,6 +577,7 @@ class Report:
+                 p.to_json() for p in self.bug_path_positions],
+             "notes": [n.to_json() for n in self.notes],
+             "macro_expansions": [m.to_json() for m in self.macro_expansions],
++            "fixits": [f.to_json() for f in self.all_fixits],
+             "annotations": self.annotations if self.annotations else {}
+         }
+ 
+diff --git a/tools/report-converter/codechecker_report_converter/report/output/plaintext.py b/tools/report-converter/codechecker_report_converter/report/output/plaintext.py
+index 3d17e8e..495f1f4 100644
+--- a/tools/report-converter/codechecker_report_converter/report/output/plaintext.py
++++ b/tools/report-converter/codechecker_report_converter/report/output/plaintext.py
+@@ -7,6 +7,7 @@
+ # -------------------------------------------------------------------------
+ """ Helper and converter functions for plain text format. """
+ 
++import json
+ import logging
+ import math
+ import os
+@@ -14,7 +15,7 @@ import sys
+ 
+ from collections import defaultdict
+ 
+-from codechecker_report_converter.report import BugPathEvent, \
++from codechecker_report_converter.report import BugPathEvent, Fixit, \
+     InvalidFileContentMsg, MacroExpansion, Report
+ 
+ 
+@@ -70,6 +71,13 @@ def format_report(report: Report, content_is_not_changed: bool) -> str:
+     return out
+ 
+ 
++def format_fixit(fixit: Fixit) -> str:
++    """ Format fix-it. """
++    r = fixit.range
++    return f"Fix-it: {fixit.file.path}:{r.start_line}:{r.start_col}-" \
++           f"{r.end_line}:{r.end_col} {json.dumps(fixit.replacement)}"
++
++
+ def format_note(note: BugPathEvent) -> str:
+     """ Format bug path note. """
+     file_name = os.path.basename(note.file.path)
+@@ -180,6 +188,9 @@ def convert(
+             else:
+                 output.write(InvalidFileContentMsg)
+ 
++            for fixit in report.all_fixits:
++                output.write(f"\n{format_fixit(fixit)}")
++
+             output.write("\n")
+ 
+             if print_steps:
+diff --git a/tools/report-converter/codechecker_report_converter/report/parser/plist.py b/tools/report-converter/codechecker_report_converter/report/parser/plist.py
+index 5ec418d..5e171cc 100644
+--- a/tools/report-converter/codechecker_report_converter/report/parser/plist.py
++++ b/tools/report-converter/codechecker_report_converter/report/parser/plist.py
+@@ -24,7 +24,7 @@ import lxml
+ 
+ from codechecker_report_converter.report import \
+     BugPathEvent, BugPathPosition, \
+-    File, \
++    File, Fixit, \
+     MacroExpansion, \
+     Range, Report, \
+     UnknownChecker, \
+@@ -267,7 +267,32 @@ class Parser(BaseParser):
+             bug_path_positions=self.__get_bug_path_positions(diag, files),
+             notes=self.__get_notes(diag, files),
+             macro_expansions=self.__get_macro_expansions(diag, files),
+-            annotations=report_annotation)
++            annotations=report_annotation,
++            fixits=self.__get_fixits(diag, files))
++
++    def __get_fixits(
++        self,
++        item: PlistItem,
++        files: dict[int, File]
++    ) -> list[Fixit]:
++        """
++        Get the fix-its of a diagnostic or a path event.
++
++        In a plist the end of the remove range is the last removed character,
++        while a Range has the end position right after the removed text.
++        """
++        fixits = []
++
++        for fixit in item.get('fixits') or []:
++            start, end = fixit['remove_range']
++            fixits.append(Fixit(
++                file=files[start['file']],
++                file_range=Range(
++                    start['line'], start['col'],
++                    end['line'], end['col'] + 1),
++                replacement=fixit.get('insert_string', '')))
++
++        return fixits
+ 
+     def __get_analyzer_name(
+         self,
+@@ -317,7 +342,8 @@ class Parser(BaseParser):
+                 column=location['col'],
+                 file_range=Range(
+                     start_loc['line'], start_loc['col'],
+-                    end_loc['line'], end_loc['col'])))
++                    end_loc['line'], end_loc['col']),
++                fixits=self.__get_fixits(item, files)))
+ 
+         return events
+ 
+@@ -515,6 +541,11 @@ class Parser(BaseParser):
+                         self._create_macro_expansion(
+                             macro_expansion, file_index_map))
+ 
++            if report.fixits:
++                diagnostic['fixits'] = [
++                    self._create_fixit(fixit, file_index_map)
++                    for fixit in report.fixits]
++
+             if report.annotations:
+                 diagnostic["report-annotation"] = {}
+                 for key, value in report.annotations.items():
+@@ -568,8 +599,32 @@ class Parser(BaseParser):
+             data['ranges'] = [self._create_range(
+                 event.range, file_index_map[event.file.original_path])]
+ 
++        if event.fixits:
++            data['fixits'] = [
++                self._create_fixit(fixit, file_index_map)
++                for fixit in event.fixits]
++
+         return data
+ 
++    def _create_fixit(
++        self,
++        fixit: Fixit,
++        file_index_map: dict[str, int]
++    ) -> dict:
++        """
++        Creates a fix-it. The end of the remove range in a plist is the last
++        removed character, so an insertion has an end column which is one less
++        than the start column.
++        """
++        file_idx = file_index_map[fixit.file.original_path]
++        return {
++            'remove_range': [
++                self._create_location(
++                    fixit.range.start_line, fixit.range.start_col, file_idx),
++                self._create_location(
++                    fixit.range.end_line, fixit.range.end_col - 1, file_idx)],
++            'insert_string': fixit.replacement}
++
+     def _create_control_edges(self, edges: list[dict]) -> dict:
+         """ """
+         return {'kind': 'control', 'edges': edges}
+diff --git a/tools/report-converter/tests/unit/analyzers/tidy_yaml_output_test_files/tidy3_cpp.plist b/tools/report-converter/tests/unit/analyzers/tidy_yaml_output_test_files/tidy3_cpp.plist
+index 7394ca5..70af16b 100644
+--- a/tools/report-converter/tests/unit/analyzers/tidy_yaml_output_test_files/tidy3_cpp.plist
++++ b/tools/report-converter/tests/unit/analyzers/tidy_yaml_output_test_files/tidy3_cpp.plist
+@@ -11,6 +11,32 @@
+ 			<string>modernize-use-nullptr</string>
+ 			<key>description</key>
+ 			<string>use nullptr</string>
++			<key>fixits</key>
++			<array>
++				<dict>
++					<key>insert_string</key>
++					<string>nullptr</string>
++					<key>remove_range</key>
++					<array>
++						<dict>
++							<key>col</key>
++							<integer>12</integer>
++							<key>file</key>
++							<integer>0</integer>
++							<key>line</key>
++							<integer>4</integer>
++						</dict>
++						<dict>
++							<key>col</key>
++							<integer>12</integer>
++							<key>file</key>
++							<integer>0</integer>
++							<key>line</key>
++							<integer>4</integer>
++						</dict>
++					</array>
++				</dict>
++			</array>
+ 			<key>issue_hash_content_of_line_in_context</key>
+ 			<string>881bd0b5111814b3eaab59f4229eccba</string>
+ 			<key>location</key>
+@@ -22,22 +48,6 @@
+ 				<key>line</key>
+ 				<integer>4</integer>
+ 			</dict>
+-			<key>notes</key>
+-			<array>
+-				<dict>
+-					<key>location</key>
+-					<dict>
+-						<key>col</key>
+-						<integer>12</integer>
+-						<key>file</key>
+-						<integer>0</integer>
+-						<key>line</key>
+-						<integer>4</integer>
+-					</dict>
+-					<key>message</key>
+-					<string>nullptr (fixit)</string>
+-				</dict>
+-			</array>
+ 			<key>path</key>
+ 			<array>
+ 				<dict>
+diff --git a/tools/report-converter/tests/unit/analyzers/tidy_yaml_output_test_files/tidy7.plist b/tools/report-converter/tests/unit/analyzers/tidy_yaml_output_test_files/tidy7.plist
+index 9ea8d00..0caa358 100644
+--- a/tools/report-converter/tests/unit/analyzers/tidy_yaml_output_test_files/tidy7.plist
++++ b/tools/report-converter/tests/unit/analyzers/tidy_yaml_output_test_files/tidy7.plist
+@@ -11,6 +11,32 @@
+ 			<string>modernize-use-nullptr</string>
+ 			<key>description</key>
+ 			<string>use nullptr</string>
++			<key>fixits</key>
++			<array>
++				<dict>
++					<key>insert_string</key>
++					<string>nullptr</string>
++					<key>remove_range</key>
++					<array>
++						<dict>
++							<key>col</key>
++							<integer>20</integer>
++							<key>file</key>
++							<integer>0</integer>
++							<key>line</key>
++							<integer>14</integer>
++						</dict>
++						<dict>
++							<key>col</key>
++							<integer>23</integer>
++							<key>file</key>
++							<integer>0</integer>
++							<key>line</key>
++							<integer>14</integer>
++						</dict>
++					</array>
++				</dict>
++			</array>
+ 			<key>issue_hash_content_of_line_in_context</key>
+ 			<string>eddcf362e7943111bd32bc42374dbdd8</string>
+ 			<key>location</key>
+@@ -22,22 +48,6 @@
+ 				<key>line</key>
+ 				<integer>14</integer>
+ 			</dict>
+-			<key>notes</key>
+-			<array>
+-				<dict>
+-					<key>location</key>
+-					<dict>
+-						<key>col</key>
+-						<integer>20</integer>
+-						<key>file</key>
+-						<integer>0</integer>
+-						<key>line</key>
+-						<integer>14</integer>
+-					</dict>
+-					<key>message</key>
+-					<string>nullptr (fixit)</string>
+-				</dict>
+-			</array>
+ 			<key>path</key>
+ 			<array>
+ 				<dict>
+@@ -173,6 +183,32 @@
+ 			<string>clang-diagnostic-error</string>
+ 			<key>description</key>
+ 			<string>expected ';' at end of declaration</string>
++			<key>fixits</key>
++			<array>
++				<dict>
++					<key>insert_string</key>
++					<string>;</string>
++					<key>remove_range</key>
++					<array>
++						<dict>
++							<key>col</key>
++							<integer>19</integer>
++							<key>file</key>
++							<integer>0</integer>
++							<key>line</key>
++							<integer>30</integer>
++						</dict>
++						<dict>
++							<key>col</key>
++							<integer>18</integer>
++							<key>file</key>
++							<integer>0</integer>
++							<key>line</key>
++							<integer>30</integer>
++						</dict>
++					</array>
++				</dict>
++			</array>
+ 			<key>issue_hash_content_of_line_in_context</key>
+ 			<string>aae82361e0407349e455ca1bd831ff86</string>
+ 			<key>location</key>
+@@ -184,22 +220,6 @@
+ 				<key>line</key>
+ 				<integer>30</integer>
+ 			</dict>
+-			<key>notes</key>
+-			<array>
+-				<dict>
+-					<key>location</key>
+-					<dict>
+-						<key>col</key>
+-						<integer>19</integer>
+-						<key>file</key>
+-						<integer>0</integer>
+-						<key>line</key>
+-						<integer>30</integer>
+-					</dict>
+-					<key>message</key>
+-					<string>; (fixit)</string>
+-				</dict>
+-			</array>
+ 			<key>path</key>
+ 			<array>
+ 				<dict>
+diff --git a/tools/report-converter/tests/unit/report_fixit_test.py b/tools/report-converter/tests/unit/report_fixit_test.py
+new file mode 100644
+index 0000000..16d60ee
+--- /dev/null
++++ b/tools/report-converter/tests/unit/report_fixit_test.py
+@@ -0,0 +1,90 @@
++# -------------------------------------------------------------------------
++#
++#  Part of the CodeChecker project, under the Apache License v2.0 with
++#  LLVM Exceptions. See LICENSE for license information.
++#  SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++#
++# -------------------------------------------------------------------------
++""" Tests for the fix-it support of reports. """
++
++import io
++import os
++import plistlib
++import tempfile
++import unittest
++
++from codechecker_report_converter.report import report_file
++from codechecker_report_converter.report.output import plaintext
++
++
++def _loc(line, col):
++    return {'line': line, 'col': col, 'file': 0}
++
++
++class FixitTest(unittest.TestCase):
++    def setUp(self):
++        self.dir = tempfile.TemporaryDirectory()
++        self.src = os.path.join(self.dir.name, 'a.c')
++        with open(self.src, 'w', encoding='utf-8') as f:
++            f.write('int x = 1;\nreturn 0;\n')
++
++        self.plist = os.path.join(self.dir.name, 'a.plist')
++        with open(self.plist, 'wb') as f:
++            plistlib.dump({
++                'files': [self.src],
++                'diagnostics': [{
++                    'location': _loc(1, 5),
++                    'check_name': 'x.y',
++                    'description': 'msg',
++                    'category': 'c',
++                    'type': 't',
++                    'issue_hash_content_of_line_in_context': 'h',
++                    'fixits': [{
++                        'remove_range': [_loc(1, 1), _loc(1, 3)],
++                        'insert_string': 'long'}],
++                    'path': [{
++                        'kind': 'event',
++                        'location': _loc(1, 5),
++                        'depth': 0,
++                        'message': 'msg',
++                        'fixits': [{
++                            'remove_range': [_loc(2, 1), _loc(2, 0)],
++                            'insert_string': '\t"é"'}]}]}]}, f)
++
++    def tearDown(self):
++        self.dir.cleanup()
++
++    def test_read_ranges(self):
++        report = report_file.get_reports(self.plist)[0]
++        first, second = report.all_fixits
++        self.assertEqual(first.range.to_json(), {
++            'start_line': 1, 'start_col': 1, 'end_line': 1, 'end_col': 4})
++        # Insertion: same start and end.
++        self.assertEqual(second.range.to_json(), {
++            'start_line': 2, 'start_col': 1, 'end_line': 2, 'end_col': 1})
++        self.assertEqual(len(report.to_json()['fixits']), 2)
++
++    def test_rewrite_keeps_fixits_in_place(self):
++        reports = report_file.get_reports(self.plist)
++        out = os.path.join(self.dir.name, 'b.plist')
++        report_file.create(out, reports)
++
++        with open(out, 'rb') as f:
++            diag = plistlib.load(f)['diagnostics'][0]
++        self.assertEqual(len(diag['fixits']), 1)
++        event = [p for p in diag['path'] if p['kind'] == 'event'][0]
++        remove = event['fixits'][0]['remove_range']
++        self.assertEqual((remove[0]['col'], remove[1]['col']), (1, 0))
++
++        again = report_file.get_reports(out)[0]
++        self.assertEqual(again.all_fixits, reports[0].all_fixits)
++
++    def test_plaintext(self):
++        report = report_file.get_reports(self.plist)[0]
++        out = io.StringIO()
++        plaintext.convert(
++            type('H', (), {'source_comment': lambda s, r: None})(),
++            {self.src: [report]}, output=out)
++        lines = out.getvalue().splitlines()
++        self.assertIn(f'Fix-it: {self.src}:1:1-1:4 "long"', lines)
++        self.assertIn(f'Fix-it: {self.src}:2:1-2:1 "\\t\\"\\u00e9\\""', lines)

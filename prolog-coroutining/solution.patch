@@ -1,0 +1,379 @@
+diff --git a/engine/builtin.go b/engine/builtin.go
+index 8bdb5d5..cf728b9 100644
+--- a/engine/builtin.go
++++ b/engine/builtin.go
+@@ -345,14 +345,14 @@ func Univ(vm *VM, t, list Term, k Cont, env *Env) *Promise {
+ 			case Compound:
+ 				return Error(typeError(validTypeAtomic, e, env))
+ 			default:
+-				return k(env.bind(t, e))
++				return k(env.bindVar(t, e))
+ 			}
+ 		default:
+ 			switch e := env.Resolve(elems[0]).(type) {
+ 			case Variable:
+ 				return Error(InstantiationError(env))
+ 			case Atom:
+-				return k(env.bind(t, e.Apply(elems[1:]...)))
++				return k(env.bindVar(t, e.Apply(elems[1:]...)))
+ 			default:
+ 				return Error(typeError(validTypeAtom, e, env))
+ 			}
+@@ -382,11 +382,16 @@ func Univ(vm *VM, t, list Term, k Cont, env *Env) *Promise {
+ 
+ // CopyTerm clones in as out.
+ func CopyTerm(vm *VM, in, out Term, k Cont, env *Env) *Promise {
+-	c, err := renamedCopy(in, nil, env)
++	copied := map[termID]Term{}
++	c, err := renamedCopy(in, copied, env)
+ 	if err != nil {
+ 		return Error(err)
+ 	}
+-	return Unify(vm, c, out, k, env)
++	env2, err := copyDelayedGoals(in, copied, env, env)
++	if err != nil {
++		return Error(err)
++	}
++	return Unify(vm, c, out, k, env2)
+ }
+ 
+ func renamedCopy(t Term, copied map[termID]Term, env *Env) (Term, error) {
+diff --git a/engine/coroutine.go b/engine/coroutine.go
+new file mode 100644
+index 0000000..434e34a
+--- /dev/null
++++ b/engine/coroutine.go
+@@ -0,0 +1,245 @@
++package engine
++
++var (
++	atomFreeze = NewAtom("freeze")
++	atomDif    = NewAtom("dif")
++)
++
++// extras holds data that travels with an Env but isn't a variable binding.
++// It's immutable: every change makes a new copy so that backtracking restores it.
++type extras struct {
++	// attrs maps a variable to a list of delayed entries: freeze(Goal) or dif(A, B).
++	attrs *Env
++	// pending is a queue of goals woken by unification but not yet run.
++	pending []Term
++}
++
++func (e *Env) extras() *extras {
++	if e == nil {
++		return nil
++	}
++	return e.ext
++}
++
++func (e *Env) withExtras(x *extras) *Env {
++	node := e
++	if node == nil {
++		node = rootEnv
++	}
++	ret := *node
++	ret.ext = x
++	return &ret
++}
++
++func (e *Env) entries(v Variable) list {
++	x := e.extras()
++	if x == nil || x.attrs == nil {
++		return nil
++	}
++	t, ok := x.attrs.lookup(v)
++	if !ok {
++		return nil
++	}
++	l, _ := t.(list)
++	return l
++}
++
++func (e *Env) setEntries(v Variable, l list) *Env {
++	var x extras
++	if p := e.extras(); p != nil {
++		x = *p
++	}
++	x.attrs = x.attrs.bind(v, l)
++	return e.withExtras(&x)
++}
++
++func (e *Env) addEntry(v Variable, entry Term) *Env {
++	old := e.entries(v)
++	l := make(list, len(old), len(old)+1)
++	copy(l, old)
++	return e.setEntries(v, append(l, entry))
++}
++
++func (e *Env) addPending(goals []Term) *Env {
++	if len(goals) == 0 {
++		return e
++	}
++	var x extras
++	if p := e.extras(); p != nil {
++		x = *p
++	}
++	pending := make([]Term, 0, len(x.pending)+len(goals))
++	pending = append(pending, x.pending...)
++	x.pending = append(pending, goals...)
++	return e.withExtras(&x)
++}
++
++func (e *Env) hasPending() bool {
++	x := e.extras()
++	return x != nil && len(x.pending) > 0
++}
++
++func (e *Env) takePending() ([]Term, *Env) {
++	x := e.extras()
++	if x == nil || len(x.pending) == 0 {
++		return nil, e
++	}
++	goals := x.pending
++	return goals, e.withExtras(&extras{attrs: x.attrs})
++}
++
++func isFreezeEntry(t Term) (Term, bool) {
++	c, ok := t.(Compound)
++	if !ok || c.Functor() != atomFreeze || c.Arity() != 1 {
++		return nil, false
++	}
++	return c.Arg(0), true
++}
++
++// bindVar binds the free variable x to y. If x has delayed goals, it either wakes them or moves them to y.
++func (e *Env) bindVar(x Variable, y Term) *Env {
++	xs := e.entries(x)
++	if len(xs) == 0 {
++		return e.bind(x, y)
++	}
++	if yv, ok := y.(Variable); ok {
++		ys := e.entries(yv)
++		if len(ys) == 0 {
++			// y has nothing to wake. Let y refer to x so that the delayed goals stay where they are.
++			return e.bind(yv, x)
++		}
++		// Two variables with delayed goals are aliased. freeze goals wait for the shared variable and dif goals are checked again.
++		env := e.bind(x, y)
++		merged := make(list, len(ys), len(ys)+len(xs))
++		copy(merged, ys)
++		var wake []Term
++		for _, entry := range xs {
++			if _, ok := isFreezeEntry(entry); ok {
++				merged = append(merged, entry)
++			} else {
++				wake = append(wake, entry)
++			}
++		}
++		return env.setEntries(yv, merged).addPending(wake)
++	}
++	wake := make([]Term, 0, len(xs))
++	for _, entry := range xs {
++		if g, ok := isFreezeEntry(entry); ok {
++			wake = append(wake, g)
++		} else {
++			wake = append(wake, entry)
++		}
++	}
++	return e.bind(x, y).addPending(wake)
++}
++
++// wake runs the goals woken by unification and then continues with k.
++func wake(vm *VM, env *Env, k Cont) *Promise {
++	goals, env := env.takePending()
++	return runWoken(vm, goals, k, env)
++}
++
++func runWoken(vm *VM, goals []Term, k Cont, env *Env) *Promise {
++	if len(goals) == 0 {
++		if env.hasPending() {
++			return wake(vm, env, k)
++		}
++		return k(env)
++	}
++	return Call(vm, goals[0], func(env *Env) *Promise {
++		return runWoken(vm, goals[1:], k, env)
++	}, env)
++}
++
++func wakeCont(vm *VM, k Cont) Cont {
++	return func(env *Env) *Promise {
++		if env.hasPending() {
++			return wake(vm, env, k)
++		}
++		return k(env)
++	}
++}
++
++// Freeze delays goal until v is bound to a non-variable term.
++func Freeze(vm *VM, v, goal Term, k Cont, env *Env) *Promise {
++	switch x := env.Resolve(v).(type) {
++	case Variable:
++		return k(env.addEntry(x, atomFreeze.Apply(goal)))
++	default:
++		return Call(vm, goal, k, env)
++	}
++}
++
++// Frozen unifies goal with the conjunction of the goals delayed by freeze/2 on the variables of term.
++func Frozen(vm *VM, term, goal Term, k Cont, env *Env) *Promise {
++	var conj []Term
++	for _, v := range env.freeVariables(term) {
++		for _, entry := range env.entries(v) {
++			if g, ok := isFreezeEntry(entry); ok {
++				conj = append(conj, atomFreeze.Apply(v, g))
++			}
++		}
++	}
++	var result Term = atomTrue
++	for i := len(conj) - 1; i >= 0; i-- {
++		if i == len(conj)-1 {
++			result = conj[i]
++		} else {
++			result = atomComma.Apply(conj[i], result)
++		}
++	}
++	return Unify(vm, goal, result, k, env)
++}
++
++// Dif succeeds while a and b can still become different. It is checked again whenever the variables involved are bound.
++func Dif(_ *VM, a, b Term, k Cont, env *Env) *Promise {
++	trial, ok := env.unify(a, b, false)
++	if !ok {
++		return k(env)
++	}
++	var vars []Variable
++	add := func(v Variable) {
++		for _, w := range vars {
++			if w == v {
++				return
++			}
++		}
++		vars = append(vars, v)
++	}
++	for _, v := range append(env.freeVariables(a), env.freeVariables(b)...) {
++		r := trial.Resolve(v)
++		if r == Term(v) {
++			continue
++		}
++		add(v)
++		if rv, ok := r.(Variable); ok {
++			add(rv)
++		}
++	}
++	if len(vars) == 0 {
++		return Bool(false)
++	}
++	entry := atomDif.Apply(a, b)
++	for _, v := range vars {
++		env = env.addEntry(v, entry)
++	}
++	return k(env)
++}
++
++// copyDelayedGoals attaches copies of the delayed goals of the variables in t to their copies.
++func copyDelayedGoals(t Term, copied map[termID]Term, from, to *Env) (*Env, error) {
++	for _, v := range from.freeVariables(t) {
++		nv, ok := copied[id(v)].(Variable)
++		if !ok {
++			continue
++		}
++		for _, entry := range from.entries(v) {
++			c, err := renamedCopy(entry, copied, from)
++			if err != nil {
++				return to, err
++			}
++			to = to.addEntry(nv, c)
++		}
++	}
++	return to, nil
++}
+diff --git a/engine/env.go b/engine/env.go
+index 8583fff..a78d257 100644
+--- a/engine/env.go
++++ b/engine/env.go
+@@ -29,6 +29,8 @@ type Env struct {
+ 	color       color
+ 	left, right *Env
+ 	binding
++	// ext is only meaningful in the root node.
++	ext *extras
+ }
+ 
+ type binding struct {
+@@ -80,8 +82,10 @@ func (e *Env) bind(v Variable, t Term) *Env {
+ 	if node == nil {
+ 		node = rootEnv
+ 	}
++	ext := node.ext
+ 	ret := *node.insert(k, t)
+ 	ret.color = black
++	ret.ext = ext
+ 	return &ret
+ }
+ 
+@@ -278,7 +282,7 @@ func (e *Env) unify(x, y Term, occursCheck bool) (*Env, bool) {
+ 		case occursCheck && contains(y, x, e):
+ 			return e, false
+ 		default:
+-			return e.bind(x, y), true
++			return e.bindVar(x, y), true
+ 		}
+ 	case Compound:
+ 		switch y := y.(type) {
+diff --git a/engine/vm.go b/engine/vm.go
+index f39fbd1..cd0c68d 100644
+--- a/engine/vm.go
++++ b/engine/vm.go
+@@ -193,7 +193,7 @@ func (vm *VM) Arrive(name Atom, args []Term, k Cont, env *Env) (promise *Promise
+ 	// bind the special variable to inform the predicate about the context.
+ 	env = env.bind(varContext, pi.Term())
+ 
+-	return p.call(vm, args, k, env)
++	return p.call(vm, args, wakeCont(vm, k), env)
+ }
+ 
+ func (vm *VM) exec(pc bytecode, vars []Variable, cont Cont, args []Term, astack [][]Term, env *Env, cutParent *Promise) *Promise {
+@@ -237,6 +237,12 @@ func (vm *VM) exec(pc bytecode, vars []Variable, cont Cont, args []Term, astack
+ 		case opEnter:
+ 			break
+ 		case opCall:
++			if env.hasPending() {
++				resume := append(bytecode{op}, pc...)
++				return wake(vm, env, func(env *Env) *Promise {
++					return vm.exec(resume, vars, cont, args, astack, env, cutParent)
++				})
++			}
+ 			pi := operand.(procedureIndicator)
+ 			return vm.Arrive(pi.name, args, func(env *Env) *Promise {
+ 				return vm.exec(pc, vars, cont, nil, nil, env, cutParent)
+@@ -244,6 +250,12 @@ func (vm *VM) exec(pc bytecode, vars []Variable, cont Cont, args []Term, astack
+ 		case opExit:
+ 			return cont(env)
+ 		case opCut:
++			if env.hasPending() {
++				resume := append(bytecode{op}, pc...)
++				return wake(vm, env, func(env *Env) *Promise {
++					return vm.exec(resume, vars, cont, args, astack, env, cutParent)
++				})
++			}
+ 			return cut(cutParent, func(context.Context) *Promise {
+ 				return vm.exec(pc, vars, cont, args, astack, env, cutParent)
+ 			})
+diff --git a/interpreter.go b/interpreter.go
+index ebcc90d..7e2bd65 100644
+--- a/interpreter.go
++++ b/interpreter.go
+@@ -56,6 +56,11 @@ func New(in io.Reader, out io.Writer) *Interpreter {
+ 	i.Register2(engine.NewAtom("copy_term"), engine.CopyTerm)
+ 	i.Register2(engine.NewAtom("term_variables"), engine.TermVariables)
+ 
++	// Coroutining
++	i.Register2(engine.NewAtom("freeze"), engine.Freeze)
++	i.Register2(engine.NewAtom("frozen"), engine.Frozen)
++	i.Register2(engine.NewAtom("dif"), engine.Dif)
++
+ 	// Arithmetic evaluation
+ 	i.Register2(engine.NewAtom("is"), engine.Is)
+ 

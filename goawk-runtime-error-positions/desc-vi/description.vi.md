@@ -1,0 +1,9 @@
+Hãy cho lỗi runtime của GoAWK biết lỗi xảy ra ở đâu trong chương trình AWK.
+
+Mọi lỗi phát sinh khi đang thực thi một câu lệnh hoặc một pattern phải ghi lại dòng và cột nơi câu lệnh hoặc pattern đó bắt đầu. Lỗi cũng phải ghi lại chuỗi các lời gọi hàm do người dùng định nghĩa đang diễn ra lúc đó. Dòng và cột đều bắt đầu từ 1, và cột được tính theo byte. Điều này áp dụng cho mọi loại lỗi runtime, kể cả lỗi I/O, lỗi do hàm native trả về và lỗi vượt quá độ sâu gọi hàm tối đa.
+
+Vị trí là vị trí của câu lệnh trong cùng đang chạy. Điều kiện của `if`, `while` và `do`-`while` thuộc về chính câu lệnh đó. Toàn bộ phần đầu của vòng `for`, kể cả phần khởi tạo và phần tăng, cũng thuộc về câu lệnh `for`. Cả hai biểu thức của một range pattern đều dùng vị trí bắt đầu của pattern. Lỗi xảy ra ngoài mọi câu lệnh và pattern thì không có vị trí, ví dụ khi mở hay đọc file input, hoặc khi một phép gán biến từ cấu hình hay từ đối số dòng lệnh không hợp lệ.
+
+Trong package `interp`, lỗi trả về là `*interp.Error`. `Error()` giữ nguyên văn bản như cũ. Kiểu này có thêm hai field exported. `Position` là một `lexer.Position`, và bằng giá trị zero khi lỗi không có vị trí. `Frames` có kiểu `[]interp.Frame`, với lời gọi trong cùng đứng đầu. Mỗi `Frame` có `Function` là tên hàm được gọi và `Position` là vị trí của tên hàm tại chỗ gọi. Lỗi từ hàm native cũng được trả về dưới dạng `*interp.Error`, và `errors.Is` hay `errors.As` vẫn tìm được lỗi gốc.
+
+Khi chạy từ dòng lệnh, lỗi có vị trí được in theo dạng `file:line:col: message`. Sau đó là một dòng `name called from file:line:col` cho mỗi frame, theo cùng thứ tự. Ví dụ, `goawk 'function f(x){return 1/x} BEGIN{f(0)}'` in ra `<cmdline>:1:15: division by zero` rồi `f called from <cmdline>:1:33`. Khi chương trình gồm nhiều file `-f`, mỗi vị trí ghi tên file chứa nó và số dòng trong file đó, giống như lỗi parse.
