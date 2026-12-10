@@ -1,0 +1,1451 @@
+ www/src/ast_to_js.js       | 429 +++++++++++++++++++----------------
+ www/src/builtin_modules.js |  34 +--
+ www/src/py_exceptions.js   | 555 +++++++++++++++++++++++++++++++++++++--------
+ www/src/py_generator.js    |  44 +++-
+ www/src/py_utils.js        |   8 +-
+ 5 files changed, 746 insertions(+), 324 deletions(-)
+diff --git a/www/src/ast_to_js.js b/www/src/ast_to_js.js
+index 795d512..8a5193c 100644
+--- a/www/src/ast_to_js.js
++++ b/www/src/ast_to_js.js
+@@ -1573,6 +1573,7 @@ $B.ast.AsyncWith.prototype.to_js = function(scopes) {
+ 
+     function add_item(item, js) {
+         let id = make_id()
++        let exit_inum = add_to_positions(scopes, item.context_expr)
+         let s = prefix + `var mgr_${id} = ` +
+               $B.js_from_ast(item.context_expr, scopes) + ',\n'
+         indent(2)
+@@ -1605,15 +1606,19 @@ $B.ast.AsyncWith.prototype.to_js = function(scopes) {
+         s += prefix + `} catch (err_${id}) {\n`
+         indent()
+         s += prefix + `exc_${id} = false\n` +
+-             prefix + `err_${id} = $B.exception(err_${id}, frame)\n` +
+-             prefix + `var lineno_${id} = frame.$lineno\n` +
++             prefix + `err_${id} = $B.set_exc(err_${id}, frame)\n` +
++             prefix + `var lineno_${id} = frame.$lineno, inum_${id} = frame.inum\n` +
+              prefix + `frame.$lineno = ${lineno}\n` +
++             prefix + `frame.inum = ${exit_inum}\n` +
++             start_handler(id, `err_${id}`) +
+              prefix + `var $b = await $B.promise(aexit_${id}(mgr_${id}, $B.get_class(err_${id}), \n` +
+              prefix + tab.repeat(4) + `err_${id}, $B.$getattr(err_${id}, '__traceback__')))\n` +
+              prefix + `if (! $B.$bool($b)) {\n` +
+              prefix + tab + `frame.$lineno = lineno_${id}\n` +
++             prefix + tab + `frame.inum = inum_${id}\n` +
+              prefix + tab + `throw err_${id}\n` +
+-             prefix + `}\n`
++             prefix + `}\n` +
++             end_handler(id)
+         dedent()
+         s += prefix + `}\n`
+         dedent()
+@@ -1621,6 +1626,7 @@ $B.ast.AsyncWith.prototype.to_js = function(scopes) {
+         indent()
+         s += prefix + `if (exc_${id}) {\n` +
+              prefix + tab + `frame.$lineno = ${lineno}\n` +
++             prefix + tab + `frame.inum = ${exit_inum}\n` +
+              prefix + tab + `await $B.promise(aexit_${id}(mgr_${id}, _b_.None, _b_.None, _b_.None))\n` +
+              prefix + `}\n`
+         dedent()
+@@ -4000,7 +4006,9 @@ $B.ast.Pass.prototype.to_js = function() {
+ }
+ 
+ $B.ast.Raise.prototype.to_js = function(scopes) {
++    let inum = add_to_positions(scopes, this)
+     let js = prefix + `$B.set_lineno(frame, ${this.lineno})\n` +
++             prefix + `frame.inum = ${inum}\n` +
+              prefix + '$B.$raise('
+     if (! $B.is_none(this.exc)) {
+         js += $B.js_from_ast(this.exc, scopes)
+@@ -4128,14 +4136,38 @@ function handler_to_js(handler, scopes, err) {
+         prefix + tab + `delete locals.${mangled}\n` + prefix + '}\n'
+ }
+ 
++// Javascript code that runs the body of an "except" clause or of a "with"
++// exit: the exception exc is the exception being handled (see
++// $B.enter_exc), until "end_handler()"
++function start_handler(id, exc) {
++    let js = prefix + `var hs_${id} = $B.enter_exc(${exc})\n` +
++             prefix + 'try {\n'
++    indent()
++    return js
++}
++
++function end_handler(id) {
++    dedent()
++    return prefix + `} catch (herr_${id}) {\n` +
++           prefix + tab + `$B.chain_exc(herr_${id})\n` +
++           prefix + tab + `throw herr_${id}\n` +
++           prefix + `} finally {\n` +
++           prefix + tab + `$B.leave_exc(hs_${id})\n` +
++           prefix + `}\n`
++}
++
+ $B.ast.Try.prototype.to_js = function(scopes) {
+     compiler_check(this)
++    return try_to_js(this, scopes, false)
++}
++
++function try_to_js(node, scopes, star) {
+     let id = make_id(),
+-        has_except_handlers = this.handlers.length > 0,
+-        has_else = this.orelse.length > 0,
+-        has_finally = this.finalbody.length > 0
++        has_except_handlers = node.handlers.length > 0,
++        has_else = node.orelse.length > 0,
++        has_finally = node.finalbody.length > 0
+ 
+-    let js = prefix + `$B.set_lineno(frame, ${this.lineno})\n` +
++    let js = prefix + `$B.set_lineno(frame, ${node.lineno})\n` +
+              prefix + `try {\n`
+     indent()
+ 
+@@ -4150,8 +4182,18 @@ $B.ast.Try.prototype.to_js = function(scopes) {
+     if (has_else) {
+         js += prefix + `var failed${id} = false\n`
+     }
++    if (has_finally) {
++        // fexc is the exception that the "finally" clause runs for, if any
++        js += prefix + `var fexc_${id} = undefined\n` +
++              prefix + `try {\n`
++        indent()
++        if (has_except_handlers) {
++            js += prefix + `try {\n`
++            indent()
++        }
++    }
+ 
+-    js += add_body(this.body, scopes) + '\n'
++    js += add_body(node.body, scopes) + '\n'
+     dedent()
+     if (has_except_handlers) {
+         let err = 'err' + id
+@@ -4162,44 +4204,61 @@ $B.ast.Try.prototype.to_js = function(scopes) {
+         if (has_else) {
+             js += prefix + `failed${id} = true\n`
+         }
+-        let first = true,
+-            has_untyped_except = false
+-        for (var handler of this.handlers) {
+-            if (first) {
+-                js += prefix + 'if'
+-                first = false
+-            } else {
+-                js += prefix + '}else if'
+-            }
+-            js += `($B.set_lineno(frame, ${handler.lineno})`
+-            if (! $B.is_none(handler.type)) {
+-                js += ` && $B.is_exc(${err}, `
+-                if (handler.type instanceof $B.ast.Tuple) {
+-                    js += `${$B.js_from_ast(handler.type, scopes)}`
++        if (star) {
++            js += except_star_handlers(node, id, err, has_else, scopes)
++        } else {
++        // the exception is the one being handled while the type of the
++            // handlers are evaluated
++            js += start_handler(id, err)
++            let first = true,
++                has_untyped_except = false
++            for (var handler of node.handlers) {
++                if (first) {
++                    js += prefix + 'if'
++                    first = false
+                 } else {
+-                    js += `[${$B.js_from_ast(handler.type, scopes)}]`
++                    js += prefix + '}else if'
+                 }
+-                js += `)){\n`
+-            } else {
+-                has_untyped_except = true
+-                js += '){\n'
++                js += `($B.set_lineno(frame, ${handler.lineno})`
++                if (! $B.is_none(handler.type)) {
++                    js += ` && $B.is_exc(${err}, `
++                    if (handler.type instanceof $B.ast.Tuple) {
++                        js += `${$B.js_from_ast(handler.type, scopes)}`
++                    } else {
++                        js += `[${$B.js_from_ast(handler.type, scopes)}]`
++                    }
++                    js += `)){\n`
++                } else {
++                    has_untyped_except = true
++                    js += '){\n'
++                }
++                indent()
++                js += handler_to_js(handler, scopes, err)
++                if (! ($B.last(handler.body) instanceof $B.ast.Return)) {
++                    js += prefix + `$B.frame_obj = save_frame_obj_${id}\n`
++                }
++                dedent()
+             }
+-            indent()
+-            js += handler_to_js(handler, scopes, err)
+-            if (! ($B.last(handler.body) instanceof $B.ast.Return)) {
+-                // delete current exception
+-                js += prefix + '$B.del_exc(frame)\n'
+-                js += prefix + `$B.frame_obj = save_frame_obj_${id}\n`
++            if (! has_untyped_except) {
++                // handle other exceptions
++                js += prefix + `} else {\n` +
++                      prefix + tab + `throw ${err}\n`
+             }
+-            dedent()
++            // close last if
++            js += prefix + '}\n'
++            js += end_handler(id)
+         }
+-        if (! has_untyped_except) {
+-            // handle other exceptions
+-            js += prefix + `} else {\n` +
+-                  prefix + tab + `throw ${err}\n`
++        dedent()
++    }
++    if (has_finally) {
++        if (has_except_handlers) {
++            js += prefix + '}\n'
++            dedent()
+         }
+-        // close last if
+-        js += prefix + '}\n'
++        js += prefix + `} catch (fe_${id}) {\n` +
++              prefix + tab + `fexc_${id} = fe_${id}\n` +
++              prefix + tab + `throw fe_${id}\n` +
++              prefix + `}\n`
+         dedent()
+     }
+     if (has_else || has_finally) {
+@@ -4215,12 +4274,27 @@ $B.ast.Try.prototype.to_js = function(scopes) {
+             prefix + `if ($B.count_frames() < stack_length_${id}) {\n` +
+             prefix + tab + `exit = true\n` +
+             prefix + tab +`$B.frame_obj = $B.push_frame(frame)\n` +
+-            prefix + `}\n` +
+-            add_body(this.finalbody, scopes)
+-        if(this.finalbody.length > 0 &&
+-                ! ($B.last(this.finalbody) instanceof $B.ast.Return)){
++            prefix + `}\n`
++        // in the "finally" clause, the exception that is propagating is the
++        // exception being handled
++        finalbody += prefix + `var hs_${id} = fexc_${id} === undefined ? ` +
++            `undefined : $B.enter_exc($B.set_exc(fexc_${id}, frame))\n` +
++            prefix + `try {\n`
++        indent()
++        finalbody += add_body(node.finalbody, scopes)
++        dedent()
++        finalbody += '\n' + prefix + `} catch (herr_${id}) {\n` +
++            prefix + tab + `$B.chain_exc(herr_${id})\n` +
++            prefix + tab + `throw herr_${id}\n` +
++            prefix + `} finally {\n` +
++            prefix + tab + `if (hs_${id}) {\n` +
++            prefix + tab + tab + `$B.leave_exc(hs_${id})\n` +
++            prefix + tab + `}\n` +
++            prefix + `}`
++        if(node.finalbody.length > 0 &&
++                ! ($B.last(node.finalbody) instanceof $B.ast.Return)){
+             finalbody += '\n' + prefix + `if (exit) {\n` +
+-                         prefix + tab + `$B.leave_frame()\n` +
++                         prefix + tab + `$B.leave_frame(${star ? 'locals' : ''})\n` +
+                          prefix + `}`
+         }
+         // The 'else' clause is executed if no exception was raised, and if
+@@ -4229,7 +4303,18 @@ $B.ast.Try.prototype.to_js = function(scopes) {
+         let elsebody = prefix + `if($B.count_frames() == stack_length_${id} ` +
+                        `&& ! failed${id}){\n`
+         indent()
+-        elsebody += add_body(this.orelse, scopes)
++        if (has_finally) {
++            elsebody += prefix + `try {\n`
++            indent()
++        }
++        elsebody += add_body(node.orelse, scopes)
++        if (has_finally) {
++            dedent()
++            elsebody += '\n' + prefix + `} catch (fe_${id}) {\n` +
++                prefix + tab + `fexc_${id} = fe_${id}\n` +
++                prefix + tab + `throw fe_${id}\n` +
++                prefix + `}`
++        }
+         dedent()
+         elsebody += '\n' + prefix + '}' // close "if"
+ 
+@@ -4254,132 +4339,54 @@ $B.ast.Try.prototype.to_js = function(scopes) {
+     return js
+ }
+ 
+-$B.ast.TryStar.prototype.to_js = function(scopes) {
+-    // PEP 654 try...except*...
+-    let id = make_id(),
+-        has_except_handlers = this.handlers.length > 0,
+-        has_else = this.orelse.length > 0,
+-        has_finally = this.finalbody.length > 0
+-
+-    let js = prefix + `$B.set_lineno(frame, ${this.lineno})\n` +
+-             prefix + `try {\n`
+-    indent()
+-    // Save stack length. Used if there is an 'else' clause and no 'finally':
+-    // if the 'try' body ran without an exception and ended with a 'return',
+-    // don't execute the 'else' clause
+-    js += prefix + `var stack_length_${id} = $B.count_frames()\n`
+-
+-    // Save execution stack in case there are return statements and a finally
+-    // block
+-    if (has_finally) {
+-        js += prefix + `var save_frame_obj_${id} = $B.frame_obj\n`
+-    }
+-    if (has_else) {
+-        js += prefix + `var failed${id} = false\n`
+-    }
+-
+-    js += add_body(this.body, scopes) + '\n'
+-    if (has_except_handlers) {
+-        let err = 'err' + id
+-        dedent()
+-        js += prefix + '}' // close try
+-        js += `catch(${err}){\n`
++function except_star_handlers(node, id, err, has_else, scopes) {
++    // Code for the "except*" clauses, after the exception has been caught
++    // The exception is split by each handler in turn; the exceptions raised
++    // by handlers are collected, then combined with the part of the exception
++    // that was not handled
++    let js = prefix + `var orig_${id} = $B.exception(${err}),\n` +
++             prefix + tab + `rest_${id} = orig_${id},\n` +
++             prefix + tab + `raised_${id} = []\n`
++    for (let handler of node.handlers) {
++        let hid = make_id()
++        js += prefix + `$B.set_lineno(frame, ${handler.lineno})\n` +
++              prefix + `if (rest_${id} !== _b_.None) {\n`
+         indent()
+-        js += prefix + `$B.set_exc_and_trace(frame, ${err})\n` +
+-              prefix + `if (! $B.$isinstance(${err}, _b_.BaseExceptionGroup)) {\n` +
+-              prefix + tab + `${err} = _b_.BaseExceptionGroup.$factory(_b_.None, [${err}])\n` +
+-              prefix + '}\n' +
+-              prefix + `function fake_split(exc, condition) {\n` +
+-              prefix + tab + `return condition(exc) ? ` +
+-                  `$B.fast_tuple([exc, _b_.None]) : $B.fast_tuple([_b_.None, exc])\n` +
+-              prefix + '}\n'
+-        if (has_else) {
+-            js += prefix + `failed${id} = true\n`
+-        }
+-        for (let handler of this.handlers) {
+-            js += prefix + `$B.set_lineno(frame, ${handler.lineno})\n`
+-            if (! $B.is_none(handler.type)) {
+-                js += prefix + "var condition = function(exc) {\n" +
+-                      prefix + tab + "return $B.$isinstance(exc, " +
+-                      `${$B.js_from_ast(handler.type, scopes)})\n` +
+-                      prefix + "}\n" +
+-                      prefix + `var klass = $B.get_class(${err}),\n`
+-                indent()
+-                js += prefix + `split_method = $B.$getattr(klass, 'split'),\n` +
+-                      prefix + `split = $B.$call(split_method, ${err}, condition),\n` +
+-                      prefix + 'matching = split[0],\n' +
+-                      prefix + 'rest = split[1]\n'
+-                dedent()
+-                js += prefix + 'if (matching !== _b_.None) {\n'
+-                indent()
+-                js += prefix + 'for (var err of matching.excs) {\n'
+-                indent()
+-                js += handler_to_js(handler, scopes, err)
+-                if (! ($B.last(handler.body) instanceof $B.ast.Return)) {
+-                    // delete current exception
+-                    js += prefix + '$B.del_exc(frame)\n'
+-                }
+-                dedent()
+-                js += prefix + '}\n'
+-                dedent()
+-                js += prefix + '}\n'
+-                js += prefix + `${err} = rest\n`
+-            }
+-        }
+-        js += prefix + `if (${err} !== _b_.None) {\n` +
+-              prefix + tab + `throw ${err}\n` +
+-              prefix + '}\n'
+-        dedent()
+-    }
+-    if (has_else || has_finally) {
+-        js += prefix + '}' // close try
+-        js += 'finally{\n'
++        js += prefix + `var split_${hid} = $B.eg_match(rest_${id}, ` +
++                  `${$B.js_from_ast(handler.type, scopes)})\n` +
++              prefix + `rest_${id} = split_${hid}[1]\n` +
++              prefix + `if (split_${hid}[0] !== _b_.None) {\n`
+         indent()
+-        if (has_else && has_finally) {
+-            indent()
+-        }
+-        let finalbody = prefix + `var exit = false\n` +
+-                        prefix + `if ($B.count_frames() < stack_length_${id}) {\n` +
+-                        prefix + tab + `exit = true\n` +
+-                        prefix + tab + `$B.frame_obj = $B.push_frame(frame)\n` +
+-                        prefix + `}\n` +
+-                        add_body(this.finalbody, scopes)
+-        if (this.finalbody.length > 0 &&
+-                ! ($B.last(this.finalbody) instanceof $B.ast.Return)) {
+-            finalbody += '\n' + prefix + `if (exit) {\n` +
+-                         prefix + tab + `$B.leave_frame(locals)\n` +
+-                         prefix + `}`
+-        }
+-        // The 'else' clause is executed if no exception was raised, and if
+-        // there was no 'return' in the 'try' block (in which case the stack
+-        // was popped from)
+-        let elsebody = prefix + `if($B.count_frames() == stack_length_${id} ` +
+-                       `&& ! failed${id}){\n`
++        js += prefix + `var match_${hid} = split_${hid}[0]\n` +
++              prefix + `var hs_${hid} = $B.enter_exc(match_${hid})\n` +
++              prefix + `try {\n`
+         indent()
+-        elsebody += add_body(this.orelse, scopes)
++        js += handler_to_js(handler, scopes, `match_${hid}`)
+         dedent()
+-        elsebody += '\n' + prefix + '}' // close "if"
+-        if (has_else && has_finally) {
+-            dedent()
+-            js += prefix + `try {\n` +
+-                  elsebody + '\n' +
+-                  prefix + '}' + // close "try"
+-                  `finally{\n` + finalbody + '\n' +
+-                  prefix + '}'
+-        } else if (has_else && ! has_finally) {
+-            js += elsebody
+-        } else {
+-            js += finalbody
+-        }
++        js += prefix + `} catch (herr_${hid}) {\n` +
++              prefix + tab + `$B.chain_exc(herr_${hid})\n` +
++              prefix + tab + `raised_${id}.push($B.set_exc(herr_${hid}, frame))\n` +
++              prefix + `} finally {\n` +
++              prefix + tab + `$B.leave_exc(hs_${hid})\n` +
++              prefix + `}\n`
+         dedent()
+-        js += '\n' + prefix + '}\n' // close "finally"
+-    } else {
+-        js += prefix + '}\n' // close catch
++        js += prefix + `}\n`
++        dedent()
++        js += prefix + `}\n`
+     }
+-
++    js += prefix + `raised_${id}.push(rest_${id})\n` +
++          prefix + `var res_${id} = $B.prep_reraise_star(orig_${id}, raised_${id})\n` +
++          prefix + `if (res_${id} !== _b_.None) {\n` +
++          prefix + tab + `throw res_${id}\n` +
++          prefix + `}\n`
+     return js
+ }
+ 
++$B.ast.TryStar.prototype.to_js = function(scopes) {
++    // PEP 654 try...except*...
++    return try_to_js(this, scopes, true)
++}
++
+ $B.ast.Tuple.prototype.to_js = function(scopes) {
+     return list_or_tuple_to_js.bind(this)('$B.fast_tuple', scopes)
+ }
+@@ -4556,6 +4563,7 @@ $B.ast.With.prototype.to_js = function(scopes) {
+ 
+     function add_item(item, js) {
+         let id = make_id()
++        let exit_inum = add_to_positions(scopes, item.context_expr)
+         let s = prefix + `var mgr_${id} = ` +
+               $B.js_from_ast(item.context_expr, scopes) + ',\n' +
+               prefix + `klass = $B.get_class(mgr_${id})\n` +
+@@ -4597,16 +4605,20 @@ $B.ast.With.prototype.to_js = function(scopes) {
+         s += prefix + `} catch (err_${id}) {\n`
+         indent()
+         s += prefix + `exc_${id} = false\n` +
+-             prefix + `err_${id} = $B.exception(err_${id}, frame)\n` +
+-             prefix + `var lineno_${id} = frame.$lineno\n` +
++             prefix + `err_${id} = $B.set_exc(err_${id}, frame)\n` +
++             prefix + `var lineno_${id} = frame.$lineno, inum_${id} = frame.inum\n` +
+              prefix + `frame.$lineno = ${lineno}\n` +
++             prefix + `frame.inum = ${exit_inum}\n` +
++             start_handler(id, `err_${id}`) +
+              prefix + `var $b = $B.$call(exit_${id}, $B.get_class(err_${id}), ` +
+                   `err_${id}, \n` +
+              prefix + tab.repeat(4) + `$B.$getattr(err_${id}, '__traceback__'))\n` +
+              prefix + `if (! $B.$bool($b)) {\n` +
+              prefix + tab + `frame.$lineno = lineno_${id}\n` +
++             prefix + tab + `frame.inum = inum_${id}\n` +
+              prefix + tab + `throw err_${id}\n` +
+-             prefix + `}\n`
++             prefix + `}\n` +
++             end_handler(id)
+         dedent()
+         s += prefix + `}\n`
+         dedent()
+@@ -4614,7 +4626,8 @@ $B.ast.With.prototype.to_js = function(scopes) {
+         indent()
+         s += (in_generator ? prefix + `locals.$context_managers.pop()\n` : '') +
+              prefix + `if (exc_${id}) {\n` +
+-             prefix + tab + `frame.$lineno = ${lineno}\n`
++             prefix + tab + `frame.$lineno = ${lineno}\n` +
++             prefix + tab + `frame.inum = ${exit_inum}\n`
+         indent()
+         s += prefix + `try {\n` +
+              prefix + tab + `$B.$call(exit_${id}, _b_.None, _b_.None, _b_.None)\n` +
+@@ -4740,13 +4753,23 @@ $B.ast.YieldFrom.prototype.to_js = function(scopes) {
+             }
+         }
+         if (! failed${n}) {
++            // the delegation of close() and throw() to the sub-iterator is
++            // done without the state of the exception being handled in this
++            // generator, as in CPython
++            var state${n} = $B.exc_state
+             while (true) {
+-                var failed1${n} = false
++                var thrown${n} = null
+                 try {
+                     $B.leave_frame()
++                    state${n}.delegating = true
+                     var _s${n} = yield _y${n}
+-                    $B.frame_obj = $B.push_frame(frame)
++                    state${n}.delegating = false
+                 } catch (_e) {
++                    state${n}.delegating = false
++                    thrown${n} = _e
++                }
++                if (thrown${n} !== null) {
++                    var _e = thrown${n}
+                     $B.set_exc(_e, frame)
+                     if ($B.is_exc(_e, _b_.GeneratorExit)) {
+                         var failed2${n} = false
+@@ -4754,53 +4777,61 @@ $B.ast.YieldFrom.prototype.to_js = function(scopes) {
+                             var _m${n} = $B.$getattr(_i${n}, "close")
+                         } catch (_e1) {
+                             failed2${n} = true
+-                            if ($B.is_exc(_e1, _b_.AttributeError)) {
++                            if (! $B.is_exc(_e1, _b_.AttributeError)) {
+                                 throw _e1
+                             }
+                         }
+                         if (! failed2${n}) {
+-                            $B.$call(_m${n})
+-                        }
+-                        throw _e
+-                    } else if ($B.is_exc(_e, _b_.BaseException)) {
+-                        var sys_module = $B.imported._sys,
+-                            _x${n} = $B.module_getattr(sys_module, 'exc_info')()
+-                        var failed3${n} = false
+-                        try {
+-                            var _m${n} = $B.$getattr(_i${n}, "throw")
+-                        } catch (err) {
+-                            failed3${n} = true
+-                            if ($B.is_exc(err, [_b_.AttributeError])) {
+-                                throw err
+-                            }
+-                        }
+-                        if (! failed3${n}) {
++                            $B.exc_state = state${n}.prev
+                             try {
+-                                _y${n} = $B.$call(_m${n}, ..._b_.list.$factory(_x${n}))
+-                            } catch (err) {
+-                                if ($B.is_exc(err, [_b_.StopIteration])) {
+-                                    _r${n} = $B.$getattr(err, "value")
+-                                    break
+-                                }
+-                                throw err
++                                $B.$call(_m${n})
++                            } finally {
++                                $B.exc_state = state${n}
+                             }
+                         }
++                        throw _e
+                     }
+-                }
+-                if (! failed1${n}) {
++                    _e = $B.exception(_e)
++                    var _x${n} = [$B.get_class(_e), _e,
++                        $B.$getattr(_e, "__traceback__")]
++                    var failed3${n} = false
+                     try {
+-                        if (_s${n} === _b_.None) {
+-                            _y${n} = _b_.next(_i${n})
+-                        } else {
+-                            _y${n} = $B.$call($B.$getattr(_i${n}, "send"), _s${n})
++                        var _m${n} = $B.$getattr(_i${n}, "throw")
++                    } catch (err) {
++                        failed3${n} = true
++                        if (! $B.is_exc(err, [_b_.AttributeError])) {
++                            throw err
+                         }
++                    }
++                    if (failed3${n}) {
++                        throw _e
++                    }
++                    $B.exc_state = state${n}.prev
++                    try {
++                        _y${n} = $B.$call(_m${n}, ..._b_.list.$factory(_x${n}))
+                     } catch (err) {
+                         if ($B.is_exc(err, [_b_.StopIteration])) {
+                             _r${n} = $B.$getattr(err, "value")
+                             break
+                         }
+                         throw err
++                    } finally {
++                        $B.exc_state = state${n}
++                    }
++                    continue
++                }
++                try {
++                    if (_s${n} === _b_.None) {
++                        _y${n} = _b_.next(_i${n})
++                    } else {
++                        _y${n} = $B.$call($B.$getattr(_i${n}, "send"), _s${n})
++                    }
++                } catch (err) {
++                    if ($B.is_exc(err, [_b_.StopIteration])) {
++                        _r${n} = $B.$getattr(err, "value")
++                        break
+                     }
++                    throw err
+                 }
+             }
+         }
+diff --git a/www/src/builtin_modules.js b/www/src/builtin_modules.js
+index 0b94058..aa79c3a 100644
+--- a/www/src/builtin_modules.js
++++ b/www/src/builtin_modules.js
+@@ -808,17 +808,10 @@
+             return $B.$call(hook, ...arguments)
+         },
+         exc_info: function() {
+-            var frame_obj = $B.frame_obj,
+-                frame,
+-                exc
+-            while (frame_obj !== null) {
+-                frame = frame_obj.frame
+-                exc = frame.$current_exception
+-                if (exc) {
+-                    return _b_.tuple.$factory([$B.get_class(exc), exc,
+-                        $B.$getattr(exc, "__traceback__")])
+-                }
+-                frame_obj = frame_obj.prev
++            var exc = $B.handled_exc()
++            if (exc !== undefined) {
++                return _b_.tuple.$factory([$B.get_class(exc), exc,
++                    $B.$getattr(exc, "__traceback__")])
+             }
+             return _b_.tuple.$factory([_b_.None, _b_.None, _b_.None])
+         },
+@@ -826,18 +819,8 @@
+             $B.show_error(exc_value)
+         },
+         exception: function() {
+-            var frame_obj = $B.frame_obj,
+-                frame,
+-                exc
+-            while (frame_obj !== null) {
+-                frame = frame_obj.frame
+-                exc = frame.$current_exception
+-                if (exc !== undefined) {
+-                    return exc
+-                }
+-                frame_obj = frame_obj.prev
+-            }
+-            return _b_.None
++            var exc = $B.handled_exc()
++            return exc === undefined ? _b_.None : exc
+         },
+         executable: $B.brython_path + 'brython.js',
+         float_repr_style: 'short',
+@@ -873,10 +856,13 @@
+         },
+         last_exc: {
+             __get__: function() {
++                if ($B.last_exc !== undefined) {
++                    return $B.last_exc
++                }
+                 return $B.module_getattr($B.imported._sys, 'exception')()
+             },
+             __set__: function(value) {
+-                $B.frame_obj.frame.$current_exception = value
++                $B.last_exc = value
+             }
+         },
+         lazy_modules: $B.lazy_modules,
+diff --git a/www/src/py_exceptions.js b/www/src/py_exceptions.js
+index 74fd62e..5c792cf 100644
+--- a/www/src/py_exceptions.js
++++ b/www/src/py_exceptions.js
+@@ -3,12 +3,124 @@
+ 
+ var _b_ = $B.builtins
+ 
+-$B.del_exc = function(frame) {
+-    delete frame.$current_exception
++// State of the exception being handled, like the exc_info stack of CPython.
++// Each state is {exc, prev}: "exc" is the exception handled by the innermost
++// "except" or "finally" clause that is running in the state's owner (the
++// main program or a generator), or undefined. A function call does not
++// create a new state; a generator pushes its own state each time it is
++// resumed, and pops it when it yields or ends.
++$B.exc_state = {exc: undefined, prev: null}
++
++// Innermost exception being handled (undefined if none)
++$B.handled_exc = function() {
++    var state = $B.exc_state
++    while (state !== null) {
++        if (state.exc !== undefined) {
++            return state.exc
++        }
++        state = state.prev
++    }
++    return undefined
++}
++
++// Set the context of exception "exc" to the exception "handled" being
++// handled, like _PyErr_SetObject(): break the cycle if "exc" is already in
++// the chain of contexts of "handled"
++$B.set_context = function(exc, handled) {
++    if (handled === undefined || handled === exc) {
++        return
++    }
++    var o = handled,
++        slow_o = o,
++        slow_update = false,
++        context
++    while ((context = o.__context__) !== undefined && context !== _b_.None) {
++        if (context === exc) {
++            o.__context__ = _b_.None
++            break
++        }
++        o = context
++        if (o === slow_o) {
++            // pre-existing cycle
++            break
++        }
++        if (slow_update) {
++            slow_o = slow_o.__context__
++        }
++        slow_update = ! slow_update
++    }
++    exc.__context__ = handled
++}
++
++// Set the context of an exception that has just been raised, if it has not
++// been done yet (it is done by "raise" and $B.RAISE, but exceptions can be
++// thrown by other Javascript code)
++$B.chain_exc = function(exc) {
++    if (exc !== null && typeof exc == 'object' && ! exc.$chained &&
++            exc.ob_type !== undefined) {
++        exc.$chained = true
++        $B.set_context(exc, $B.handled_exc())
++    }
++    return exc
++}
++
++// Used by the "except" clauses. Make exc the handled exception; returns
++// the data used by $B.leave_exc() to restore the previous state
++$B.enter_exc = function(exc) {
++    exc = $B.chain_exc(exc)
++    var state = $B.exc_state,
++        res = {state, saved: state.exc}
++    state.exc = exc
++    return res
++}
++
++$B.leave_exc = function(data) {
++    data.state.exc = data.saved
++}
++
++$B.push_exc_state = function(state) {
++    state.prev = $B.exc_state
++    $B.exc_state = state
++}
++
++$B.pop_exc_state = function(state) {
++    $B.exc_state = state.prev
++    state.prev = null
++}
++
++// PEP 479: a StopIteration that propagates out of a generator is replaced by
++// a RuntimeError
++$B.generator_stop_error = function(err) {
++    var exc = $B.EXC(_b_.RuntimeError, "generator raised StopIteration")
++    exc.__cause__ = exc.__context__ = err
++    exc.suppress_context = true
++    exc.$chained = true
++    return exc
+ }
+ 
+ $B.set_exc = function(exc, frame) {
+-    exc.__traceback__ = exc.__traceback__ === _b_.None ? make_tb() : exc.__traceback__
++    if (exc.__traceback__ === _b_.None) {
++        exc.__traceback__ = exc.$tb_set = exc.$full_tb = make_tb()
++    }
++    if (exc.$tb_set !== undefined && exc.__traceback__ === exc.$tb_set &&
++            frame !== undefined) {
++        // The traceback of the exception starts at the frame that handles it,
++        // or in which it is propagating; $full_tb is the list of the frames
++        // from the first one in the stack
++        var tb = exc.$full_tb
++        while (tb !== _b_.None && tb.tb_frame !== frame) {
++            tb = tb.tb_next
++        }
++        if (tb !== _b_.None) {
++            exc.__traceback__ = exc.$tb_set = tb
++            if (! tb.$done) {
++                // the position is the one where the exception passes
++                tb.$done = true
++                tb.tb_lineno = frame.$lineno
++                tb.tb_lasti = frame.inum ?? -1
++            }
++        }
++    }
+     if (exc.ob_type === undefined) {
+         console.log('no class', exc)
+     }
+@@ -25,15 +137,14 @@ $B.set_exc = function(exc, frame) {
+             console.log(exc.stack)
+         }
+         throw Error(msg)
+-    } else {
+-        frame.$current_exception = $B.exception(exc)
+     }
++    return $B.exception(exc)
+ }
+ 
+ $B.set_exc_and_trace = function(frame, exc) {
+     $B.set_exc(exc, frame)
+     if ((! exc.$in_trace_func) && frame.$f_trace !== _b_.None) {
+-        frame.$f_trace = $B.trace_exception()
++        frame.$f_trace = $B.trace_exception($B.exception(exc))
+     }
+ }
+ 
+@@ -44,8 +155,7 @@ $B.set_exc_and_leave = function(frame, exc) {
+ }
+ 
+ $B.get_exc = function() {
+-    var frame = $B.frame_obj.frame
+-    return frame.$current_exception
++    return $B.handled_exc()
+ }
+ 
+ $B.set_exception_offsets = function(exc, position) {
+@@ -56,42 +166,44 @@ $B.set_exception_offsets = function(exc, position) {
+ }
+ 
+ $B.$raise = function(arg, cause) {
+-    // Used for "raise" without specifying an exception.
+-    // If there is an exception in the stack, use it, else throw a simple
+-    // Exception
+-    var active_exc = $B.get_exc()
++    // Used for "raise" with or without an exception, and "raise ... from"
++    var active_exc = $B.handled_exc()
+     if (arg === undefined) {
++        // "raise" without argument: reraise the exception being handled,
++        // without changing its context
+         if (active_exc !== undefined) {
+             throw active_exc
+         }
+         $B.RAISE(_b_.RuntimeError, "No active exception to reraise")
++    }
++    var exc
++    if ($B.$isinstance(arg, _b_.BaseException)) {
++        exc = arg
++    } else if ($B.is_type(arg) && _b_.issubclass(arg, _b_.BaseException)) {
++        exc = $B.$call(arg)
++        if (! $B.$isinstance(exc, _b_.BaseException)) {
++            $B.RAISE(_b_.TypeError, "calling " + _b_.repr(arg) +
++                " should have returned an instance of BaseException, not " +
++                $B.class_name(exc))
++        }
+     } else {
+-        if ($B.$isinstance(arg, _b_.BaseException)) {
+-            if($B.is_exc(arg, _b_.StopIteration) &&
+-                    $B.frame_obj.frame.$is_generator){
+-                // PEP 479
+-                arg = $B.EXC(_b_.RuntimeError, "generator raised StopIteration")
+-            }
+-            arg.__context__ = active_exc === undefined ? _b_.None : active_exc
+-            arg.__cause__ = cause || _b_.None
+-            arg.suppress_context = cause !== undefined
+-            throw arg
+-        } else if ($B.is_type(arg) && _b_.issubclass(arg, _b_.BaseException)) {
+-            if (arg === _b_.StopIteration) {
+-                if ($B.frame_obj.frame[1].$is_generator) {
+-                    // PEP 479
+-                    $B.RAISE(_b_.RuntimeError, "generator raised StopIteration")
+-                }
+-            }
+-            var exc = $B.$call(arg)
+-            exc.__context__ = active_exc === undefined ? _b_.None : active_exc
+-            exc.__cause__ = cause || _b_.None
+-            exc.suppress_context = cause !== undefined
+-            throw exc
+-        } else {
+-            $B.RAISE(_b_.TypeError, "exceptions must derive from BaseException")
++        $B.RAISE(_b_.TypeError, "exceptions must derive from BaseException")
++    }
++    if (cause !== undefined) {
++        if ($B.is_type(cause) && _b_.issubclass(cause, _b_.BaseException)) {
++            cause = $B.$call(cause)
++        } else if (cause !== _b_.None &&
++                ! $B.$isinstance(cause, _b_.BaseException)) {
++            $B.RAISE(_b_.TypeError,
++                "exception causes must derive from BaseException")
+         }
++        exc.__cause__ = cause
++        exc.suppress_context = true
+     }
++    exc.$chained = true
++    exc.$raised = true
++    $B.set_context(exc, active_exc)
++    throw exc
+ }
+ 
+ $B.print_stack = function(frame_obj) {
+@@ -502,6 +614,8 @@ $B.RAISE = function(error_type, message) {
+         ? $B.$call(error_type)
+         : $B.$call(error_type, message)
+     exc.stack = Error().stack
++    exc.$chained = true
++    $B.set_context(exc, $B.handled_exc())
+     throw exc
+ }
+ 
+@@ -519,7 +633,8 @@ $B.RAISE_ATTRIBUTE_ERROR = function(message, obj, name) {
+ }
+ 
+ $B.EXC = function(error_type, message) {
+-    return $B.$call(error_type, message)
++    return message === undefined ? $B.$call(error_type)
++                                 : $B.$call(error_type, message)
+ }
+ 
+ // built-in exceptions
+@@ -1193,7 +1308,7 @@ $B.offer_suggestions_for_modulenotfound = function(name) {
+ _b_.BaseExceptionGroup.$factory = function(msg, excs) {
+     var res = _b_.BaseExceptionGroup.tp_new(
+         _b_.BaseExceptionGroup,
+-        [msg, $B.fast_tuple(excs)],
++        [msg, Array.isArray(excs) && excs.ob_type === undefined ? $B.$list(excs) : excs],
+         $B.empty_dict()
+     )
+     return res
+@@ -1281,58 +1396,175 @@ BaseExceptionGroup_funcs.derive = function(self, excs) {
+     return $B.$call(_b_.BaseExceptionGroup, ...init_args)
+ }
+ 
+-BaseExceptionGroup_funcs.split = function(self, condition) {
+-    // condition is a function applied to exceptions
+-    // returns (matching_be, non_matching_be)
+-    var matching_excs = [],
+-        non_matching_excs = []
+-    for (var exc of self.excs) {
+-        if ($B.$isinstance(exc, _b_.BaseExceptionGroup)) {
+-            var subsplit = BaseExceptionGroup_funcs.split(exc, condition),
+-                matching = subsplit[0],
+-                non_matching = subsplit[1]
+-            if (matching === _b_.None) {
+-                non_matching_excs.push(exc)
+-            } else if (matching.excs.length == exc.excs.length) {
+-                matching_excs.push(exc)
+-            } else {
+-                if (matching.excs.length > 0) {
+-                    matching_excs = matching_excs.concat(matching)
+-                }
+-                if (non_matching.excs.length > 0) {
+-                    non_matching_excs = non_matching_excs.concat(non_matching)
+-                }
+-            }
+-        } else if (condition(exc)) {
+-            matching_excs.push(exc)
+-        } else {
+-            non_matching_excs.push(exc)
+-        }
++// Function used by split() and subgroup() to test an exception. condition
++// is a type, a tuple of types, or a callable that is not a class
++function get_matcher(condition) {
++    var is_exc_class = x => $B.is_type(x) && _b_.issubclass(x, _b_.BaseException)
++    if (! $B.is_type(condition) && _b_.callable(condition)) {
++        return exc => $B.$bool($B.$call(condition)(exc))
++    } else if (is_exc_class(condition) ||
++            (_b_.isinstance(condition, _b_.tuple) &&
++             Array.from($B.make_js_iterator(condition)).every(is_exc_class))) {
++        return exc => _b_.isinstance(exc, condition)
++    }
++    $B.RAISE(_b_.TypeError, "expected an exception type, a tuple of " +
++        "exception types, or a callable (other than a class)")
++}
++
++// Copy the metadata of exception group "orig" to "eg"
++function copy_eg_metadata(eg, orig) {
++    eg.$chained = true
++    eg.__traceback__ = orig.__traceback__
++    eg.$tb_set = orig.$tb_set
++    eg.$full_tb = orig.$full_tb
++    eg.__cause__ = orig.__cause__
++    eg.__context__ = orig.__context__
++    // like PyException_SetCause()
++    eg.suppress_context = true
++    var notes = $B.$getattr(orig, '__notes__', null)
++    if (notes !== null) {
++        $B.$setattr(eg, '__notes__', notes)
++    }
++}
++
++function eg_subset(orig, excs) {
++    var eg = $B.$call($B.$getattr(orig, 'derive'), $B.$list(excs))
++    if (! $B.$isinstance(eg, _b_.BaseExceptionGroup)) {
++        $B.RAISE(_b_.TypeError,
++            "derive must return an instance of BaseExceptionGroup")
+     }
+-    if (matching_excs.length == 0) {
+-        matching_excs = _b_.None
++    copy_eg_metadata(eg, orig)
++    return eg
++}
++
++// Returns [match, rest] for exception exc (a group or not), "matcher" being
++// a Javascript function
++function eg_split(exc, matcher) {
++    if (matcher(exc)) {
++        return [exc, _b_.None]
+     }
+-    if (non_matching_excs.length == 0) {
+-        non_matching_excs = _b_.None
++    if (! $B.$isinstance(exc, _b_.BaseExceptionGroup)) {
++        return [_b_.None, exc]
+     }
+-    var res = []
+-    for (var item of [matching_excs, non_matching_excs]) {
+-        if (item === _b_.None) {
+-            res.push(item)
+-        } else {
+-            var eg = _b_.BaseExceptionGroup.tp_new(_b_.BaseExceptionGroup,
+-                [self.msg, $B.$list(item)])
+-            eg.__cause__ = self.__cause__
+-            eg.__context__ = self.__context__
+-            eg.__traceback__ = self.__traceback__
+-            res.push(eg)
++    var matching = [],
++        non_matching = []
++    for (var item of exc.excs) {
++        var [m, r] = eg_split(item, matcher)
++        if (m !== _b_.None) {
++            matching.push(m)
++        }
++        if (r !== _b_.None) {
++            non_matching.push(r)
+         }
+     }
+-    return $B.fast_tuple(res)
++    return [matching.length > 0 ? eg_subset(exc, matching) : _b_.None,
++            non_matching.length > 0 ? eg_subset(exc, non_matching) : _b_.None]
++}
++
++BaseExceptionGroup_funcs.split = function(self, condition) {
++    var [m, r] = eg_split(self, get_matcher(condition))
++    return $B.fast_tuple([m, r])
+ }
+ 
+ BaseExceptionGroup_funcs.subgroup = function(self, condition) {
+-    return BaseExceptionGroup_funcs.split(self, condition)[0]
++    return eg_split(self, get_matcher(condition))[0]
++}
++
++// For "except*": split exception exc, which can be a naked exception, with
++// the exception type or tuple of types "type". Returns [match, rest]
++$B.eg_match = function(exc, type) {
++    var is_exc_class = x => $B.is_type(x) && _b_.issubclass(x, _b_.BaseException)
++    var types = _b_.isinstance(type, _b_.tuple) ?
++        Array.from($B.make_js_iterator(type)) : [type]
++    if (! types.every(is_exc_class)) {
++        $B.RAISE(_b_.TypeError, "catching classes that do not inherit " +
++            "from BaseException is not allowed")
++    }
++    if (types.some(x => _b_.issubclass(x, _b_.BaseExceptionGroup))) {
++        $B.RAISE(_b_.TypeError, "catching ExceptionGroup with except* " +
++            "is not allowed. Use except instead.")
++    }
++    if (! $B.$isinstance(exc, _b_.BaseExceptionGroup)) {
++        if (! _b_.isinstance(exc, type)) {
++            return [_b_.None, exc]
++        }
++        // naked exception: wrap it in a group
++        var wrapped = _b_.BaseExceptionGroup.$factory('', $B.fast_tuple([exc]))
++        wrapped.__traceback__ = exc.__traceback__
++        wrapped.$tb_set = exc.$tb_set
++        wrapped.$full_tb = exc.$full_tb
++        wrapped.$chained = true
++        return [wrapped, _b_.None]
++    }
++    var res = $B.$call($B.$getattr(exc, 'split'), type)
++    return [res[0], res[1]]
++}
++
++function same_metadata(e, orig) {
++    var notes = (x) => $B.$getattr(x, '__notes__', null)
++    return ! e.$raised &&
++        notes(e) === notes(orig) &&
++        e.__traceback__ === orig.__traceback__ &&
++        e.__cause__ === orig.__cause__ &&
++        e.__context__ === orig.__context__
++}
++
++function leaf_exceptions(exc, leaves) {
++    if ($B.$isinstance(exc, _b_.BaseExceptionGroup)) {
++        for (var item of exc.excs) {
++            leaf_exceptions(item, leaves)
++        }
++    } else {
++        leaves.add(exc)
++    }
++    return leaves
++}
++
++// Called at the end of "except*" clauses: orig is the exception that was
++// caught, excs is the list of the exceptions raised by the handlers, followed
++// by the part of orig that was not handled (or None). Returns the exception
++// to raise, or None
++$B.prep_reraise_star = function(orig, excs) {
++    if (! $B.$isinstance(orig, _b_.BaseExceptionGroup)) {
++        // naked exception: at most 1 handler was executed
++        return excs[0]
++    }
++    var raised = [],
++        reraised = []
++    for (var exc of excs) {
++        if (exc === _b_.None) {
++            continue
++        }
++        (same_metadata(exc, orig) ? reraised : raised).push(exc)
++    }
++    var reraised_eg = _b_.None
++    if (reraised.length > 0) {
++        var leaves = new Set()
++        for (var exc of reraised) {
++            leaf_exceptions(exc, leaves)
++        }
++        reraised_eg = eg_split(orig, exc => leaves.has(exc))[0]
++    }
++    if (raised.length == 1 && reraised_eg === _b_.None) {
++        return raised[0]
++    }
++    if (raised.length > 0) {
++        if (reraised_eg !== _b_.None) {
++            raised.push(reraised_eg)
++        }
++        var res = _b_.BaseExceptionGroup.$factory('', raised)
++        res.$chained = true
++        // the group is raised without adding the current frame to its
++        // traceback
++        var frames = make_frames_list()
++        frames.shift()
++        var tb = make_tb(frames)
++        if (tb !== _b_.None) {
++            res.__traceback__ = res.$tb_set = res.$full_tb = tb
++        }
++        return res
++    }
++    return reraised_eg
+ }
+ 
+ _b_.BaseExceptionGroup.classmethods = ["__class_getitem__"]
+@@ -1673,12 +1905,10 @@ function trace_from_stack(err) {
+             var lines = src.split('\n')
+             // PEP 657
+             var positions = false
+-            if (! is_syntax_error && frame.inum && frame.positions) {
++            var inum = tb.tb_lasti === undefined ? frame.inum : tb.tb_lasti
++            if (! is_syntax_error && inum > 0 && frame.positions) {
+                 positions = $B.decode_position(
+-                    frame.positions[Math.floor(frame.inum / 2)])
+-                if (test) {
+-                    console.log('has inum', frame.inum, 'positions', positions)
+-                }
++                    frame.positions[Math.floor(inum / 2)])
+             }
+             if (positions) {
+                 let [lineno, end_lineno, col_offset, end_col_offset] = positions
+@@ -1848,8 +2078,11 @@ function _find_keyword_typos(err) {
+     }
+ }
+ 
+-$B.error_trace = function(err) {
+-    var trace = '',
++// Returns [stack, only]: the traceback (with its header) and the description
++// of the exception, as in traceback.TracebackException.format_exception_only()
++function error_trace_parts(err) {
++    var stack_end,
++        trace = '',
+         has_stack = err.__traceback__ !== _b_.None
+ 
+     var debug = $B.get_option('debug', err)
+@@ -1863,6 +2096,7 @@ $B.error_trace = function(err) {
+     }
+     if ($B.is_exc(err, [_b_.SyntaxError, _b_.IndentationError])) {
+         trace += trace_from_stack(err)
++        stack_end = trace.length
+         if (err.args.length > 0) {
+             var filename = err.filename,
+                 line = err.text
+@@ -1907,7 +2141,8 @@ $B.error_trace = function(err) {
+         trace += `${$B.get_name($B.get_class(err))}: ${err.args[0] ?? '<no detail available>'}`
+     } else if ($B.get_class(err) !== $B.JSObj) {
+         var name = $B.$getattr($B.get_class(err), '__qualname__')
+-        trace += trace_from_stack(err)
++        trace += has_stack ? trace_from_stack(err) : ''
++        stack_end = trace.length
+         var args_str = _b_.str.$factory(err)
+         trace += name + (args_str ? ': ' + args_str : '')
+         if ($B.is_exc(err, _b_.NameError)) {
+@@ -1944,7 +2179,145 @@ $B.error_trace = function(err) {
+             trace += err.$js_exc.stack
+         }
+     }
+-    return trace
++    stack_end = stack_end ?? 0
++    try {
++        var notes = $B.$getattr(err, '__notes__', null)
++        if (notes !== null && notes !== _b_.None) {
++            for (var note of $B.make_js_iterator(notes)) {
++                trace += '\n' + (typeof note == 'string' ? note : _b_.str.$factory(note))
++            }
++        }
++    } catch (notes_err) {
++        // ignore
++    }
++    return [trace.substr(0, stack_end), trace.substr(stack_end)]
++}
++
++
++var cause_message = "\nThe above exception was the direct cause " +
++        "of the following exception:\n\n",
++    context_message = "\nDuring handling of the above exception, " +
++        "another exception occurred:\n\n"
++
++// Same algorithm as traceback.TracebackException: a tree of exceptions, in
++// which the exceptions already seen are not repeated
++function make_trace_tree(exc) {
++    var seen = new Set()
++    var make = function(e) {
++        seen.add(e)
++        return {exc: e, cause: null, context: null, exceptions: null}
++    }
++    var is_exc = x => x !== undefined && x !== _b_.None && x !== null
++    var top = make(exc),
++        queue = [top]
++    while (queue.length > 0) {
++        var te = queue.pop(),
++            e = te.exc
++        if (is_exc(e.__cause__) && ! seen.has(e.__cause__)) {
++            te.cause = make(e.__cause__)
++        }
++        if (te.cause === null && ! e.suppress_context &&
++                is_exc(e.__context__) && ! seen.has(e.__context__)) {
++            te.context = make(e.__context__)
++        }
++        if (e.ob_type !== undefined && $B.$isinstance(e, _b_.BaseExceptionGroup)) {
++            te.exceptions = Array.from(e.excs).map(make)
++        }
++        if (te.cause) {
++            queue.push(te.cause)
++        }
++        if (te.context) {
++            queue.push(te.context)
++        }
++        if (te.exceptions) {
++            queue.push(...te.exceptions)
++        }
++    }
++    return top
++}
++
++function indent_text(text, indent) {
++    if (indent === '') {
++        return text
++    }
++    return text.split(/(?<=\n)/).map(line => indent + line).join('')
++}
++
++function format_trace_tree(te, ctx, out) {
++    // Same as traceback.TracebackException.format()
++    var chain = []
++    while (te) {
++        var next = te.cause ? te.cause : te.context
++        chain.push([te.cause ? cause_message : (te.context ? context_message : null), te])
++        te = next
++    }
++    var emit = function(text, margin_char) {
++        var indent = ' '.repeat(2 * ctx.depth)
++        if (ctx.depth) {
++            indent += (margin_char ?? '|') + ' '
++        }
++        out.push(indent_text(text, indent))
++    }
++    for (var [msg, te] of chain.reverse()) {
++        if (msg !== null) {
++            emit(msg)
++        }
++        var [stack, only] = error_trace_parts($B.exception(te.exc))
++        if (te.exceptions === null) {
++            emit(stack + only + '\n')
++        } else if (ctx.depth > 10) {
++            emit("... (max_group_depth is 10)\n")
++        } else {
++            var is_toplevel = ctx.depth == 0
++            if (is_toplevel) {
++                ctx.depth++
++            }
++            if (stack) {
++                var header_end = stack.indexOf('\n') + 1
++                emit('Exception Group ' + stack.substr(0, header_end),
++                    is_toplevel ? '+' : undefined)
++                emit(stack.substr(header_end))
++            }
++            emit(only + '\n')
++            var nb = te.exceptions.length,
++                n = nb <= 15 ? nb : 16
++            ctx.need_close = false
++            for (var i = 0; i < n; i++) {
++                var last = i == n - 1
++                if (last) {
++                    ctx.need_close = true
++                }
++                var truncated = i >= 15,
++                    title = truncated ? '...' : `${i + 1}`
++                out.push(' '.repeat(2 * ctx.depth) + (i == 0 ? '+-' : '  ') +
++                    `+---------------- ${title} ----------------\n`)
++                ctx.depth++
++                if (! truncated) {
++                    format_trace_tree(te.exceptions[i], ctx, out)
++                } else {
++                    var remaining = nb - 15
++                    emit(`and ${remaining} more exception` +
++                        `${remaining > 1 ? 's' : ''}\n`)
++                }
++                if (last && ctx.need_close) {
++                    out.push(' '.repeat(2 * ctx.depth) +
++                        "+------------------------------------\n")
++                    ctx.need_close = false
++                }
++                ctx.depth--
++            }
++            if (is_toplevel) {
++                ctx.depth = 0
++            }
++        }
++    }
++}
++
++$B.error_trace = function(err) {
++    var out = []
++    format_trace_tree(make_trace_tree(err), {depth: 0, need_close: false}, out)
++    var res = out.join('')
++    return res.endsWith('\n') ? res.substr(0, res.length - 1) : res
+ }
+ 
+ $B.get_stderr = function() {
+diff --git a/www/src/py_generator.js b/www/src/py_generator.js
+index 04d2cfa..adc3115 100644
+--- a/www/src/py_generator.js
++++ b/www/src/py_generator.js
+@@ -154,15 +154,20 @@ generator_funcs.close = function(self) {
+     if (self.$frame) {
+         $B.frame_obj = $B.push_frame(self.$frame)
+     }
++    var exit_exc = $B.EXC(_b_.GeneratorExit)
++    $B.set_context(exit_exc, $B.handled_exc())
+     try {
+-        $B.generator.tp_funcs.throw(self, $B.EXC(_b_.GeneratorExit))
++        $B.generator.tp_funcs.throw(self, exit_exc)
+     } catch (err) {
++        $B.frame_obj = save_frame_obj
+         if (! $B.is_exc(err, [_b_.GeneratorExit, _b_.StopIteration])) {
+-            $B.frame_obj = save_frame_obj
+-            $B.RAISE(_b_.RuntimeError, "generator ignored GeneratorExit")
++            throw err
+         }
++        return _b_.None
+     }
++    // the generator yielded a value
+     $B.frame_obj = save_frame_obj
++    $B.RAISE(_b_.RuntimeError, "generator ignored GeneratorExit")
+ }
+ 
+ generator_funcs.gi_code_get = function(self) {
+@@ -227,13 +232,23 @@ function resume(self, value) {
+     if (self.$frame) {
+         $B.frame_obj = $B.push_frame(self.$frame)
+     }
++    // the exception being handled in the generator is kept between 2 runs
++    var exc_state = gen.$exc_state ??= {exc: undefined, prev: null}
++    $B.push_exc_state(exc_state)
+     try {
+         var res = gen.next(value)
+     } catch (err) {
+         gen.$finished = true
++        gen.gi_running = false
++        $B.chain_exc(err)
++        if ($B.is_exc(err, [_b_.StopIteration])) {
++            err = $B.generator_stop_error(err)
++        }
++        $B.pop_exc_state(exc_state)
+         $B.frame_obj = save_frame_obj
+         throw err
+     }
++    $B.pop_exc_state(exc_state)
+     // Call leave_frame to handle context managers
+     if ($B.frame_obj !== null && $B.frame_obj.frame === self.$frame) {
+         $B.leave_frame()
+@@ -290,7 +305,28 @@ generator_funcs.throw = function(self) {
+     if (self.$frame) {
+         $B.frame_obj = $B.push_frame(self.$frame)
+     }
+-    var res = gen.throw(exc)
++    var exc_state = gen.$exc_state ??= {exc: undefined, prev: null}
++    $B.push_exc_state(exc_state)
++    // like _PyErr_ChainStackItem(): the context of the exception is the
++    // exception being handled by the generator
++    if (! exc_state.delegating) {
++        exc.$chained = true
++        $B.set_context(exc, exc_state.exc)
++    }
++    try {
++        var res = gen.throw(exc)
++    } catch (err) {
++        gen.$finished = true
++        gen.gi_running = false
++        $B.chain_exc(err)
++        if ($B.is_exc(err, [_b_.StopIteration])) {
++            err = $B.generator_stop_error(err)
++        }
++        $B.pop_exc_state(exc_state)
++        $B.frame_obj = save_frame_obj
++        throw err
++    }
++    $B.pop_exc_state(exc_state)
+     $B.frame_obj = save_frame_obj
+     if (res.done) {
+         $B.RAISE(_b_.StopIteration, res.value)
+diff --git a/www/src/py_utils.js b/www/src/py_utils.js
+index acbd662..1af8818 100644
+--- a/www/src/py_utils.js
++++ b/www/src/py_utils.js
+@@ -1614,13 +1614,12 @@ $B.enter_frame = function(frame, __file__, lineno) {
+     }
+ }
+ 
+-$B.trace_exception = function() {
++$B.trace_exception = function(exc) {
+     var frame = $B.frame_obj.frame
+     if (frame[0] == $B.tracefunc.$current_frame_id) {
+         return _b_.None
+     }
+-    var trace_func = frame.$f_trace,
+-        exc = frame.$current_exception
++    var trace_func = frame.$f_trace
+     return trace_func(frame, 'exception', $B.fast_tuple([
+         $B.get_class(exc), exc, $B.traceback.$factory(exc)]))
+ }
+@@ -1691,9 +1690,6 @@ $B.leave_frame = function(arg) {
+             }
+         }
+     }
+-    if (frame.$current_exception) {
+-        delete frame.$current_exception
+-    }
+     return _b_.None
+ }
+ 

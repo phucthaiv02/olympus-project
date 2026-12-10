@@ -1,0 +1,410 @@
+ execution.go           | 199 +++++++++++++++++++++++++++++++++++++++++--------
+ partial_errors_test.go | 102 +++++++++++++++++++++++++
+ 2 files changed, 269 insertions(+), 32 deletions(-)
+diff --git a/execution.go b/execution.go
+index e5df775..6dc822d 100644
+--- a/execution.go
++++ b/execution.go
+@@ -5,6 +5,7 @@ import (
+ 	"errors"
+ 	"fmt"
+ 	"os"
++	"strconv"
+ 	"strings"
+ 	"sync"
+ 	"sync/atomic"
+@@ -124,27 +125,75 @@ func (q *queryExecution) executeRootStep(step *QueryPlanStep) error {
+ 		timeTaken: time.Since(reqStart),
+ 	}
+ 
+-	if err != nil {
++	if err != nil && (!isGraphqlErrors(err) || data == nil) {
+ 		return nil
+ 	}
+ 
+ 	for _, childStep := range step.Then {
+-		boundaryIDs, err := extractAndDedupeBoundaryIDs(data, childStep.InsertionPoint, childStep.ParentType)
++		locations, err := collectBoundaryLocations(data, childStep.InsertionPoint, childStep.ParentType, nil, nil)
+ 		if err != nil {
+ 			return err
+ 		}
+-		if len(boundaryIDs) == 0 {
++		if len(locations) == 0 {
+ 			continue
+ 		}
+ 
+ 		childStep := childStep
+ 		q.group.Go(func() error {
+-			return q.executeChildStep(childStep, boundaryIDs)
++			return q.executeChildStep(childStep, locations)
+ 		})
+ 	}
+ 	return nil
+ }
+ 
++func isGraphqlErrors(err error) bool {
++	var gqlErrs GraphqlErrors
++	return errors.As(err, &gqlErrs)
++}
++
++// boundaryLocations maps a boundary id to every path in the client response where
++// the object with that id appears.
++type boundaryLocations map[string][]ast.Path
++
++func collectBoundaryLocations(data interface{}, insertionPoint []string, parentType string, path ast.Path, locs boundaryLocations) (boundaryLocations, error) {
++	if locs == nil {
++		locs = boundaryLocations{}
++	}
++	if data == nil {
++		return locs, nil
++	}
++	switch ptr := data.(type) {
++	case []interface{}:
++		for i, inner := range ptr {
++			p := append(append(ast.Path{}, path...), ast.PathIndex(i))
++			if _, err := collectBoundaryLocations(inner, insertionPoint, parentType, p, locs); err != nil {
++				return nil, err
++			}
++		}
++		return locs, nil
++	case map[string]interface{}:
++		if len(insertionPoint) > 0 {
++			p := append(append(ast.Path{}, path...), ast.PathName(insertionPoint[0]))
++			return collectBoundaryLocations(ptr[insertionPoint[0]], insertionPoint[1:], parentType, p, locs)
++		}
++		tpe, err := boundaryTypeFromMap(ptr)
++		if err != nil {
++			return nil, err
++		}
++		if tpe != parentType {
++			return locs, nil
++		}
++		id, err := boundaryIDFromMap(ptr)
++		if err != nil {
++			return nil, err
++		}
++		locs[id] = append(locs[id], append(ast.Path{}, path...))
++		return locs, nil
++	default:
++		return nil, fmt.Errorf("collectBoundaryLocations: unexpected type: %T", ptr)
++	}
++}
++
+ func (q *queryExecution) writeExecutionResult(step *QueryPlanStep, data interface{}, err error) {
+ 	result := executionResult{
+ 		ServiceURL:     step.ServiceURL,
+@@ -158,7 +207,12 @@ func (q *queryExecution) writeExecutionResult(step *QueryPlanStep, data interfac
+ 	q.results <- result
+ }
+ 
+-func (q *queryExecution) executeChildStep(step *QueryPlanStep, boundaryIDs []string) error {
++func (q *queryExecution) executeChildStep(step *QueryPlanStep, locations boundaryLocations) error {
++	boundaryIDs := make([]string, 0, len(locations))
++	for id := range locations {
++		boundaryIDs = append(boundaryIDs, id)
++	}
++
+ 	newRequestCount := atomic.AddInt32(&q.requestCount, 1)
+ 	if newRequestCount > q.maxRequest {
+ 		return fmt.Errorf("exceeded max requests of %v", q.maxRequest)
+@@ -176,14 +230,35 @@ func (q *queryExecution) executeChildStep(step *QueryPlanStep, boundaryIDs []str
+ 	}
+ 
+ 	data, err := q.executeBoundaryQuery(documents, step.ServiceURL, variables, boundaryField)
+-	q.writeExecutionResult(step, data, err)
++	result := executionResult{
++		ServiceURL:     step.ServiceURL,
++		InsertionPoint: step.InsertionPoint,
++		Data:           data,
++	}
++	if err != nil {
++		result.Errors = q.createGQLErrorsWithPaths(step, err, func(path ast.Path) []ast.Path {
++			if len(path) < 2 || path[0] != ast.PathName("_result") {
++				return nil
++			}
++			idx, ok := path[1].(ast.PathIndex)
++			if !ok || int(idx) < 0 || int(idx) >= len(boundaryIDs) {
++				return nil
++			}
++			var paths []ast.Path
++			for _, loc := range locations[boundaryIDs[idx]] {
++				paths = append(paths, append(append(ast.Path{}, loc...), path[2:]...))
++			}
++			return paths
++		})
++	}
++	q.results <- result
+ 	step.executionResult = &executionStepResult{
+ 		executed:  true,
+ 		error:     err,
+ 		timeTaken: time.Since(reqStart),
+ 	}
+ 
+-	if err != nil {
++	if err != nil && !isGraphqlErrors(err) {
+ 		return nil
+ 	}
+ 
+@@ -195,16 +270,34 @@ func (q *queryExecution) executeChildStep(step *QueryPlanStep, boundaryIDs []str
+ 			if err != nil {
+ 				return err
+ 			}
+-			boundaryIDs, err := extractAndDedupeBoundaryIDs(nonNilBoundaryResults, boundaryResultInsertionPoint, childStep.ParentType)
+-			if err != nil {
+-				return err
++			childLocations := boundaryLocations{}
++			for _, r := range nonNilBoundaryResults {
++				rm, ok := r.(map[string]interface{})
++				if !ok {
++					return fmt.Errorf("a single boundary result should be a map[string]interface{}")
++				}
++				id, err := boundaryIDFromMap(rm)
++				if err != nil {
++					return err
++				}
++				rel, err := collectBoundaryLocations(rm, boundaryResultInsertionPoint, childStep.ParentType, nil, nil)
++				if err != nil {
++					return err
++				}
++				for childID, relPaths := range rel {
++					for _, parentLoc := range locations[id] {
++						for _, relPath := range relPaths {
++							childLocations[childID] = append(childLocations[childID], append(append(ast.Path{}, parentLoc...), relPath...))
++						}
++					}
++				}
+ 			}
+-			if len(boundaryIDs) == 0 {
++			if len(childLocations) == 0 {
+ 				continue
+ 			}
+ 			childStep := childStep
+ 			q.group.Go(func() error {
+-				return q.executeChildStep(childStep, boundaryIDs)
++				return q.executeChildStep(childStep, childLocations)
+ 			})
+ 		}
+ 	}
+@@ -225,8 +318,9 @@ func extractNonNilBoundaryResults(data []interface{}) []interface{} {
+ }
+ 
+ func (q *queryExecution) executeBoundaryQuery(documents []string, serviceURL string, variables map[string]interface{}, boundaryFieldGetter BoundaryField) ([]interface{}, error) {
+-	output := make([]interface{}, 0)
+ 	if !boundaryFieldGetter.Array {
++		output := make([]interface{}, 0)
++		var gqlErrs GraphqlErrors
+ 		for _, document := range documents {
+ 			req := NewRequest(document).
+ 				WithVariables(variables).
+@@ -237,12 +331,38 @@ func (q *queryExecution) executeBoundaryQuery(documents []string, serviceURL str
+ 			partialData := make(map[string]interface{})
+ 			err := q.graphqlClient.Request(q.ctx, serviceURL, req, &partialData)
+ 			if err != nil {
+-				return nil, err
++				var ge GraphqlErrors
++				if !errors.As(err, &ge) {
++					return nil, err
++				}
++				// rewrite "_N" aliases to the ["_result", N] form used by array boundary fields
++				for _, e := range ge {
++					if len(e.Path) > 0 {
++						if name, ok := e.Path[0].(ast.PathName); ok && strings.HasPrefix(string(name), "_") {
++							if n, convErr := strconv.Atoi(string(name)[1:]); convErr == nil {
++								e.Path = append(ast.Path{ast.PathName("_result"), ast.PathIndex(n)}, e.Path[1:]...)
++							}
++						}
++					}
++					gqlErrs = append(gqlErrs, e)
++				}
+ 			}
+-			for _, value := range partialData {
+-				output = append(output, value)
++			// keep results ordered by their alias index
++			for key, value := range partialData {
++				n, convErr := strconv.Atoi(strings.TrimPrefix(key, "_"))
++				if convErr != nil {
++					output = append(output, value)
++					continue
++				}
++				for len(output) <= n {
++					output = append(output, nil)
++				}
++				output[n] = value
+ 			}
+ 		}
++		if len(gqlErrs) > 0 {
++			return output, gqlErrs
++		}
+ 		return output, nil
+ 	}
+ 
+@@ -265,6 +385,13 @@ func (q *queryExecution) executeBoundaryQuery(documents []string, serviceURL str
+ }
+ 
+ func (q *queryExecution) createGQLErrors(step *QueryPlanStep, err error) gqlerror.List {
++	return q.createGQLErrorsWithPaths(step, err, nil)
++}
++
++// createGQLErrorsWithPaths builds gateway errors from err. If resolvePath is set, it maps each
++// service error path to the paths in the client response where the error must be reported
++// (one error per path); when it returns nothing the service path is kept as is.
++func (q *queryExecution) createGQLErrorsWithPaths(step *QueryPlanStep, err error, resolvePath func(ast.Path) []ast.Path) gqlerror.List {
+ 	var path ast.Path
+ 	for _, p := range step.InsertionPoint {
+ 		path = append(path, ast.PathName(p))
+@@ -290,23 +417,31 @@ func (q *queryExecution) createGQLErrors(step *QueryPlanStep, err error) gqlerro
+ 	switch {
+ 	case errors.As(err, &gqlErr):
+ 		for _, ge := range gqlErr {
+-			extensions := ge.Extensions
+-			if extensions == nil {
+-				extensions = make(map[string]interface{})
++			paths := []ast.Path{ge.Path}
++			if resolvePath != nil {
++				if resolved := resolvePath(ge.Path); len(resolved) > 0 {
++					paths = resolved
++				}
++			}
++			for _, p := range paths {
++				extensions := make(map[string]interface{}, len(ge.Extensions)+4)
++				for k, v := range ge.Extensions {
++					extensions[k] = v
++				}
++				extensions["selectionSet"] = formatSelectionSetSingleLine(q.ctx, q.schema, step.SelectionSet)
++				extensions["selectionPath"] = path
++				extensions["serviceName"] = step.ServiceName
++				extensions["serviceUrl"] = step.ServiceURL
++
++				outputErrs = append(outputErrs, &gqlerror.Error{
++					Err:        err,
++					Message:    ge.Message,
++					Path:       p,
++					Locations:  locs,
++					Extensions: extensions,
++					Rule:       "",
++				})
+ 			}
+-			extensions["selectionSet"] = formatSelectionSetSingleLine(q.ctx, q.schema, step.SelectionSet)
+-			extensions["selectionPath"] = path
+-			extensions["serviceName"] = step.ServiceName
+-			extensions["serviceUrl"] = step.ServiceURL
+-
+-			outputErrs = append(outputErrs, &gqlerror.Error{
+-				Err:        err,
+-				Message:    ge.Message,
+-				Path:       ge.Path,
+-				Locations:  locs,
+-				Extensions: extensions,
+-				Rule:       "",
+-			})
+ 		}
+ 		return outputErrs
+ 
+diff --git a/partial_errors_test.go b/partial_errors_test.go
+new file mode 100644
+index 0000000..cc66a46
+--- /dev/null
++++ b/partial_errors_test.go
+@@ -0,0 +1,102 @@
++package bramble
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func partialErrorsService(t *testing.T, name, schema string, handler func(query string) string) *httptest.Server {
++	t.Helper()
++	enc, err := json.Marshal(schema)
++	require.NoError(t, err)
++	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		var body struct{ Query string }
++		_ = json.NewDecoder(r.Body).Decode(&body)
++		if strings.Contains(body.Query, "service") {
++			fmt.Fprintf(w, `{"data":{"service":{"schema":%s,"version":"1","name":"%s"}}}`, enc, name)
++			return
++		}
++		fmt.Fprint(w, handler(body.Query))
++	}))
++}
++
++func TestPartialDataWithErrors(t *testing.T) {
++	a := partialErrorsService(t, "svc-a", `
++		directive @boundary on OBJECT | FIELD_DEFINITION
++		type Service { name: String! version: String! schema: String! }
++		type Movie @boundary { id: ID! title: String }
++		type Person @boundary { id: ID! name: String }
++		type Query {
++			service: Service!
++			movies: [Movie!]!
++			movie(id: ID!): Movie @boundary
++			person(id: ID!): Person @boundary
++		}`, func(q string) string {
++		switch {
++		case strings.Contains(q, "movies"):
++			return `{"data":{"movies":[
++				{"_bramble_id":"1","_bramble__typename":"Movie","title":"a"},
++				{"_bramble_id":"2","_bramble__typename":"Movie","title":"b"},
++				{"_bramble_id":"3","_bramble__typename":"Movie","title":"c"},
++				{"_bramble_id":"2","_bramble__typename":"Movie","title":"b"}]}}`
++		default:
++			return `{"data":{"_0":{"_bramble_id":"p","_bramble__typename":"Person","name":null}},
++				"errors":[{"message":"name failed","path":["_0","name"]}]}`
++		}
++	})
++	defer a.Close()
++	b := partialErrorsService(t, "svc-b", `
++		directive @boundary on OBJECT | FIELD_DEFINITION
++		type Service { name: String! version: String! schema: String! }
++		type Person @boundary { id: ID! }
++		type Review { author: Person }
++		type Movie @boundary { id: ID! rating: Int reviews: [Review] }
++		type Query { service: Service! movies(ids: [ID!]!): [Movie]! @boundary person(id: ID!): Person @boundary }`, func(q string) string {
++		return `{"data":{"_result":[
++			{"_bramble_id":"1","_bramble__typename":"Movie","rating":1,"reviews":[]},
++			{"_bramble_id":"2","_bramble__typename":"Movie","rating":null,"reviews":[{"author":{"_bramble_id":"p","_bramble__typename":"Person"}}]},
++			{"_bramble_id":"3","_bramble__typename":"Movie","rating":3,"reviews":[]}]},
++			"errors":[{"message":"rating failed","path":["_result",1,"rating"]}]}`
++	})
++	defer b.Close()
++
++	es := NewExecutableSchema(nil, 50, NewClient(), NewService(a.URL), NewService(b.URL))
++	require.NoError(t, es.UpdateSchema(context.TODO(), true))
++	rec := httptest.NewRecorder()
++	req := httptest.NewRequest(http.MethodPost, "/query", strings.NewReader(
++		`{"query":"{ movies { title rating reviews { author { name } } } }"}`))
++	req.Header.Set("Content-Type", "application/json")
++	NewGateway(es, nil).Router(&Config{}).ServeHTTP(rec, req)
++
++	var resp struct {
++		Data   map[string]interface{}
++		Errors []struct {
++			Message string
++			Path    []interface{}
++		}
++	}
++	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp), rec.Body.String())
++	movies := resp.Data["movies"].([]interface{})
++	assert.Len(t, movies, 4)
++	assert.Equal(t, "c", movies[2].(map[string]interface{})["title"])
++	assert.EqualValues(t, 3, movies[2].(map[string]interface{})["rating"])
++
++	var got []string
++	for _, e := range resp.Errors {
++		got = append(got, fmt.Sprint(e.Message, e.Path))
++	}
++	assert.ElementsMatch(t, []string{
++		"rating failed[movies 1 rating]",
++		"rating failed[movies 3 rating]",
++		"name failed[movies 1 reviews 0 author name]",
++		"name failed[movies 3 reviews 0 author name]",
++	}, got, rec.Body.String())
++}

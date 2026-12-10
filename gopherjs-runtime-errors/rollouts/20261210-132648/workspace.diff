@@ -1,0 +1,998 @@
+ compiler/expressions.go                 | 149 ++++++++++++----
+ compiler/natives/src/runtime/runtime.go |  15 ++
+ compiler/prelude/goroutines.js          |  32 ++--
+ compiler/prelude/prelude.js             | 108 ++++++++++--
+ compiler/prelude/types.js               |   9 +-
+ compiler/statements.go                  |  59 ++++++-
+ compiler/utils.go                       |  19 +-
+ tests/runtime_errors_test.go            | 303 ++++++++++++++++++++++++++++++++
+ 8 files changed, 610 insertions(+), 84 deletions(-)
+diff --git a/compiler/expressions.go b/compiler/expressions.go
+index a2c6587..f5ec009 100644
+--- a/compiler/expressions.go
++++ b/compiler/expressions.go
+@@ -281,11 +281,20 @@ func (fc *funcContext) translateExpr(expr ast.Expr) *expression {
+ 				// To allow a slice to be recreated from a `&s[i]` via casting a pointer back into the slice or using `unsafe.Slice`,
+ 				// we have to create pointer objects via `$indexPtr` even if the element is a struct or array, meaning ignore the `opIsStructOrArray` case.
+ 				if _, ok := fc.typeOf(x.X).Underlying().(*types.Slice); ok {
+-					pattern := rangeCheck("$indexPtr(%1e.$array, %1e.$offset + %2f, %3s)", fc.pkgCtx.Types[x.Index].Value != nil, false)
++					pattern := rangeCheck("$indexPtr(%1e.$array, %1e.$offset + %2f, %3s)", fc.pkgCtx.Types[x.Index].Value != nil, "%1e.$length", false)
+ 					return fc.formatExpr(pattern, x.X, x.Index, fc.typeName(exprType))
+ 				}
+-				pattern := rangeCheck("$indexPtr(%1e, %2f, %3s)", fc.pkgCtx.Types[x.Index].Value != nil, true)
+-				return fc.formatExpr(pattern, x.X, x.Index, fc.typeName(exprType))
++				switch t := fc.typeOf(x.X).Underlying().(type) {
++				case *types.Pointer:
++					// Bounds are checked first, then the pointer is checked for nil.
++					arr := t.Elem().Underlying().(*types.Array)
++					pattern := rangeCheck("(%1e.nilCheck, $indexPtr(%1e, %2f, %3s))", fc.pkgCtx.Types[x.Index].Value != nil, strconv.FormatInt(arr.Len(), 10), true)
++					return fc.formatExpr(pattern, x.X, x.Index, fc.typeName(exprType))
++				case *types.Array:
++					pattern := rangeCheck("$indexPtr(%1e, %2f, %3s)", fc.pkgCtx.Types[x.Index].Value != nil, strconv.FormatInt(t.Len(), 10), true)
++					return fc.formatExpr(pattern, x.X, x.Index, fc.typeName(exprType))
++				}
++				panic(fmt.Errorf("unhandled address-of index expression on %T", fc.typeOf(x.X)))
+ 			case *ast.StarExpr:
+ 				return fc.translateExpr(x.X)
+ 			default:
+@@ -356,9 +365,9 @@ func (fc *funcContext) translateExpr(expr ast.Expr) *expression {
+ 				case token.REM:
+ 					return fc.formatExpr("$div64(%e, %e, true)", e.X, e.Y)
+ 				case token.SHL:
+-					return fc.formatExpr("$shiftLeft64(%e, %f)", e.X, e.Y)
++					return fc.formatExpr("$shiftLeft64(%e, %s)", e.X, fc.shiftCount(e.Y))
+ 				case token.SHR:
+-					return fc.formatExpr("$shiftRight%s(%e, %f)", toJavaScriptType(basic), e.X, e.Y)
++					return fc.formatExpr("$shiftRight%s(%e, %s)", toJavaScriptType(basic), e.X, fc.shiftCount(e.Y))
+ 				case token.EQL:
+ 					return fc.formatExpr("(%1h === %2h && %1l === %2l)", e.X, e.Y)
+ 				case token.LSS:
+@@ -433,15 +442,18 @@ func (fc *funcContext) translateExpr(expr ast.Expr) *expression {
+ 				if v := fc.pkgCtx.Types[e.Y].Value; v != nil {
+ 					i, _ := constant.Uint64Val(constant.ToInt(v))
+ 					if i >= 32 {
++						if e.Op == token.SHR && !isUnsigned(basic) {
++							return fc.fixNumber(fc.formatParenExpr("%e >> 31", e.X), basic)
++						}
+ 						return fc.formatExpr("0")
+ 					}
+ 					return fc.fixNumber(fc.formatExpr("%e %s %s", e.X, op, strconv.FormatUint(i, 10)), basic)
+ 				}
+ 				if e.Op == token.SHR && !isUnsigned(basic) {
+-					return fc.fixNumber(fc.formatParenExpr("%e >> $min(%f, 31)", e.X, e.Y), basic)
++					return fc.fixNumber(fc.formatParenExpr("%e >> $min(%s, 31)", e.X, fc.shiftCount(e.Y)), basic)
+ 				}
+ 				y := fc.newLocalVariable("y")
+-				return fc.fixNumber(fc.formatExpr("(%s = %f, %s < 32 ? (%e %s %s) : 0)", y, e.Y, y, e.X, op, y), basic)
++				return fc.fixNumber(fc.formatExpr("(%s = %s, %s < 32 ? (%e %s %s) : 0)", y, fc.shiftCount(e.Y), y, e.X, op, y), basic)
+ 			case token.AND, token.OR:
+ 				if isUnsigned(basic) {
+ 					return fc.formatParenExpr("(%e %t %e) >>> 0", e.X, e.Op, e.Y)
+@@ -506,24 +518,22 @@ func (fc *funcContext) translateExpr(expr ast.Expr) *expression {
+ 	case *ast.IndexExpr:
+ 		switch t := fc.typeOf(e.X).Underlying().(type) {
+ 		case *types.Pointer:
+-			if _, ok := t.Elem().Underlying().(*types.Array); !ok {
++			arr, ok := t.Elem().Underlying().(*types.Array)
++			if !ok {
+ 				// Should never happen in type-checked code.
+ 				panic(fmt.Errorf("non-array pointers can't be used with index expression"))
+ 			}
+-			// Rewrite arrPtr[i] → (*arrPtr)[i] to concentrate array dereferencing
+-			// logic in one place.
+-			x := &ast.StarExpr{
+-				Star: e.X.Pos(),
+-				X:    e.X,
+-			}
+-			astutil.SetType(fc.pkgCtx.Info.Info, t.Elem(), x)
+-			e.X = x
+-			return fc.translateExpr(e)
++			// The bounds are checked before the pointer is checked for nil, in the same
++			// order as Go does it. Nil array pointers don't have a `nilCheck` property
++			// value, reading it causes a panic.
++			constIndex := fc.pkgCtx.Types[e.Index].Value != nil
++			pattern := rangeCheck("(%1e.nilCheck, %1e[%2f])", constIndex, strconv.FormatInt(arr.Len(), 10), true)
++			return fc.formatExpr(pattern, e.X, e.Index)
+ 		case *types.Array:
+-			pattern := rangeCheck("%1e[%2f]", fc.pkgCtx.Types[e.Index].Value != nil, true)
++			pattern := rangeCheck("%1e[%2f]", fc.pkgCtx.Types[e.Index].Value != nil, strconv.FormatInt(t.Len(), 10), true)
+ 			return fc.formatExpr(pattern, e.X, e.Index)
+ 		case *types.Slice:
+-			return fc.formatExpr(rangeCheck("%1e.$array[%1e.$offset + %2f]", fc.pkgCtx.Types[e.Index].Value != nil, false), e.X, e.Index)
++			return fc.formatExpr(rangeCheck("%1e.$array[%1e.$offset + %2f]", fc.pkgCtx.Types[e.Index].Value != nil, "%1e.$length", false), e.X, e.Index)
+ 		case *types.Map:
+ 			if typesutil.IsJsObject(fc.typeOf(e.Index)) {
+ 				fc.pkgCtx.errList = append(fc.pkgCtx.errList, types.Error{Fset: fc.pkgCtx.fileSet, Pos: e.Index.Pos(), Msg: "cannot use js.Object as map key"})
+@@ -546,7 +556,7 @@ func (fc *funcContext) translateExpr(expr ast.Expr) *expression {
+ 				fc.zeroValue(t.Elem()),
+ 			)
+ 		case *types.Basic:
+-			return fc.formatExpr("%e.charCodeAt(%f)", e.X, e.Index)
++			return fc.formatExpr(rangeCheck("%1e.charCodeAt(%2f)", fc.pkgCtx.Types[e.Index].Value != nil, "%1e.length", false), e.X, e.Index)
+ 		case *types.Signature:
+ 			switch u := e.X.(type) {
+ 			case *ast.Ident:
+@@ -579,30 +589,56 @@ func (fc *funcContext) translateExpr(expr ast.Expr) *expression {
+ 			case e.Low == nil && e.High == nil:
+ 				return fc.translateExpr(e.X)
+ 			case e.Low == nil:
+-				return fc.formatExpr("$substring(%e, 0, %f)", e.X, e.High)
++				return fc.formatExpr("$substring(%e, 0, %x)", e.X, e.High)
+ 			case e.High == nil:
+-				return fc.formatExpr("$substring(%e, %f)", e.X, e.Low)
++				return fc.formatExpr("$substring(%e, %x)", e.X, e.Low)
+ 			default:
+-				return fc.formatExpr("$substring(%e, %f, %f)", e.X, e.Low, e.High)
++				return fc.formatExpr("$substring(%e, %x, %x)", e.X, e.Low, e.High)
+ 			}
+ 		}
+-		slice := fc.translateConversionToSlice(e.X, exprType)
+-		switch {
+-		case e.Low == nil && e.High == nil:
+-			return fc.formatExpr("%s", slice)
+-		case e.Low == nil:
+-			if e.Max != nil {
+-				return fc.formatExpr("$subslice(%s, 0, %f, %f)", slice, e.High, e.Max)
+-			}
+-			return fc.formatExpr("$subslice(%s, 0, %f)", slice, e.High)
+-		case e.High == nil:
+-			return fc.formatExpr("$subslice(%s, %f)", slice, e.Low)
++		var slice *expression
++		isArray, isPtr := false, false
++		switch t := fc.typeOf(e.X).Underlying().(type) {
++		case *types.Array:
++			isArray = true
++			slice = fc.translateConversionToSlice(e.X, exprType)
++		case *types.Pointer:
++			// Slicing a pointer to an array: the nil check must happen after the
++			// slice bounds are checked, so a nil pointer is converted into a
++			// placeholder slice that $subslice() panics on after it checked the bounds.
++			isArray, isPtr = true, true
++			arr := t.Elem().Underlying().(*types.Array)
++			ptr := fc.newLocalVariable("_ptr")
++			slice = fc.formatExpr("((%1s = %2e) === %3s.nil ? $nilArrayPtrSlice(%4s, %5d) : new %4s(%1s))",
++				ptr, e.X, fc.typeName(fc.typeOf(e.X)), fc.typeName(exprType), arr.Len())
+ 		default:
+-			if e.Max != nil {
+-				return fc.formatExpr("$subslice(%s, %f, %f, %f)", slice, e.Low, e.High, e.Max)
+-			}
+-			return fc.formatExpr("$subslice(%s, %f, %f)", slice, e.Low, e.High)
++			slice = fc.translateConversionToSlice(e.X, exprType)
++		}
++		// Arguments of $subslice are: slice, low, high, max, isArray.
++		// Missing indices are passed as undefined.
++		args := []string{slice.String()}
++		idx := func(x ast.Expr) string {
++			if x == nil {
++				return "undefined"
++			}
++			return fc.formatExpr("%x", x).String()
++		}
++		if e.Low == nil && e.High == nil && !isPtr {
++			return fc.formatExpr("%s", slice)
++		}
++		args = append(args, idx(e.Low), idx(e.High))
++		if e.Max != nil {
++			args = append(args, idx(e.Max))
++		} else if isArray {
++			args = append(args, "undefined")
+ 		}
++		if isArray {
++			args = append(args, "true")
++		}
++		for len(args) > 1 && args[len(args)-1] == "undefined" {
++			args = args[:len(args)-1]
++		}
++		return fc.formatExpr("$subslice(%s)", strings.Join(args, ", "))
+ 
+ 	case *ast.SelectorExpr:
+ 		sel, ok := fc.selectionOf(e)
+@@ -824,6 +860,10 @@ func (fc *funcContext) translateExpr(expr ast.Expr) *expression {
+ 		if _, isTuple := exprType.(*types.Tuple); isTuple {
+ 			return fc.formatExpr("$assertType(%e, %s, true)", e.X, fc.typeName(t))
+ 		}
++		if _, isInterface := t.Underlying().(*types.Interface); !isInterface {
++			// The static type of the operand is reported when the assertion fails.
++			return fc.formatExpr("$assertType(%e, %s, false, %s)", e.X, fc.typeName(t), fc.typeName(fc.typeOf(e.X)))
++		}
+ 		return fc.formatExpr("$assertType(%e, %s)", e.X, fc.typeName(t))
+ 
+ 	case *ast.Ident:
+@@ -1503,6 +1543,18 @@ func (fc *funcContext) internalize(s *expression, t types.Type) *expression {
+ 	return fc.formatExpr("$internalize(%s, %s)", s, fc.typeName(t))
+ }
+ 
++// shiftCount translates the right operand of a shift expression, panicking at
++// run time if it is a negative number.
++func (fc *funcContext) shiftCount(y ast.Expr) *expression {
++	if fc.pkgCtx.Types[y].Value != nil {
++		return fc.formatExpr("%f", y)
++	}
++	if basic, ok := fc.typeOf(y).Underlying().(*types.Basic); ok && isUnsigned(basic) {
++		return fc.formatExpr("%f", y)
++	}
++	return fc.formatExpr("(%1f < 0 ? $throwNegativeShift() : %1f)", y)
++}
++
+ func (fc *funcContext) formatExpr(format string, a ...any) *expression {
+ 	return fc.formatExprInternal(format, a, false)
+ }
+@@ -1535,7 +1587,7 @@ func (fc *funcContext) formatExprInternal(format string, a []any, parens bool) *
+ 	counts := make([]int, len(a))
+ 	processFormat(func(b, k uint8, n int) {
+ 		switch k {
+-		case 'e', 'f', 'h', 'l', 'r', 'i':
++		case 'e', 'f', 'h', 'l', 'r', 'i', 'x':
+ 			counts[n]++
+ 		}
+ 	})
+@@ -1605,6 +1657,25 @@ func (fc *funcContext) formatExprInternal(format string, a []any, parens bool) *
+ 				return
+ 			}
+ 			writeExpr("")
++		case 'x':
++			// An index or bounds value that is passed to the run-time error
++			// helpers: same as 'f', except that 64-bit integers are not flattened
++			// into a (potentially imprecise) JS number.
++			e := a[n].(ast.Expr)
++			is64 := false
++			if basic, ok := fc.typeOf(e).Underlying().(*types.Basic); ok && is64Bit(basic) {
++				is64 = true
++			}
++			if val := fc.pkgCtx.Types[e].Value; val != nil {
++				if is64 {
++					out.WriteString(fc.translateExpr(e).String())
++					return
++				}
++				d, _ := constant.Int64Val(constant.ToInt(val))
++				out.WriteString(strconv.FormatInt(d, 10))
++				return
++			}
++			writeExpr("")
+ 		case 'h':
+ 			e := a[n].(ast.Expr)
+ 			if val := fc.pkgCtx.Types[e].Value; val != nil {
+diff --git a/compiler/natives/src/runtime/runtime.go b/compiler/natives/src/runtime/runtime.go
+index be59ab7..d477919 100644
+--- a/compiler/natives/src/runtime/runtime.go
++++ b/compiler/natives/src/runtime/runtime.go
+@@ -90,6 +90,7 @@ func init() {
+ 	js.Global.Set("$jsObjectPtr", jsPkg.Get("Object").Get("ptr"))
+ 	js.Global.Set("$jsErrorPtr", jsPkg.Get("Error").Get("ptr"))
+ 	js.Global.Set("$throwRuntimeError", js.InternalObject(throw))
++	js.Global.Set("$throwPlainError", js.InternalObject(throwPlain))
+ 	js.Global.Set("$newPanicNilError", js.InternalObject(newPanicNilError))
+ 	buildVersion = js.Global.Get("$goVersion").String()
+ 	// Prepare the prelude's $panicnil flag from GODEBUG at startup.
+@@ -489,6 +490,20 @@ func throw(s string) {
+ 	panic(errorString(s))
+ }
+ 
++// A plainError is a runtime error whose message is not prefixed with
++// "runtime error: ", such as "assignment to entry in nil map".
++type plainError string
++
++func (e plainError) RuntimeError() {}
++
++func (e plainError) Error() string {
++	return string(e)
++}
++
++func throwPlain(s string) {
++	panic(plainError(s))
++}
++
+ // performance is the High Resolution Time API object, if the environment has one.
+ // Its now() is monotonic, unlike Date, which follows every wall clock adjustment.
+ var performance = js.Global.Get("performance")
+diff --git a/compiler/prelude/goroutines.js b/compiler/prelude/goroutines.js
+index ecd2973..a6c1b33 100644
+--- a/compiler/prelude/goroutines.js
++++ b/compiler/prelude/goroutines.js
+@@ -233,7 +233,7 @@ var $restore = (context, params) => {
+ 
+ var $send = (chan, value) => {
+     if (chan.$closed) {
+-        $throwRuntimeError("send on closed channel");
++        $throwPlainError("send on closed channel");
+     }
+     var queuedRecv = chan.$recvQueue.shift();
+     if (queuedRecv !== undefined) {
+@@ -256,7 +256,7 @@ var $send = (chan, value) => {
+     return {
+         $blk() {
+             if (closedDuringSend) {
+-                $throwRuntimeError("send on closed channel");
++                $throwPlainError("send on closed channel");
+             }
+         }
+     };
+@@ -285,8 +285,11 @@ var $recv = chan => {
+     return f;
+ };
+ var $close = chan => {
++    if (chan === $chanNil) {
++        $throwPlainError("close of nil channel");
++    }
+     if (chan.$closed) {
+-        $throwRuntimeError("close of closed channel");
++        $throwPlainError("close of closed channel");
+     }
+     chan.$closed = true;
+     while (true) {
+@@ -320,10 +323,8 @@ var $select = comms => {
+                 }
+                 break;
+             case 2: /* send */
+-                if (chan.$closed) {
+-                    $throwRuntimeError("send on closed channel");
+-                }
+-                if (chan.$recvQueue.length !== 0 || chan.$buffer.length < chan.$capacity) {
++                // A send on a closed channel is "ready": it panics if selected.
++                if (chan.$closed || chan.$recvQueue.length !== 0 || chan.$buffer.length < chan.$capacity) {
+                     ready.push(i);
+                 }
+                 break;
+@@ -348,7 +349,14 @@ var $select = comms => {
+ 
+     var entries = [];
+     var thisGoroutine = $curGoroutine;
+-    var f = { $blk() { return this.selection; } };
++    var f = {
++        $blk() {
++            if (this.closedSend) {
++                $throwPlainError("send on closed channel");
++            }
++            return this.selection;
++        }
++    };
+     var removeFromQueues = () => {
+         for (var i = 0; i < entries.length; i++) {
+             var entry = entries[i];
+@@ -373,9 +381,11 @@ var $select = comms => {
+                     comm[0].$recvQueue.push(queueEntry);
+                     break;
+                 case 2: /* send */
+-                    var queueEntry = () => {
+-                        if (comm[0].$closed) {
+-                            $throwRuntimeError("send on closed channel");
++                    var queueEntry = closed => {
++                        if (closed) {
++                            // The channel was closed while we were blocked, the panic
++                            // happens in the selecting goroutine (see $blk above).
++                            f.closedSend = true;
+                         }
+                         f.selection = [i];
+                         removeFromQueues();
+diff --git a/compiler/prelude/prelude.js b/compiler/prelude/prelude.js
+index 9e158d2..c21d5ad 100644
+--- a/compiler/prelude/prelude.js
++++ b/compiler/prelude/prelude.js
+@@ -72,6 +72,7 @@ var $packages = {}, $idCounter = 0;
+ var $keys = m => { return m ? Object.keys(m) : []; };
+ var $flushConsole = () => { };
+ var $throwRuntimeError; /* set by package "runtime" */
++var $throwPlainError; /* set by package "runtime"; panics with a runtime.Error whose message has no "runtime error: " prefix */
+ var $newPanicNilError; /* set by package "runtime" — returns a new *PanicNilError */
+ var $throwNilPointerError = () => { $throwRuntimeError("invalid memory address or nil pointer dereference"); };
+ var $call = (fn, rcvr, args) => { return fn.apply(rcvr, args); };
+@@ -216,6 +217,9 @@ var $mapDelete = (m, key) => {
+ // Returns a method bound to the receiver instance, safe to invoke as a 
+ // standalone function. Bound function is cached for later reuse.
+ var $methodVal = (recv, name) => {
++    if (recv === $ifaceNil) {
++        $throwNilPointerError();
++    }
+     var vals = recv.$methodVals || {};
+     if (Object.isExtensible(recv)) {
+       recv.$methodVals = vals; /* noop for primitives */
+@@ -264,31 +268,105 @@ var $ifaceMethodExpr = name => {
+     return expr;
+ };
+ 
+-var $subslice = (slice, low, high, max) => {
+-    if (high === undefined) {
+-        high = slice.$length;
+-    }
+-    if (max === undefined) {
+-        max = slice.$capacity;
++// Index and bounds values are either JS numbers or, for 64-bit integer typed
++// operands, $Int64/$Uint64 objects. The helpers below accept both, so that
++// the exact value can be reported in a run-time error.
++var $idxNum = x => typeof x === "number" ? x : x.$high * 4294967296 + x.$low;
++var $idxStr = x => typeof x === "number" ? String(x) : String(BigInt(x.$high) * BigInt(4294967296) + BigInt(x.$low));
++var $idxNeg = x => typeof x === "number" ? x < 0 : x.$high < 0;
++
++var $throwIndexError = (index, length) => {
++    if ($idxNeg(index)) {
++        $throwRuntimeError("index out of range [" + $idxStr(index) + "]");
++    }
++    $throwRuntimeError("index out of range [" + $idxStr(index) + "] with length " + length);
++};
++
++var $throwNegativeShift = () => { $throwRuntimeError("negative shift amount"); };
++
++// Reports a failed slice bounds check. `fmts` is a pair of message formats
++// (for non-negative and negative x respectively), modeled after the Go
++// runtime's boundsErrorFmts and boundsNegErrorFmts, where %x is the failing
++// index, %y is the bound it was compared with and %l is the name of that bound.
++var $throwSliceError = (fmts, x, y, limitName) => {
++    var fmt = fmts[$idxNeg(x) ? 1 : 0];
++    $throwRuntimeError("slice bounds out of range " + fmt.replace("%x", $idxStr(x)).replace("%y", y).replace("%l", limitName));
++};
++var $sliceErrAlen = ["[:%x] with %l %y", "[:%x]"];
++var $sliceErrB = ["[%x:%y]", "[%x:]"];
++var $sliceErr3A = ["[::%x] with %l %y", "[::%x]"];
++var $sliceErr3B = ["[:%x:%y]", "[:%x:]"];
++var $sliceErr3C = ["[%x:%y:]", "[%x::]"];
++
++// Slices (or, if isArray, an array converted to a slice) with
++// bounds checks matching the Go runtime. `high` and `max` may be undefined.
++var $subslice = (slice, low, high, max, isArray) => {
++    var limitName = isArray ? "length" : "capacity";
++    var cap = slice.$capacity;
++    var lo = low === undefined ? 0 : $idxNum(low);
++    var hi, mx;
++    if (max !== undefined) {
++        mx = $idxNum(max);
++        if (mx < 0 || mx > cap) {
++            $throwSliceError($sliceErr3A, max, cap, limitName);
++        }
++        hi = $idxNum(high);
++        if (hi < 0 || hi > mx) {
++            $throwSliceError($sliceErr3B, high, mx);
++        }
++        if (lo < 0 || lo > hi) {
++            $throwSliceError($sliceErr3C, low, hi);
++        }
++    } else {
++        mx = cap;
++        if (high === undefined) {
++            hi = slice.$length;
++        } else {
++            hi = $idxNum(high);
++            if (hi < 0 || hi > cap) {
++                $throwSliceError($sliceErrAlen, high, cap, limitName);
++            }
++        }
++        if (lo < 0 || lo > hi) {
++            $throwSliceError($sliceErrB, low, hi);
++        }
+     }
+-    if (low < 0 || high < low || max < high || high > slice.$capacity || max > slice.$capacity) {
+-        $throwRuntimeError("slice bounds out of range");
++    if (slice.$nilArrayPtr) {
++        $throwNilPointerError();
+     }
+     if (slice === slice.constructor.nil) {
+         return slice;
+     }
+     var s = new slice.constructor(slice.$array);
+-    s.$offset = slice.$offset + low;
+-    s.$length = high - low;
+-    s.$capacity = max - low;
++    s.$offset = slice.$offset + lo;
++    s.$length = hi - lo;
++    s.$capacity = mx - lo;
++    return s;
++};
++
++// A placeholder for slicing a nil pointer to an array of the given length:
++// $subslice() checks the bounds first, and panics if they were fine.
++var $nilArrayPtrSlice = (sliceType, length) => {
++    var s = new sliceType([]);
++    s.$length = s.$capacity = length;
++    s.$nilArrayPtr = true;
+     return s;
+ };
+ 
+ var $substring = (str, low, high) => {
+-    if (low < 0 || high < low || high > str.length) {
+-        $throwRuntimeError("slice bounds out of range");
++    var len = str.length;
++    var lo = low === undefined ? 0 : $idxNum(low);
++    var hi = len;
++    if (high !== undefined) {
++        hi = $idxNum(high);
++        if (hi < 0 || hi > len) {
++            $throwSliceError($sliceErrAlen, high, len, "length");
++        }
++    }
++    if (lo < 0 || lo > hi) {
++        $throwSliceError($sliceErrB, low, hi);
+     }
+-    return str.substring(low, high);
++    return str.substring(lo, hi);
+ };
+ 
+ // Convert Go slice to an equivalent JS array type.
+@@ -306,7 +384,7 @@ var $sliceToNativeArray = slice => {
+ var $sliceToGoArray = (slice, arrayPtrType) => {
+     var arrayType = arrayPtrType.elem;
+     if (arrayType !== undefined && slice.$length < arrayType.len) {
+-        $throwRuntimeError("cannot convert slice with length " + slice.$length + " to pointer to array with length " + arrayType.len);
++        $throwRuntimeError("cannot convert slice with length " + slice.$length + " to array or pointer to array with length " + arrayType.len);
+     }
+     if (slice == slice.constructor.nil) {
+         return arrayPtrType.nil; // Nil slice converts to nil array pointer.
+diff --git a/compiler/prelude/types.js b/compiler/prelude/types.js
+index c0331bf..c1a04d5 100644
+--- a/compiler/prelude/types.js
++++ b/compiler/prelude/types.js
+@@ -43,6 +43,9 @@ var $ifaceKeyFor = x => {
+         return 'nil';
+     }
+     var c = x.constructor;
++    if (!c.comparable) {
++        $throwRuntimeError("hash of unhashable type " + c.string);
++    }
+     return c.string + '$' + c.keyFor(x.$val);
+ };
+ 
+@@ -768,7 +771,9 @@ var $structType = (pkgPath, fields) => {
+     return typ;
+ };
+ 
+-var $assertType = (value, type, returnTuple) => {
++// `srcType` is the static (interface) type of the asserted expression. It is
++// only used to report failed assertions to non-interface types.
++var $assertType = (value, type, returnTuple, srcType) => {
+     var isInterface = (type.kind === $kindInterface), ok, missingMethod = "";
+     if (value === $ifaceNil) {
+         ok = false;
+@@ -809,7 +814,7 @@ var $assertType = (value, type, returnTuple) => {
+             return [type.zero(), false];
+         }
+         $panic(new $packages["runtime"].TypeAssertionError.ptr(
+-            $packages["runtime"]._type.ptr.nil,
++            (srcType === undefined ? $packages["runtime"]._type.ptr.nil : new $packages["runtime"]._type.ptr(srcType.string)),
+             (value === $ifaceNil ? $packages["runtime"]._type.ptr.nil : new $packages["runtime"]._type.ptr(value.constructor.string)),
+             new $packages["runtime"]._type.ptr(type.string),
+             missingMethod));
+diff --git a/compiler/statements.go b/compiler/statements.go
+index 28e421e..fc8da70 100644
+--- a/compiler/statements.go
++++ b/compiler/statements.go
+@@ -7,6 +7,7 @@ import (
+ 	"go/printer"
+ 	"go/token"
+ 	"go/types"
++	"strconv"
+ 	"strings"
+ 
+ 	"github.com/gopherjs/gopherjs/compiler/astutil"
+@@ -694,6 +695,21 @@ func (fc *funcContext) translateLoopingStmt(cond func() string, body *ast.BlockS
+ 	}
+ }
+ 
++// isSimpleExpr returns true if evaluating the expression has no side effects
++// and can't panic, so the order of its evaluation doesn't matter.
++func (fc *funcContext) isSimpleExpr(e ast.Expr) bool {
++	if tv, ok := fc.pkgCtx.Types[e]; ok && tv.Value != nil {
++		return true
++	}
++	switch e := e.(type) {
++	case *ast.Ident, *ast.BasicLit:
++		return true
++	case *ast.ParenExpr:
++		return fc.isSimpleExpr(e.X)
++	}
++	return false
++}
++
+ func (fc *funcContext) translateAssign(lhs, rhs ast.Expr, define bool) string {
+ 	lhs = astutil.RemoveParens(lhs)
+ 	if isBlank(lhs) {
+@@ -706,15 +722,24 @@ func (fc *funcContext) translateAssign(lhs, rhs ast.Expr, define bool) string {
+ 				fc.pkgCtx.errList = append(fc.pkgCtx.errList, types.Error{Fset: fc.pkgCtx.fileSet, Pos: l.Index.Pos(), Msg: "cannot use js.Object as map key"})
+ 			}
+ 			keyVar := fc.newLocalVariable("_key")
++			rhsStr := fc.translateImplicitConversionWithCloning(rhs, t.Elem()).String()
++			rhsPrefix := ""
++			if !fc.isSimpleExpr(rhs) {
++				// The right-hand side is evaluated before the assignment panics.
++				rhsVar := fc.newLocalVariable("_val")
++				rhsPrefix = fmt.Sprintf("%s = %s; ", rhsVar, rhsStr)
++				rhsStr = rhsVar
++			}
+ 			return fmt.Sprintf(
+-				`%s = %s; (%s || $throwRuntimeError("assignment to entry in nil map")).set(%s.keyFor(%s), { k: %s, v: %s });`,
++				`%s = %s; %s(%s || $throwPlainError("assignment to entry in nil map")).set(%s.keyFor(%s), { k: %s, v: %s });`,
+ 				keyVar,
+ 				fc.translateImplicitConversionWithCloning(l.Index, t.Key()),
++				rhsPrefix,
+ 				fc.translateExpr(l.X),
+ 				fc.typeName(t.Key()),
+ 				keyVar,
+ 				keyVar,
+-				fc.translateImplicitConversionWithCloning(rhs, t.Elem()),
++				rhsStr,
+ 			)
+ 		}
+ 	}
+@@ -756,18 +781,34 @@ func (fc *funcContext) translateAssign(lhs, rhs ast.Expr, define bool) string {
+ 	case *ast.StarExpr:
+ 		return fmt.Sprintf("%s.$set(%s);", fc.translateExpr(l.X), rhsExpr)
+ 	case *ast.IndexExpr:
++		var length, store string
++		staticLength := true
+ 		switch t := fc.typeOf(l.X).Underlying().(type) {
+-		case *types.Array, *types.Pointer:
+-			pattern := rangeCheck("%1e[%2f] = %3s", fc.pkgCtx.Types[l.Index].Value != nil, true)
+-			if _, ok := t.(*types.Pointer); ok { // check pointer for nil (attribute getter causes a panic)
+-				pattern = `%1e.nilCheck, ` + pattern
+-			}
+-			return fc.formatExpr(pattern, l.X, l.Index, rhsExpr).String() + ";"
++		case *types.Array:
++			length = strconv.FormatInt(t.Len(), 10)
++			store = "%1e[%2f] = %3s"
++		case *types.Pointer:
++			length = strconv.FormatInt(t.Elem().Underlying().(*types.Array).Len(), 10)
++			// Check the pointer for nil (attribute getter causes a panic) after the
++			// bounds check, to match the order in which Go does it.
++			store = "(%1e.nilCheck, %1e[%2f] = %3s)"
+ 		case *types.Slice:
+-			return fc.formatExpr(rangeCheck("%1e.$array[%1e.$offset + %2f] = %3s", fc.pkgCtx.Types[l.Index].Value != nil, false), l.X, l.Index, rhsExpr).String() + ";"
++			length = "%1e.$length"
++			store = "%1e.$array[%1e.$offset + %2f] = %3s"
++			staticLength = false
+ 		default:
+ 			panic(fmt.Sprintf("Unhandled lhs type: %T\n", t))
+ 		}
++		constIndex := fc.pkgCtx.Types[l.Index].Value != nil
++		args := []any{l.X, l.Index, rhsExpr}
++		if !(constIndex && staticLength) && !fc.isSimpleExpr(rhs) {
++			// The right-hand side is evaluated before the assignment panics.
++			rhsVar := fc.newLocalVariable("_rhs")
++			store = strings.ReplaceAll(store, "%3s", "%4s")
++			args = append(args, rhsVar)
++			return fc.formatExpr("(%4s = %3s, "+rangeCheck(store, constIndex, length, staticLength)+")", args...).String() + ";"
++		}
++		return fc.formatExpr(rangeCheck(store, constIndex, length, staticLength), args...).String() + ";"
+ 	default:
+ 		panic(fmt.Sprintf("Unhandled lhs type: %T\n", l))
+ 	}
+diff --git a/compiler/utils.go b/compiler/utils.go
+index 0c464ea..7363b08 100644
+--- a/compiler/utils.go
++++ b/compiler/utils.go
+@@ -892,19 +892,22 @@ func removeWhitespace(b []byte, minify bool) []byte {
+ 	return out
+ }
+ 
+-func rangeCheck(pattern string, constantIndex, array bool) string {
+-	if constantIndex && array {
++// rangeCheck wraps an indexing operation `pattern` into a bounds check. The
++// pattern and lengthExpr are formatExpr formats, where %1 is the indexed
++// operand and %2 is the index.
++//
++// If constantIndex is true, the index is a constant, so it is known to be
++// non-negative. If staticLength is true, lengthExpr is a constant and the index
++// constant has been verified against it by the type checker.
++func rangeCheck(pattern string, constantIndex bool, lengthExpr string, staticLength bool) string {
++	if constantIndex && staticLength {
+ 		return pattern
+ 	}
+-	lengthProp := "$length"
+-	if array {
+-		lengthProp = "length"
+-	}
+-	check := "%2f >= %1e." + lengthProp
++	check := "%2f >= " + lengthExpr
+ 	if !constantIndex {
+ 		check = "(%2f < 0 || " + check + ")"
+ 	}
+-	return "(" + check + ` ? ($throwRuntimeError("index out of range"), undefined) : ` + pattern + ")"
++	return "(" + check + ` ? ($throwIndexError(%2x, ` + lengthExpr + `), undefined) : ` + pattern + ")"
+ }
+ 
+ func encodeIdent(name string) string {
+diff --git a/tests/runtime_errors_test.go b/tests/runtime_errors_test.go
+new file mode 100644
+index 0000000..fd6ffc7
+--- /dev/null
++++ b/tests/runtime_errors_test.go
+@@ -0,0 +1,303 @@
++package tests
++
++import (
++	"fmt"
++	"runtime"
++	"testing"
++)
++
++type runtimeErrI interface{ M() }
++type runtimeErrT struct{}
++
++func (runtimeErrT) M() {}
++
++type runtimeErrNum interface{ ~int | ~int64 | ~int32 }
++
++func rteIdx[S ~[]E, E any](s S, i int) E              { return s[i] }
++func rteStr[S ~string](s S, i int) byte               { return s[i] }
++func rteSlice[S ~[]E, E any](s S, i, j int) S         { return s[i:j] }
++func rteShift[N runtimeErrNum](x N, n int) N          { return x << n }
++func rteAssert[T any](x any) T                        { return x.(T) }
++func rteMap[K comparable, V any](m map[K]V, k K, v V) { m[k] = v }
++func rteClose[C ~chan E, E any](c C)                  { close(c) }
++func rteConv[E any](s []E) [4]E                       { return [4]E(s) }
++
++var rteSink any
++var rteSinkInt int
++
++// TestRuntimeErrorMessages checks that run-time panics are raised at the
++// faulting operation, satisfy runtime.Error and have exactly the same message as
++// with the gc toolchain. An empty expected message means "must not panic".
++func TestRuntimeErrorMessages(t *testing.T) {
++	sink, sinkInt := &rteSink, &rteSinkInt
++	_ = sinkInt
++	_ = sink
++	s := "abc"
++	i := 5
++	ni := -1
++	var i64 int64 = 1 << 40
++	var i64n int64 = -1 << 40
++	var u64 uint64 = 1 << 63
++	sl := []int{1, 2, 3}
++	arr := [3]int{1, 2, 3}
++	pa := &arr
++	var npa *[3]int
++	j := 1
++	k := 2
++	sl2 := make([]int, 2, 10)
++	var nsl []int
++	sh := -1
++	var sh64 int64 = -1
++	var sh8 int8 = -3
++	var x32 int32 = 5
++	var x64 int64 = 5
++	var u32 uint32 = 5
++	var nm map[string]int
++	im := map[any]int{}
++	var nim map[any]int
++	type runtimeErrE interface{ error }
++	em := map[runtimeErrE]int{}
++	var nc chan int
++	cc := make(chan int, 1)
++	close(cc)
++	var e any = "str"
++	var ni_ any
++	var ii runtimeErrI
++	var ne error
++
++	_ = fmt.Sprint
++	_ = s
++	_ = i
++	_ = ni
++	_ = i64
++	_ = i64n
++	_ = u64
++	_ = sl
++	_ = arr
++	_ = pa
++	_ = npa
++	_ = j
++	_ = k
++	_ = sl2
++	_ = nsl
++	_ = sh
++	_ = sh64
++	_ = sh8
++	_ = x32
++	_ = x64
++	_ = u32
++	_ = nm
++	_ = im
++	_ = nim
++	_ = em
++	_ = nc
++	_ = cc
++	_ = e
++	_ = ni_
++	_ = ii
++	_ = ne
++
++	cases := []struct {
++		name string
++		f    func()
++		want string
++	}{
++		{"str idx", func() { *sink = s[i] }, "runtime error: index out of range [5] with length 3"},
++		{"str idx neg", func() { *sink = s[ni] }, "runtime error: index out of range [-1]"},
++		{"str idx i64", func() { *sink = s[i64] }, "runtime error: index out of range [1099511627776] with length 3"},
++		{"str idx i64n", func() { *sink = s[i64n] }, "runtime error: index out of range [-1099511627776]"},
++		{"str idx u64", func() { *sink = s[u64] }, "runtime error: index out of range [9223372036854775808] with length 3"},
++		{"slice idx", func() { *sink = sl[i] }, "runtime error: index out of range [5] with length 3"},
++		{"slice idx neg", func() { *sink = sl[ni] }, "runtime error: index out of range [-1]"},
++		{"slice idx i64", func() { *sink = sl[i64] }, "runtime error: index out of range [1099511627776] with length 3"},
++		{"slice idx i64n", func() { *sink = sl[i64n] }, "runtime error: index out of range [-1099511627776]"},
++		{"slice idx u64", func() { *sink = sl[u64] }, "runtime error: index out of range [9223372036854775808] with length 3"},
++		{"slice write", func() { sl[i] = 1 }, "runtime error: index out of range [5] with length 3"},
++		{"slice write neg", func() { sl[ni] = 1 }, "runtime error: index out of range [-1]"},
++		{"slice write i64", func() { sl[i64] = 1 }, "runtime error: index out of range [1099511627776] with length 3"},
++		{"slice addr", func() { *sink = &sl[i] }, "runtime error: index out of range [5] with length 3"},
++		{"slice addr neg", func() { *sink = &sl[ni] }, "runtime error: index out of range [-1]"},
++		{"slice op", func() { sl[i] += 1 }, "runtime error: index out of range [5] with length 3"},
++		{"slice incdec", func() { sl[i]++ }, "runtime error: index out of range [5] with length 3"},
++		{"arr idx", func() { *sink = arr[i] }, "runtime error: index out of range [5] with length 3"},
++		{"arr idx neg", func() { *sink = arr[ni] }, "runtime error: index out of range [-1]"},
++		{"arr idx i64", func() { *sink = arr[i64] }, "runtime error: index out of range [1099511627776] with length 3"},
++		{"arr idx u64", func() { *sink = arr[u64] }, "runtime error: index out of range [9223372036854775808] with length 3"},
++		{"arr write", func() { arr[i] = 1 }, "runtime error: index out of range [5] with length 3"},
++		{"arr write neg", func() { arr[ni] = 1 }, "runtime error: index out of range [-1]"},
++		{"arr addr", func() { *sink = &arr[i] }, "runtime error: index out of range [5] with length 3"},
++		{"arr addr neg", func() { *sink = &arr[ni] }, "runtime error: index out of range [-1]"},
++		{"parr idx", func() { *sink = pa[i] }, "runtime error: index out of range [5] with length 3"},
++		{"parr idx neg", func() { *sink = pa[ni] }, "runtime error: index out of range [-1]"},
++		{"parr idx i64", func() { *sink = pa[i64] }, "runtime error: index out of range [1099511627776] with length 3"},
++		{"parr write", func() { pa[i] = 1 }, "runtime error: index out of range [5] with length 3"},
++		{"parr write neg", func() { pa[ni] = 1 }, "runtime error: index out of range [-1]"},
++		{"parr addr", func() { *sink = &pa[i] }, "runtime error: index out of range [5] with length 3"},
++		{"parr addr neg", func() { *sink = &pa[ni] }, "runtime error: index out of range [-1]"},
++		{"nparr idx", func() { *sink = npa[1] }, "runtime error: invalid memory address or nil pointer dereference"},
++		{"nparr idx oob", func() { *sink = npa[i] }, "runtime error: index out of range [5] with length 3"},
++		{"nparr write", func() { npa[1] = 2 }, "runtime error: invalid memory address or nil pointer dereference"},
++		{"nparr addr", func() { *sink = &npa[1] }, "runtime error: invalid memory address or nil pointer dereference"},
++		{"nparr len", func() { *sink = len(npa) }, ""},
++		{"nparr slice", func() { *sink = npa[:] }, "runtime error: invalid memory address or nil pointer dereference"},
++		{"str slice hi", func() { *sink = s[:i] }, "runtime error: slice bounds out of range [:5] with length 3"},
++		{"str slice lo", func() { *sink = s[i:] }, "runtime error: slice bounds out of range [5:3]"},
++		{"str slice k>j", func() { *sink = s[k:j] }, "runtime error: slice bounds out of range [2:1]"},
++		{"str slice neg lo", func() { *sink = s[ni:] }, "runtime error: slice bounds out of range [-1:]"},
++		{"str slice neg hi", func() { *sink = s[:ni] }, "runtime error: slice bounds out of range [:-1]"},
++		{"str slice i64 hi", func() { *sink = s[:i64] }, "runtime error: slice bounds out of range [:1099511627776] with length 3"},
++		{"str slice i64 lo", func() { *sink = s[i64:] }, "runtime error: slice bounds out of range [1099511627776:3]"},
++		{"str slice i64n", func() { *sink = s[i64n:] }, "runtime error: slice bounds out of range [-1099511627776:]"},
++		{"str slice u64", func() { *sink = s[:u64] }, "runtime error: slice bounds out of range [:9223372036854775808] with length 3"},
++		{"slice hi", func() { *sink = sl[:i] }, "runtime error: slice bounds out of range [:5] with capacity 3"},
++		{"slice lo", func() { *sink = sl[i:] }, "runtime error: slice bounds out of range [5:3]"},
++		{"slice lo>hi", func() { *sink = sl[k:j] }, "runtime error: slice bounds out of range [2:1]"},
++		{"slice neg lo", func() { *sink = sl[ni:] }, "runtime error: slice bounds out of range [-1:]"},
++		{"slice neg hi", func() { *sink = sl[:ni] }, "runtime error: slice bounds out of range [:-1]"},
++		{"slice i64", func() { *sink = sl[:i64] }, "runtime error: slice bounds out of range [:1099511627776] with capacity 3"},
++		{"slice i64 lo", func() { *sink = sl[i64:] }, "runtime error: slice bounds out of range [1099511627776:3]"},
++		{"slice i64n", func() { *sink = sl[:i64n] }, "runtime error: slice bounds out of range [:-1099511627776]"},
++		{"slice u64", func() { *sink = sl[:u64] }, "runtime error: slice bounds out of range [:9223372036854775808] with capacity 3"},
++		{"slice3 max", func() { *sink = sl[0:1:i] }, "runtime error: slice bounds out of range [::5] with capacity 3"},
++		{"slice3 max neg", func() { *sink = sl[0:1:ni] }, "runtime error: slice bounds out of range [::-1]"},
++		{"slice3 hi>max", func() { *sink = sl[0:k:j] }, "runtime error: slice bounds out of range [:2:1]"},
++		{"slice3 lo>hi", func() { *sink = sl[k:j:3] }, "runtime error: slice bounds out of range [2:1:]"},
++		{"slice3 neg hi", func() { *sink = sl[0:ni:3] }, "runtime error: slice bounds out of range [:-1:]"},
++		{"slice3 neg lo", func() { *sink = sl[ni:1:3] }, "runtime error: slice bounds out of range [-1::]"},
++		{"slice3 i64", func() { *sink = sl[0:1:i64] }, "runtime error: slice bounds out of range [::1099511627776] with capacity 3"},
++		{"slice3 u64", func() { *sink = sl[0:1:u64] }, "runtime error: slice bounds out of range [::9223372036854775808] with capacity 3"},
++		{"slice3 hi big", func() { *sink = sl[0:i:3] }, "runtime error: slice bounds out of range [:5:3]"},
++		{"arr slice hi", func() { *sink = arr[:i] }, "runtime error: slice bounds out of range [:5] with length 3"},
++		{"arr slice lo", func() { *sink = arr[i:] }, "runtime error: slice bounds out of range [5:3]"},
++		{"arr slice lo>hi", func() { *sink = arr[k:j] }, "runtime error: slice bounds out of range [2:1]"},
++		{"arr slice neg", func() { *sink = arr[:ni] }, "runtime error: slice bounds out of range [:-1]"},
++		{"arr slice3", func() { *sink = arr[0:1:i] }, "runtime error: slice bounds out of range [::5] with length 3"},
++		{"arr slice3 hi", func() { *sink = arr[0:i:3] }, "runtime error: slice bounds out of range [:5:3]"},
++		{"arr slice3 lo", func() { *sink = arr[k:j:3] }, "runtime error: slice bounds out of range [2:1:]"},
++		{"parr slice hi", func() { *sink = pa[:i] }, "runtime error: slice bounds out of range [:5] with length 3"},
++		{"parr slice lo", func() { *sink = pa[i:] }, "runtime error: slice bounds out of range [5:3]"},
++		{"parr slice3", func() { *sink = pa[0:1:i] }, "runtime error: slice bounds out of range [::5] with length 3"},
++		{"parr slice3 hi", func() { *sink = pa[0:i:3] }, "runtime error: slice bounds out of range [:5:3]"},
++		{"parr slice3 lo", func() { *sink = pa[k:j:3] }, "runtime error: slice bounds out of range [2:1:]"},
++		{"parr slice i64", func() { *sink = pa[:i64] }, "runtime error: slice bounds out of range [:1099511627776] with length 3"},
++		{"nparr slice oob", func() { *sink = npa[:i] }, "runtime error: slice bounds out of range [:5] with length 3"},
++		{"slice cap ok", func() { *sink = sl2[:10] }, ""},
++		{"slice cap bad", func() { *sink = sl2[:11] }, "runtime error: slice bounds out of range [:11] with capacity 10"},
++		{"slice cap lo", func() { *sink = sl2[11:] }, "runtime error: slice bounds out of range [11:2]"},
++		{"slice cap lo2", func() { *sink = sl2[5:] }, "runtime error: slice bounds out of range [5:2]"},
++		{"slice cap 3", func() { *sink = sl2[:3:11] }, "runtime error: slice bounds out of range [::11] with capacity 10"},
++		{"slice cap 3b", func() { *sink = sl2[:i:k] }, "runtime error: slice bounds out of range [:5:2]"},
++		{"nil slice idx", func() { *sink = nsl[0] }, "runtime error: index out of range [0] with length 0"},
++		{"nil slice slice", func() { *sink = nsl[:1] }, "runtime error: slice bounds out of range [:1] with capacity 0"},
++		{"nil slice slice ok", func() { *sink = nsl[:0] }, ""},
++		{"conv arr", func() { *sink = [4]int(sl) }, "runtime error: cannot convert slice with length 3 to array or pointer to array with length 4"},
++		{"conv arr ok", func() { *sink = [3]int(sl) }, ""},
++		{"conv arr 0", func() { *sink = [0]int(nsl) }, ""},
++		{"conv parr", func() { *sink = (*[4]int)(sl) }, "runtime error: cannot convert slice with length 3 to array or pointer to array with length 4"},
++		{"conv parr ok", func() { *sink = (*[3]int)(sl) }, ""},
++		{"conv parr nil", func() { *sink = (*[4]int)(nsl) }, "runtime error: cannot convert slice with length 0 to array or pointer to array with length 4"},
++		{"conv parr nil 0", func() { *sink = (*[0]int)(nsl) }, ""},
++		{"conv arr nil", func() { *sink = [1]int(nsl) }, "runtime error: cannot convert slice with length 0 to array or pointer to array with length 1"},
++		{"conv arr strs", func() { *sink = [2]string([]string{"a"}) }, "runtime error: cannot convert slice with length 1 to array or pointer to array with length 2"},
++		{"conv arr strs", func() { *sink = (*[2]string)([]string{"a"}) }, "runtime error: cannot convert slice with length 1 to array or pointer to array with length 2"},
++		{"shl", func() { *sinkInt = 1 << sh }, "runtime error: negative shift amount"},
++		{"shr", func() { *sinkInt = 1 >> sh }, "runtime error: negative shift amount"},
++		{"shl64", func() { *sinkInt = 1 << sh64 }, "runtime error: negative shift amount"},
++		{"shr64", func() { *sinkInt = 8 >> sh64 }, "runtime error: negative shift amount"},
++		{"shl8", func() { *sinkInt = 8 << sh8 }, "runtime error: negative shift amount"},
++		{"shl x32", func() { *sink = x32 << sh }, "runtime error: negative shift amount"},
++		{"shl x32 64", func() { *sink = x32 << sh64 }, "runtime error: negative shift amount"},
++		{"shr x64", func() { *sink = x64 >> sh }, "runtime error: negative shift amount"},
++		{"shr x64 64", func() { *sink = x64 >> sh64 }, "runtime error: negative shift amount"},
++		{"shl x64 64", func() { *sink = x64 << sh64 }, "runtime error: negative shift amount"},
++		{"shl u32", func() { *sink = u32 << sh }, "runtime error: negative shift amount"},
++		{"shr u32", func() { *sink = u32 >> sh64 }, "runtime error: negative shift amount"},
++		{"shl assign", func() { x64 <<= sh }, "runtime error: negative shift amount"},
++		{"shr assign", func() { x32 >>= sh64 }, "runtime error: negative shift amount"},
++		{"shift big ok", func() { *sink = x64 << (sh + 71) }, ""},
++		{"shift big u64", func() { *sink = x64 << u64 }, ""},
++		{"nil map write", func() { nm["a"] = 1 }, "assignment to entry in nil map"},
++		{"nil map op", func() { nm["a"] += 1 }, "assignment to entry in nil map"},
++		{"nil map incdec", func() { nm["a"]++ }, "assignment to entry in nil map"},
++		{"nil map read", func() { *sink = nm["a"] }, ""},
++		{"nil map delete", func() { delete(nm, "a") }, ""},
++		{"unhash set", func() { im[[]int{1}] = 1 }, "runtime error: hash of unhashable type []int"},
++		{"unhash get", func() { *sink = im[[]int{1}] }, "runtime error: hash of unhashable type []int"},
++		{"unhash map", func() { *sink = im[map[string]int{}] }, "runtime error: hash of unhashable type map[string]int"},
++		{"unhash func", func() { *sink = im[func() {}] }, "runtime error: hash of unhashable type func()"},
++		{"unhash delete", func() { delete(im, []int{1}) }, "runtime error: hash of unhashable type []int"},
++		{"unhash comma ok", func() { _, ok := im[[]int{1}]; *sink = ok }, "runtime error: hash of unhashable type []int"},
++		{"unhash struct", func() { im[struct{ a []int }{}] = 1 }, "runtime error: hash of unhashable type struct { a []int }"},
++		{"unhash arr", func() { im[[1][]int{}] = 1 }, "runtime error: hash of unhashable type [1][]int"},
++		{"unhash nilmap get", func() { *sink = nim[[]int{1}] }, "runtime error: hash of unhashable type []int"},
++		{"unhash nilmap set", func() { nim[[]int{1}] = 1 }, "assignment to entry in nil map"},
++		{"unhash ok", func() { im[1] = 1 }, ""},
++		{"iface eq", func() { var a, b any = []int{1}, []int{1}; *sink = a == b }, "runtime error: comparing uncomparable type []int"},
++		{"unhash errE", func() { em[nil] = 1 }, ""},
++		{"close nil", func() { close(nc) }, "close of nil channel"},
++		{"close closed", func() { close(cc) }, "close of closed channel"},
++		{"send closed", func() { cc <- 1 }, "send on closed channel"},
++		{"recv closed", func() { *sink = <-cc }, ""},
++		{"assert", func() { *sink = e.(int) }, "interface conversion: interface {} is string, not int"},
++		{"assert nil", func() { *sink = ni_.(int) }, "interface conversion: interface {} is nil, not int"},
++		{"assert iface", func() { *sink = e.(runtimeErrI) }, "interface conversion: string is not tests.runtimeErrI: missing method M"},
++		{"assert iface nil", func() { *sink = ni_.(runtimeErrI) }, "interface conversion: interface is nil, not tests.runtimeErrI"},
++		{"assert iface err", func() { *sink = e.(error) }, "interface conversion: string is not error: missing method Error"},
++		{"assert ok", func() { _, ok := e.(int); *sink = ok }, ""},
++		{"assert T", func() { *sink = e.(runtimeErrT) }, "interface conversion: interface {} is string, not tests.runtimeErrT"},
++		{"assert ptr", func() { *sink = e.(*runtimeErrT) }, "interface conversion: interface {} is string, not *tests.runtimeErrT"},
++		{"assert slice", func() { *sink = e.([]int) }, "interface conversion: interface {} is string, not []int"},
++		{"assert named", func() { var x any = runtimeErrT{}; *sink = x.(fmt.Stringer) }, "interface conversion: tests.runtimeErrT is not fmt.Stringer: missing method String"},
++		{"assert I->T", func() { ii = runtimeErrT{}; var y runtimeErrI = ii; *sink = y.(*runtimeErrT) }, "interface conversion: tests.runtimeErrI is tests.runtimeErrT, not *tests.runtimeErrT"},
++		{"assert I nil", func() { var y runtimeErrI; *sink = y.(runtimeErrT) }, "interface conversion: tests.runtimeErrI is nil, not tests.runtimeErrT"},
++		{"assert I nil2", func() { var y runtimeErrI; *sink = y.(fmt.Stringer) }, "interface conversion: interface is nil, not fmt.Stringer"},
++		{"nil iface call", func() { ii = nil; ii.M() }, "runtime error: invalid memory address or nil pointer dereference"},
++		{"nil iface mval", func() { ii = nil; f := ii.M; *sink = f }, "runtime error: invalid memory address or nil pointer dereference"},
++		{"nil iface mexpr", func() { ii = nil; f := runtimeErrI.M; f(ii) }, "runtime error: invalid memory address or nil pointer dereference"},
++		{"nil err call", func() { *sink = ne.Error() }, "runtime error: invalid memory address or nil pointer dereference"},
++		{"nil err mval", func() { *sink = ne.Error }, "runtime error: invalid memory address or nil pointer dereference"},
++		{"nil ptr", func() { var p *int; *sink = *p }, "runtime error: invalid memory address or nil pointer dereference"},
++		{"div0", func() { z := 0; *sink = 1 / z }, "runtime error: integer divide by zero"},
++		{"mod0", func() { z := 0; *sink = 1 % z }, "runtime error: integer divide by zero"},
++		{"g idx", func() { *sink = rteIdx(sl, i) }, "runtime error: index out of range [5] with length 3"},
++		{"g idx neg", func() { *sink = rteIdx(sl, ni) }, "runtime error: index out of range [-1]"},
++		{"g str idx", func() { *sink = rteStr("abc", i) }, "runtime error: index out of range [5] with length 3"},
++		{"g slice", func() { *sink = rteSlice(sl, 1, 7) }, "runtime error: slice bounds out of range [:7] with capacity 3"},
++		{"g slice2", func() { *sink = rteSlice(sl, 3, 1) }, "runtime error: slice bounds out of range [3:1]"},
++		{"g shift", func() { *sink = rteShift(1, -1) }, "runtime error: negative shift amount"},
++		{"g shift64", func() { *sink = rteShift(int64(1), -1) }, "runtime error: negative shift amount"},
++		{"g assert", func() { *sink = rteAssert[int](e) }, "interface conversion: interface {} is string, not int"},
++		{"g assert I", func() { *sink = rteAssert[runtimeErrI](e) }, "interface conversion: string is not tests.runtimeErrI: missing method M"},
++		{"g assert nil", func() { *sink = rteAssert[int](nil) }, "interface conversion: interface {} is nil, not int"},
++		{"g map", func() { rteMap(nm, "a", 1) }, "assignment to entry in nil map"},
++		{"g map any", func() { rteMap(im, any([]int{}), 1) }, "runtime error: hash of unhashable type []int"},
++		{"g close", func() { rteClose(nc) }, "close of nil channel"},
++		{"g close2", func() { rteClose(cc) }, "close of closed channel"},
++		{"g conv", func() { *sink = rteConv([]int{1}) }, "runtime error: cannot convert slice with length 1 to array or pointer to array with length 4"},
++	}
++	for _, c := range cases {
++		c := c
++		t.Run(c.name, func(t *testing.T) {
++			defer func() {
++				r := recover()
++				if c.want == "" {
++					if r != nil {
++						t.Errorf("unexpected panic: %v", r)
++					}
++					return
++				}
++				if r == nil {
++					t.Fatalf("expected a panic %q, got none", c.want)
++				}
++				err, ok := r.(runtime.Error)
++				if !ok {
++					t.Fatalf("panic value %v (%T) is not a runtime.Error", r, r)
++				}
++				if got := err.Error(); got != c.want {
++					t.Errorf("got message %q, want %q", got, c.want)
++				}
++			}()
++			c.f()
++		})
++	}
++}

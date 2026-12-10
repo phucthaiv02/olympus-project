@@ -31,7 +31,7 @@ Tổng hợp từ **jsonnet `??`/`?.`** (`first_chall/`, accepted), **jedi overl
   - ví dụ chỉ lặp lại quy tắc (`1 ?? error "unreachable"`)
   - "các trường hợp khác giữ nguyên hành vi cũ"
   - đoạn mô tả hành vi lỗi hiện tại
-  - câu "X không thuộc thay đổi này"
+  - câu "X không thuộc thay đổi này" rải lẻ tẻ hoặc chung chung. Ngoại lệ (2026-12-10): **một đoạn loại trừ duy nhất ở cuối theo kiểu task llgo int128** (accepted), liệt kê các hành vi cụ thể kề bên mà test không kiểm, để đóng phạm vi của một bất biến rộng; chỉ thêm sau khi có test và một bước check chỉ ra cần, không viết sẵn ở v1/pilot. Xem `task-generator` SKILL.md, mục "Viết description".
   - câu nhắc lại phần vẫn đúng ("struct pointers must keep working" của gopherjs). Phần này để test regression lo.
 - [ ] Không viết câu rộng hơn những gì test và reference làm được. "in any call form that `dict` supports" khiến FP panel probe `dict(zip(...))`. Chỉ nêu các dạng mà test kiểm tra.
 - [ ] Mọi điều test assert đều phải có trong description. jedi ghi "như type checker" nhưng test xử lý `Callable` riêng. jsonnet không nói rõ chuỗi `?.` dừng ở đâu.

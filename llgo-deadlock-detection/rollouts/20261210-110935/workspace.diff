@@ -1,0 +1,986 @@
+ runtime/internal/lib/runtime/mfinal.go             |  14 +-
+ runtime/internal/lib/runtime/sema_deadlock_llgo.go | 138 +++++++++++
+ runtime/internal/lib/runtime/sema_llgo.go          |  36 ++-
+ runtime/internal/lib/runtime/synctest_sema_llgo.go |   6 +-
+ .../internal/lib/runtime/time_heap_common_llgo.go  |   2 +
+ runtime/internal/lib/runtime/time_heap_llgo.go     |   6 +
+ runtime/internal/runtime/deadlock_native.go        | 108 ++++++++
+ runtime/internal/runtime/deadlock_stub.go          |  13 +
+ runtime/internal/runtime/proc.go                   |  11 +
+ runtime/internal/runtime/proc_atomic.go            |   7 +-
+ runtime/internal/runtime/proc_pthread.go           |   2 +-
+ runtime/internal/runtime/z_chan.go                 |  18 ++
+ runtime/internal/runtime/z_gc.go                   |   9 +-
+ test/llgoext/deadlock_native_test.go               | 275 +++++++++++++++++++++
+ 14 files changed, 631 insertions(+), 14 deletions(-)
+diff --git a/runtime/internal/lib/runtime/mfinal.go b/runtime/internal/lib/runtime/mfinal.go
+index 84c0e41..d82e8c1 100644
+--- a/runtime/internal/lib/runtime/mfinal.go
++++ b/runtime/internal/lib/runtime/mfinal.go
+@@ -257,6 +257,9 @@ func setFinalizerCallback(ptr unsafe.Pointer, cb unsafe.Pointer) {
+ 		finalizerState.tail.next = entry
+ 		finalizerState.tail = entry
+ 	}
++	// Until the worker has become a user goroutine for this entry it is
++	// invisible to deadlock detection, so keep the work counted as pending.
++	llruntime.DeadlockPendingAdd(1)
+ 	finalizerState.ready.Signal()
+ 	finalizerState.queueMu.Unlock()
+ }
+@@ -272,8 +275,10 @@ func restoreFinalizer(ptr unsafe.Pointer, entry *finalizerEntry) {
+ }
+ 
+ func runFinalizers(started chan struct{}) {
+-	llruntime.MarkSystemGoroutine()
++	// Signal before leaving the user count: the creator waits on started and
++	// would otherwise look deadlocked while this system goroutine wakes it.
+ 	close(started)
++	llruntime.MarkSystemGoroutine()
+ 	for {
+ 		finalizerState.queueMu.Lock()
+ 		for finalizerState.head == nil {
+@@ -297,8 +302,12 @@ func runFinalizers(started chan struct{}) {
+ 		finalizerState.registryMu.Unlock()
+ 
+ 		state := atomic.Load(&entry.state)
+-		if state != finalizerStopped {
++		if state == finalizerStopped {
++			llruntime.DeadlockPendingAdd(-1)
++			llruntime.CheckDeadlock()
++		} else {
+ 			llruntime.MarkUserGoroutine()
++			llruntime.DeadlockPendingAdd(-1)
+ 			if entry.fn._type != nil {
+ 				invoke(entry, state == finalizerInterfaceState)
+ 			} else if entry.retSize == 0 {
+@@ -307,6 +316,7 @@ func runFinalizers(started chan struct{}) {
+ 				_ = (*(*func(unsafe.Pointer) error)(entry.fn.data))(entry.arg)
+ 			}
+ 			llruntime.MarkSystemGoroutine()
++			llruntime.CheckDeadlock()
+ 		}
+ 		// A finalizerEntry is registered and dequeued at most once, so no
+ 		// callback can race this release of its retained argument.
+diff --git a/runtime/internal/lib/runtime/sema_deadlock_llgo.go b/runtime/internal/lib/runtime/sema_deadlock_llgo.go
+new file mode 100644
+index 0000000..f75f047
+--- /dev/null
++++ b/runtime/internal/lib/runtime/sema_deadlock_llgo.go
+@@ -0,0 +1,138 @@
++//go:build (darwin || linux || windows || (llgo && wasip1 && wasm && llgo.wasi_threads)) && !(linux && baremetal && llgo.singlecontext)
++
++package runtime
++
++import (
++	"unsafe"
++
++	latomic "sync/atomic"
++
++	rt "github.com/xgo-dev/llgo/runtime/internal/runtime"
++	psync "github.com/xgo-dev/llgo/runtime/internal/sync"
++)
++
++// Deadlock accounting for sync.Mutex, RWMutex and WaitGroup semaphores.
++//
++// A semaphore wake is anonymous (any sleeper may consume the token), so the
++// accounting is per address and counts-based. registered is the number of
++// goroutines inside a slow-path acquire; credited is the number of them that
++// were already uncounted from the runtime's waiting total by a release.
++// Release credits one uncounted waiter and publishes the token under the same
++// bucket lock that a waiter uses to re-check the value before registering, so
++// a published token is always matched by either a credit or the waiter's own
++// immediate success. A waiter that returns consumes one credit if there is
++// one, otherwise it uncounts itself. The only imprecision is a token stolen by
++// a lock-free fast path, which can leave a credited sleeper uncounted; that
++// can only delay a report, never cause a false one.
++
++const semaDeadlockBuckets = 64
++
++type semaEntry struct {
++	addr       *uint32
++	next       *semaEntry
++	registered int
++	credited   int
++}
++
++type semaBucket struct {
++	mu   psync.Mutex
++	head *semaEntry
++	_    [64]byte
++}
++
++var (
++	semaDeadlockOnce psync.Once
++	semaDeadlockTab  [semaDeadlockBuckets]semaBucket
++)
++
++func initSemaDeadlock() {
++	for i := range semaDeadlockTab {
++		semaDeadlockTab[i].mu.Init(nil)
++	}
++}
++
++func semaDeadlockBucket(addr *uint32) *semaBucket {
++	semaDeadlockOnce.Do(initSemaDeadlock)
++	h := uintptr(unsafe.Pointer(addr))
++	h ^= h >> 7
++	return &semaDeadlockTab[(h>>2)%semaDeadlockBuckets]
++}
++
++func (b *semaBucket) find(addr *uint32) *semaEntry {
++	for e := b.head; e != nil; e = e.next {
++		if e.addr == addr {
++			return e
++		}
++	}
++	return nil
++}
++
++// semaAcquireCounted is semaAcquire for deadlock-visible waits.
++func semaAcquireCounted(addr *uint32) {
++	if !rt.DeadlockCounted() {
++		semaAcquire(addr)
++		return
++	}
++	if v := latomic.LoadUint32(addr); v != 0 && latomic.CompareAndSwapUint32(addr, v, v-1) {
++		return
++	}
++	b := semaDeadlockBucket(addr)
++	b.mu.Lock()
++	for {
++		v := latomic.LoadUint32(addr)
++		if v == 0 {
++			break
++		}
++		if latomic.CompareAndSwapUint32(addr, v, v-1) {
++			b.mu.Unlock()
++			return
++		}
++	}
++	e := b.find(addr)
++	if e == nil {
++		e = &semaEntry{addr: addr, next: b.head}
++		b.head = e
++	}
++	e.registered++
++	rt.DeadlockWaitBegin() // may report; the lock is irrelevant then
++	b.mu.Unlock()
++
++	semaAcquire(addr)
++
++	b.mu.Lock()
++	if e.credited > 0 {
++		e.credited--
++	} else {
++		rt.DeadlockWaitEnd()
++	}
++	e.registered--
++	if e.registered == 0 {
++		b.remove(e)
++	}
++	b.mu.Unlock()
++}
++
++func (b *semaBucket) remove(e *semaEntry) {
++	pp := &b.head
++	for *pp != e {
++		pp = &(*pp).next
++	}
++	*pp = e.next
++	e.next = nil
++}
++
++// semaReleaseCounted is semaReleaseNative plus waiter credit.
++func semaReleaseCounted(addr *uint32) {
++	if !rt.DeadlockDetection {
++		semaReleaseNative(addr)
++		return
++	}
++	b := semaDeadlockBucket(addr)
++	b.mu.Lock()
++	if e := b.find(addr); e != nil && e.credited < e.registered {
++		e.credited++
++		rt.DeadlockWaitEnd()
++	}
++	semaReleaseNative(addr)
++	b.mu.Unlock()
++}
+diff --git a/runtime/internal/lib/runtime/sema_llgo.go b/runtime/internal/lib/runtime/sema_llgo.go
+index cbda53d..13463c9 100644
+--- a/runtime/internal/lib/runtime/sema_llgo.go
++++ b/runtime/internal/lib/runtime/sema_llgo.go
+@@ -17,7 +17,7 @@ import (
+ //
+ //go:linkname sync_runtime_Semacquire sync.runtime_Semacquire
+ func sync_runtime_Semacquire(addr *uint32) {
+-	semaAcquire(addr)
++	semaAcquireCounted(addr)
+ }
+ 
+ //go:linkname poll_runtime_Semacquire internal/poll.runtime_Semacquire
+@@ -32,12 +32,12 @@ func sync_runtime_Semrelease(addr *uint32, _ bool, _ int) {
+ 
+ //go:linkname sync_runtime_SemacquireRWMutexR sync.runtime_SemacquireRWMutexR
+ func sync_runtime_SemacquireRWMutexR(addr *uint32, _ bool, _ int) {
+-	semaAcquire(addr)
++	semaAcquireCounted(addr)
+ }
+ 
+ //go:linkname sync_runtime_SemacquireRWMutex sync.runtime_SemacquireRWMutex
+ func sync_runtime_SemacquireRWMutex(addr *uint32, _ bool, _ int) {
+-	semaAcquire(addr)
++	semaAcquireCounted(addr)
+ }
+ 
+ //go:linkname sync_runtime_SemacquireWaitGroup sync.runtime_SemacquireWaitGroup
+@@ -47,7 +47,7 @@ func sync_runtime_SemacquireWaitGroup(addr *uint32, durable bool) {
+ 
+ // runtime_SemacquireMutex is used by internal/sync via linkname.
+ func runtime_SemacquireMutex(addr *uint32, _ bool, _ int) {
+-	semaAcquire(addr)
++	semaAcquireCounted(addr)
+ }
+ 
+ // sync_runtime_SemacquireMutex is used by older stdlib sync implementations.
+@@ -148,8 +148,11 @@ type notifyState struct {
+ 	// protects it so an idle list cannot retain its address and native resources.
+ 	refs    uint32
+ 	waiters map[uint32]*rt.SynctestWaiter
+-	mu      psync.Mutex
+-	cond    psync.Cond
++	// parked holds tickets whose goroutine is counted as waiting for the
++	// deadlock detector; notify uncounts them under mu before waking.
++	parked map[uint32]struct{}
++	mu     psync.Mutex
++	cond   psync.Cond
+ }
+ 
+ var notifyOnce psync.Once
+@@ -226,10 +229,23 @@ func sync_runtime_notifyListWait(l *notifyList, t uint32) {
+ 			st.waiters[t] = waiter
+ 		}
+ 	}
++	counted := false
+ 	for int32(t-latomic.LoadUint32(&l.notify)) >= 0 {
++		if !counted && rt.DeadlockCounted() {
++			counted = true
++			if st.parked == nil {
++				st.parked = make(map[uint32]struct{})
++			}
++			st.parked[t] = struct{}{}
++			rt.DeadlockWaitBegin()
++		}
+ 		waiter.Block()
+ 		st.cond.Wait(&st.mu)
+ 	}
++	if _, ok := st.parked[t]; ok {
++		delete(st.parked, t)
++		rt.DeadlockWaitEnd()
++	}
+ 	delete(st.waiters, t)
+ 	st.mu.Unlock()
+ }
+@@ -249,6 +265,10 @@ func sync_runtime_notifyListNotifyAll(l *notifyList) {
+ 	for _, w := range st.waiters {
+ 		w.Wake()
+ 	}
++	for t := range st.parked {
++		delete(st.parked, t)
++		rt.DeadlockWaitEnd()
++	}
+ 	latomic.StoreUint32(&l.notify, latomic.LoadUint32(&l.wait))
+ 	st.cond.Broadcast()
+ }
+@@ -264,6 +284,10 @@ func sync_runtime_notifyListNotifyOne(l *notifyList) {
+ 	defer st.mu.Unlock()
+ 	if n := latomic.LoadUint32(&l.notify); n != latomic.LoadUint32(&l.wait) {
+ 		st.waiters[n].Wake()
++		if _, ok := st.parked[n]; ok {
++			delete(st.parked, n)
++			rt.DeadlockWaitEnd()
++		}
+ 		latomic.StoreUint32(&l.notify, n+1)
+ 		// The shared pthread condition cannot target a ticket. Signal could
+ 		// wake a different waiter, so broadcast and recheck tickets in Wait.
+diff --git a/runtime/internal/lib/runtime/synctest_sema_llgo.go b/runtime/internal/lib/runtime/synctest_sema_llgo.go
+index 73ddd34..5a1a4d5 100644
+--- a/runtime/internal/lib/runtime/synctest_sema_llgo.go
++++ b/runtime/internal/lib/runtime/synctest_sema_llgo.go
+@@ -21,7 +21,7 @@ func initSynctestSema() {
+ 
+ func semaAcquireWaitGroup(addr *uint32, durable bool) {
+ 	if !durable || rt.CurrentSynctestBubble() == nil {
+-		semaAcquire(addr)
++		semaAcquireCounted(addr)
+ 		return
+ 	}
+ 	synctestSemaOnce.Do(initSynctestSema)
+@@ -60,7 +60,7 @@ func semaAcquireWaitGroup(addr *uint32, durable bool) {
+ 
+ func semaRelease(addr *uint32) {
+ 	if rt.CurrentSynctestBubble() == nil && !rt.SynctestActive() {
+-		semaReleaseNative(addr)
++		semaReleaseCounted(addr)
+ 		return
+ 	}
+ 	synctestSemaOnce.Do(initSynctestSema)
+@@ -74,5 +74,5 @@ func semaRelease(addr *uint32) {
+ 	}
+ 	// Keep publication under the registration lock: a waiter must either
+ 	// consume an existing token, or be made active before a new token appears.
+-	semaReleaseNative(addr)
++	semaReleaseCounted(addr)
+ }
+diff --git a/runtime/internal/lib/runtime/time_heap_common_llgo.go b/runtime/internal/lib/runtime/time_heap_common_llgo.go
+index 27ed001..a7b0ea6 100644
+--- a/runtime/internal/lib/runtime/time_heap_common_llgo.go
++++ b/runtime/internal/lib/runtime/time_heap_common_llgo.go
+@@ -72,6 +72,7 @@ func timerHeapSwap(i, j int) {
+ func timerHeapAdd(st *timerState) {
+ 	st.heapIndex = len(timerSchedulerHeap)
+ 	timerSchedulerHeap = append(timerSchedulerHeap, st)
++	rt.DeadlockPendingAdd(1)
+ 	timerHeapSiftUp(st.heapIndex)
+ }
+ 
+@@ -84,6 +85,7 @@ func timerHeapRemove(i int) {
+ 	timerSchedulerHeap[n] = nil
+ 	timerSchedulerHeap = timerSchedulerHeap[:n]
+ 	removed.heapIndex = -1
++	rt.DeadlockPendingAdd(-1)
+ 	if i != n && !timerHeapSiftDown(i) {
+ 		timerHeapSiftUp(i)
+ 	}
+diff --git a/runtime/internal/lib/runtime/time_heap_llgo.go b/runtime/internal/lib/runtime/time_heap_llgo.go
+index 5d91229..dd50c9f 100644
+--- a/runtime/internal/lib/runtime/time_heap_llgo.go
++++ b/runtime/internal/lib/runtime/time_heap_llgo.go
+@@ -9,6 +9,7 @@ package runtime
+ import (
+ 	"unsafe"
+ 
++	rt "github.com/xgo-dev/llgo/runtime/internal/runtime"
+ 	psync "github.com/xgo-dev/llgo/runtime/internal/sync"
+ 	"github.com/xgo-dev/llgo/runtime/internal/wordmap"
+ )
+@@ -194,6 +195,9 @@ func timerSchedulerLoop() {
+ 		when := st.r.when
+ 		period := st.r.period
+ 		callback := st.callback
++		// Keep the timer counted until its callback has finished: the
++		// callback is what wakes the goroutines waiting on it.
++		rt.DeadlockPendingAdd(1)
+ 		timerHeapRemove(0)
+ 		if period > 0 {
+ 			st.r.when = timerNextWhen(when, period, now)
+@@ -209,6 +213,8 @@ func timerSchedulerLoop() {
+ 		}
+ 		timerSchedulerUnlock()
+ 		callback.run(delay)
++		rt.DeadlockPendingAdd(-1)
++		rt.CheckDeadlock()
+ 		timerSchedulerLock()
+ 	}
+ }
+diff --git a/runtime/internal/runtime/deadlock_native.go b/runtime/internal/runtime/deadlock_native.go
+new file mode 100644
+index 0000000..97488ae
+--- /dev/null
++++ b/runtime/internal/runtime/deadlock_native.go
+@@ -0,0 +1,108 @@
++//go:build !baremetal && !wasm
++
++/*
++ * Copyright (c) 2026 The XGo Authors (xgo.dev). All rights reserved.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package runtime
++
++import (
++	c "github.com/xgo-dev/llgo/runtime/internal/clite"
++	"github.com/xgo-dev/llgo/runtime/internal/sync/atomic"
++)
++
++// DeadlockDetection reports whether this backend tracks blocked goroutines.
++const DeadlockDetection = true
++
++// Deadlock detection compares two numbers kept in one atomic word
++// (sched.gstate): live user goroutines and goroutines parked in a wait that
++// only another goroutine (or a timer) can end. Goroutines in system calls, C
++// code or runtime-internal locks are never counted as waiting.
++//
++// Protocol for every counted wait: the waiter increments the waiting count
++// while holding the lock that publishes its wait record (channel lock, notify
++// list lock, semaphore bucket lock); the waker decrements it under the same
++// lock when it claims the record, before the waiter can resume. A wake is
++// therefore always accounted for by a goroutine that is still running.
++
++var (
++	deadlockPending  int32  // pending timers and queued finalizer/cleanup work
++	deadlockReported uint32 // set by the one thread that reports
++)
++
++// DeadlockPendingAdd adjusts the number of pending runtime events that will
++// make a goroutine run without any user goroutine being awake: unfired
++// timers (including a callback being run) and queued finalizers or cleanups
++// not yet picked up by their system worker. While it is non-zero no deadlock
++// is reported.
++func DeadlockPendingAdd(delta int32) {
++	if delta > 0 {
++		atomic.Add(&deadlockPending, delta)
++	} else if delta < 0 {
++		atomic.Sub(&deadlockPending, -delta)
++	}
++}
++
++// DeadlockCounted reports whether waits of the current goroutine take part in
++// deadlock detection (user goroutines only).
++func DeadlockCounted() bool {
++	gp := getg()
++	return gp != nil && gp.context != nil && !gp.context.platform.systemG
++}
++
++// DeadlockWaitBegin records that the current goroutine is about to block, and
++// reports a deadlock if it was the last runnable goroutine.
++//
++// It returns whether the wait was counted. System goroutines are not part of
++// the goroutine count, so their waits are not counted either; the caller must
++// pass the result to whoever ends the wait.
++func DeadlockWaitBegin() bool {
++	if !DeadlockCounted() {
++		return false
++	}
++	state := atomic.Add(&sched.gstate, gWaitOne) + gWaitOne
++	checkDeadlock(state)
++	return true
++}
++
++// DeadlockWaitEnd records that a waiting goroutine was woken (or stopped
++// waiting). It is called by the waker on behalf of the waiter.
++func DeadlockWaitEnd() {
++	atomic.Sub(&sched.gstate, gWaitOne)
++}
++
++// CheckDeadlock re-evaluates the deadlock condition after an event that can
++// only make it true: a goroutine exit or the completion of the last timer.
++func CheckDeadlock() {
++	checkDeadlock(atomic.Load(&sched.gstate))
++}
++
++func checkDeadlock(state uint64) {
++	count := state & gCountMask
++	if count == 0 || (state>>gWaitShift)&gWaitMask < count {
++		return
++	}
++	// Timers are read after the state: once every goroutine is waiting nobody
++	// can start a new timer, so zero here is stable.
++	if atomic.Load(&deadlockPending) > 0 {
++		return
++	}
++	if _, won := atomic.CompareAndExchange(&deadlockReported, 0, 1); !won {
++		for {
++			c.Usleep(1000000)
++		}
++	}
++	fatal("all goroutines are asleep - deadlock!")
++}
+diff --git a/runtime/internal/runtime/deadlock_stub.go b/runtime/internal/runtime/deadlock_stub.go
+new file mode 100644
+index 0000000..fe37ccd
+--- /dev/null
++++ b/runtime/internal/runtime/deadlock_stub.go
+@@ -0,0 +1,13 @@
++//go:build baremetal || wasm
++
++package runtime
++
++// DeadlockDetection is false on backends that have their own scheduler-level
++// deadlock handling or no multi-goroutine blocking.
++const DeadlockDetection = false
++
++func DeadlockCounted() bool    { return false }
++func DeadlockPendingAdd(int32) {}
++func DeadlockWaitBegin() bool  { return false }
++func DeadlockWaitEnd()         {}
++func CheckDeadlock()           {}
+diff --git a/runtime/internal/runtime/proc.go b/runtime/internal/runtime/proc.go
+index 3725258..a544262 100644
+--- a/runtime/internal/runtime/proc.go
++++ b/runtime/internal/runtime/proc.go
+@@ -132,10 +132,21 @@ func releaseStartArg(gp *g) {
+ // exit before releasing its own context, so regardless of release ordering the
+ // final goroutine observes both facts in the packed atomic state.
+ func releaseGAndCheckDeadlock() {
++	releaseGAndCheck(true)
++}
++
++// releaseGAndCheck drops one context. A goroutine that turns into a system
++// goroutine (checkWaiting false) keeps running and may still wake the user
++// goroutines that are blocked, e.g. by closing a "started" channel, so only a
++// real exit may conclude that every remaining goroutine is waiting.
++func releaseGAndCheck(checkWaiting bool) {
+ 	remaining, mainExited := releaseG()
+ 	if remaining == 0 && mainExited {
+ 		fatal("no goroutines (main called runtime.Goexit) - deadlock!")
+ 	}
++	if checkWaiting && remaining != 0 {
++		CheckDeadlock()
++	}
+ }
+ 
+ // Gosched asks the active backend to yield. WebAssembly backends re-queue the
+diff --git a/runtime/internal/runtime/proc_atomic.go b/runtime/internal/runtime/proc_atomic.go
+index 92eb4bc..b1c7529 100644
+--- a/runtime/internal/runtime/proc_atomic.go
++++ b/runtime/internal/runtime/proc_atomic.go
+@@ -20,9 +20,14 @@ package runtime
+ 
+ import "github.com/xgo-dev/llgo/runtime/internal/sync/atomic"
+ 
++// gstate layout: bits 0-31 live goroutine count, bits 32-62 goroutines
++// blocked in a deadlock-visible wait, bit 63 main-exited.
+ const (
+ 	mainExitedBit = uint64(1) << 63
+-	gCountMask    = mainExitedBit - 1
++	gCountMask    = uint64(1)<<32 - 1
++	gWaitShift    = 32
++	gWaitOne      = uint64(1) << gWaitShift
++	gWaitMask     = (mainExitedBit - 1) >> gWaitShift
+ )
+ 
+ // LLGo's atomic.Add returns the value before the addition. G and M reserve ID
+diff --git a/runtime/internal/runtime/proc_pthread.go b/runtime/internal/runtime/proc_pthread.go
+index 2b99b23..faefd5d 100644
+--- a/runtime/internal/runtime/proc_pthread.go
++++ b/runtime/internal/runtime/proc_pthread.go
+@@ -255,7 +255,7 @@ func MarkSystemGoroutine() {
+ 		return
+ 	}
+ 	gp.context.platform.systemG = true
+-	releaseGAndCheckDeadlock()
++	releaseGAndCheck(false)
+ }
+ 
+ // MarkUserGoroutine counts a runtime worker while it calls user code. Such a
+diff --git a/runtime/internal/runtime/z_chan.go b/runtime/internal/runtime/z_chan.go
+index 5c0f23c..ab57e4f 100644
+--- a/runtime/internal/runtime/z_chan.go
++++ b/runtime/internal/runtime/z_chan.go
+@@ -71,6 +71,7 @@ type chanWaiter struct {
+ 	queued   bool
+ 	fastWait bool
+ 	isHead   bool
++	counted  bool // counted by the deadlock detector until claimed
+ 	status   waitStatus
+ 
+ 	// Non-nil for ordinary single-channel waiters; select waiters share
+@@ -94,6 +95,7 @@ type selectState struct {
+ 	status   uint32
+ 	chosen   int
+ 	fastWait bool
++	counted  bool // counted by the deadlock detector until a case is claimed
+ }
+ 
+ type selectCache struct {
+@@ -107,6 +109,7 @@ func resetSelectState(state *selectState) {
+ 	atomic.Store(&state.status, uint32(waitPending))
+ 	state.chosen = -1
+ 	state.fastWait = false
++	state.counted = false
+ }
+ 
+ func acquireSelectCache() *selectCache {
+@@ -320,6 +323,7 @@ func newChanWaiter(ch *Chan, elem unsafe.Pointer, eltSize int, send bool) *chanW
+ 	w.all = nil
+ 	w.queued = false
+ 	w.isHead = false
++	w.counted = false
+ 	w.status = waitPending
+ 	w.sel = nil
+ 	w.caseIndex = 0
+@@ -435,6 +439,9 @@ func claimWaiter(w *chanWaiter) bool {
+ 	if w.sel != nil {
+ 		if w.sel.fastWait {
+ 			_, won := atomic.CompareAndExchange(&w.sel.status, uint32(waitPending), uint32(waitClaimed))
++			if won && w.sel.counted {
++				DeadlockWaitEnd()
++			}
+ 			return won
+ 		}
+ 		w.sel.signal.lock()
+@@ -445,8 +452,14 @@ func claimWaiter(w *chanWaiter) bool {
+ 		atomic.Store(&w.sel.status, uint32(waitClaimed))
+ 		w.sel.chosen = w.caseIndex
+ 		w.sel.signal.unlock()
++		if w.sel.counted {
++			DeadlockWaitEnd()
++		}
+ 		return true
+ 	}
++	if w.counted {
++		DeadlockWaitEnd()
++	}
+ 	return true
+ }
+ 
+@@ -581,6 +594,7 @@ func ChanSend(p *Chan, v unsafe.Pointer, eltSize int) bool {
+ 	}
+ 	w := newChanWaiter(p, v, eltSize, true)
+ 	p.sendq.enqueue(w)
++	w.counted = DeadlockWaitBegin()
+ 	p.unlock()
+ 
+ 	if w.wait().panicOnWake() {
+@@ -664,6 +678,7 @@ func ChanRecv(p *Chan, v unsafe.Pointer, eltSize int) (recvOK bool) {
+ 	}
+ 	w := newChanWaiter(p, v, eltSize, false)
+ 	p.recvq.enqueue(w)
++	w.counted = DeadlockWaitBegin()
+ 	p.unlock()
+ 
+ 	return w.wait().recvOK()
+@@ -732,6 +747,7 @@ func ChanClose(p *Chan) {
+ }
+ 
+ func blockForever() {
++	DeadlockWaitBegin()
+ 	chanBlockForever()
+ }
+ 
+@@ -969,6 +985,8 @@ func Select(ops ...ChanOp) (isel int, recvOK bool) {
+ 		}
+ 		lastWaiter = w
+ 	}
++	// One wait per select: the single winning claimWaiter ends it.
++	state.counted = DeadlockWaitBegin()
+ 	unlockSelectChannels(&chans)
+ 
+ 	var status waitStatus
+diff --git a/runtime/internal/runtime/z_gc.go b/runtime/internal/runtime/z_gc.go
+index 01069bf..fc33bb2 100644
+--- a/runtime/internal/runtime/z_gc.go
++++ b/runtime/internal/runtime/z_gc.go
+@@ -170,13 +170,15 @@ func queueCleanup(e *entry) {
+ 	cleanupQueue.mu.Lock()
+ 	e.next = cleanupQueue.head
+ 	cleanupQueue.head = e
++	DeadlockPendingAdd(1) // see runFinalizers: the worker is not yet a user goroutine
+ 	cleanupQueue.ready.Signal()
+ 	cleanupQueue.mu.Unlock()
+ }
+ 
+ func runCleanups(started chan struct{}) {
+-	MarkSystemGoroutine()
++	// Signal before leaving the user count; see runFinalizers.
+ 	close(started)
++	MarkSystemGoroutine()
+ 	for {
+ 		cleanupQueue.mu.Lock()
+ 		for cleanupQueue.head == nil {
+@@ -203,8 +205,13 @@ func runCleanup(e *entry) {
+ 	_, run := atomic.CompareAndExchange(&e.state, cleanupActive, cleanupRunning)
+ 	if run {
+ 		MarkUserGoroutine()
++		DeadlockPendingAdd(-1)
+ 		e.fn()
+ 		MarkSystemGoroutine()
++		CheckDeadlock()
++	} else {
++		DeadlockPendingAdd(-1)
++		CheckDeadlock()
+ 	}
+ 	atomic.Store(&e.state, cleanupDone)
+ 	freeCleanupSlot(e)
+diff --git a/test/llgoext/deadlock_native_test.go b/test/llgoext/deadlock_native_test.go
+new file mode 100644
+index 0000000..eb56df6
+--- /dev/null
++++ b/test/llgoext/deadlock_native_test.go
+@@ -0,0 +1,275 @@
++//go:build llgo && !wasm && !baremetal
++
++package llgoext
++
++import (
++	"fmt"
++	"os"
++	"os/exec"
++	"runtime"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++)
++
++const deadlockChildEnv = "LLGO_TEST_DEADLOCK_CASE"
++
++const deadlockMessage = "fatal error: all goroutines are asleep - deadlock!"
++
++// Each scenario runs in a child process (see init) because a reported
++// deadlock terminates the whole program.
++var deadlockScenarios = map[string]func(){
++	"chan-recv": func() { <-make(chan int) },
++	"chan-send": func() { make(chan int) <- 1 },
++	"nil-recv":  func() { var c chan int; <-c },
++	"nil-send":  func() { var c chan int; c <- 1 },
++	"range": func() {
++		for range make(chan int) {
++		}
++	},
++	"select": func() {
++		a, b := make(chan int), make(chan int)
++		select {
++		case <-a:
++		case b <- 1:
++		}
++	},
++	"select-empty": func() { select {} },
++	"mutex": func() {
++		var mu sync.Mutex
++		mu.Lock()
++		mu.Lock()
++	},
++	"rwmutex-rlock": func() {
++		var mu sync.RWMutex
++		mu.Lock()
++		mu.RLock()
++	},
++	"rwmutex-lock": func() {
++		var mu sync.RWMutex
++		mu.RLock()
++		mu.Lock()
++	},
++	"waitgroup": func() {
++		var wg sync.WaitGroup
++		wg.Add(1)
++		wg.Wait()
++	},
++	"cond": func() {
++		var mu sync.Mutex
++		c := sync.NewCond(&mu)
++		mu.Lock()
++		c.Wait()
++	},
++	"all-blocked": func() {
++		c := make(chan int)
++		go func() { <-c }()
++		<-c
++	},
++	"last-runner-exits": func() {
++		c := make(chan int)
++		go func() { time.Sleep(50 * time.Millisecond) }()
++		<-c
++	},
++	"last-timer-fires": func() {
++		time.AfterFunc(30*time.Millisecond, func() {})
++		<-make(chan int)
++	},
++	"after-timers-gc-finalizer": func() {
++		<-time.After(5 * time.Millisecond)
++		tk := time.NewTicker(2 * time.Millisecond)
++		<-tk.C
++		tk.Stop()
++		time.Sleep(10 * time.Millisecond)
++		runtime.SetFinalizer(new([16]byte), func(*[16]byte) {})
++		runtime.GC()
++		runtime.GC()
++		<-make(chan int)
++	},
++	"defer-not-run": func() {
++		defer fmt.Println("DEFER_RAN")
++		defer func() { recover() }()
++		<-make(chan int)
++	},
++}
++
++// Programs that must keep running; they exit normally and print "ok".
++var noDeadlockScenarios = map[string]func(){
++	"ticker-alive": func() {
++		tk := time.NewTicker(5 * time.Millisecond)
++		defer tk.Stop()
++		go func() { time.Sleep(150 * time.Millisecond); fmt.Println("ok"); os.Exit(0) }()
++		<-make(chan int)
++	},
++	"afterfunc-wakes": func() {
++		c := make(chan int)
++		time.AfterFunc(50*time.Millisecond, func() { c <- 1 })
++		<-c
++		fmt.Println("ok")
++	},
++	"sleeping-goroutine": func() {
++		c := make(chan int)
++		go func() { time.Sleep(80 * time.Millisecond); c <- 1 }()
++		<-c
++		fmt.Println("ok")
++	},
++	"after-chan": func() {
++		select {
++		case <-time.After(50 * time.Millisecond):
++			fmt.Println("ok")
++		case <-make(chan int):
++		}
++	},
++	"blocked-in-syscall": func() {
++		r, w, err := os.Pipe()
++		if err != nil {
++			panic(err)
++		}
++		c := make(chan int)
++		go func() {
++			buf := make([]byte, 1)
++			r.Read(buf)
++			c <- 1
++		}()
++		time.AfterFunc(0, func() {}) // make sure timers were used
++		time.Sleep(100 * time.Millisecond)
++		w.Write([]byte{1})
++		<-c
++		fmt.Println("ok")
++	},
++	"stress": deadlockStress,
++}
++
++func deadlockStress() {
++	var wg sync.WaitGroup
++	var mu sync.Mutex
++	var rw sync.RWMutex
++	cond := sync.NewCond(&mu)
++	ch := make(chan int)
++	done := make(chan struct{})
++	res := make(chan struct{})
++	n := 0
++	for i := 0; i < 48; i++ {
++		wg.Add(1)
++		go func(i int) {
++			defer wg.Done()
++			for j := 0; j < 1500; j++ {
++				switch (i + j) % 6 {
++				case 0:
++					select {
++					case ch <- j:
++					case <-ch:
++					case <-done:
++					}
++				case 1:
++					mu.Lock()
++					n++
++					mu.Unlock()
++				case 2:
++					rw.RLock()
++					rw.RUnlock()
++				case 3:
++					rw.Lock()
++					rw.Unlock()
++				case 4:
++					mu.Lock()
++					cond.Broadcast()
++					mu.Unlock()
++				case 5:
++					mu.Lock()
++					if j%50 == 0 {
++						go func() {
++							time.Sleep(time.Millisecond)
++							mu.Lock()
++							cond.Broadcast()
++							mu.Unlock()
++						}()
++						cond.Wait()
++					}
++					mu.Unlock()
++				}
++			}
++		}(i)
++	}
++	go func() { wg.Wait(); close(res) }()
++	for {
++		select {
++		case <-res:
++			fmt.Println("ok")
++			return
++		case ch <- 1:
++		case <-ch:
++		}
++	}
++}
++
++func init() {
++	name := os.Getenv(deadlockChildEnv)
++	if name == "" {
++		return
++	}
++	if f := deadlockScenarios[name]; f != nil {
++		f()
++		os.Exit(0) // not reached when the deadlock is reported
++	}
++	if f := noDeadlockScenarios[name]; f != nil {
++		f()
++		os.Exit(0)
++	}
++	fmt.Fprintln(os.Stderr, "unknown deadlock scenario", name)
++	os.Exit(3)
++}
++
++func runDeadlockChild(t *testing.T, name string) (string, int) {
++	t.Helper()
++	cmd := exec.Command(os.Args[0], "-test.run=^$")
++	cmd.Env = append(os.Environ(), deadlockChildEnv+"="+name)
++	done := make(chan struct{})
++	var out []byte
++	var err error
++	go func() { out, err = cmd.CombinedOutput(); close(done) }()
++	select {
++	case <-done:
++	case <-time.After(60 * time.Second):
++		cmd.Process.Kill()
++		<-done
++		t.Fatalf("%s: child hung\n%s", name, out)
++	}
++	code := 0
++	if ee, ok := err.(*exec.ExitError); ok {
++		code = ee.ExitCode()
++	} else if err != nil {
++		t.Fatalf("%s: %v", name, err)
++	}
++	return string(out), code
++}
++
++func TestDeadlockReported(t *testing.T) {
++	for name := range deadlockScenarios {
++		name := name
++		t.Run(name, func(t *testing.T) {
++			out, code := runDeadlockChild(t, name)
++			if code != 2 || !strings.Contains(out, deadlockMessage) {
++				t.Fatalf("exit=%d, want 2 with %q:\n%s", code, deadlockMessage, out)
++			}
++			if strings.Contains(out, "DEFER_RAN") {
++				t.Fatalf("deferred function ran on fatal error:\n%s", out)
++			}
++		})
++	}
++}
++
++func TestNoFalseDeadlock(t *testing.T) {
++	for name := range noDeadlockScenarios {
++		name := name
++		t.Run(name, func(t *testing.T) {
++			for i := 0; i < 3; i++ {
++				out, code := runDeadlockChild(t, name)
++				if code != 0 || strings.Contains(out, "deadlock") || !strings.Contains(out, "ok") {
++					t.Fatalf("exit=%d, want clean run:\n%s", code, out)
++				}
++			}
++		})
++	}
++}

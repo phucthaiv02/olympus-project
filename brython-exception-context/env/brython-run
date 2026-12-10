@@ -1,0 +1,88 @@
+#!/usr/bin/env -S node --no-warnings
+// Run a Python file with Brython under Node.js, using the source files of the
+// checkout (www/src/*.js in the order of scripts/core_scripts.py, then the
+// generated www/src/brython_stdlib.js), so changes to www/src take effect
+// without rebuilding brython.js.
+//
+//   brython-run [--root DIR] program.py
+//
+// DIR defaults to $BRYTHON_ROOT, then /app. Output of print() goes to stdout,
+// tracebacks to stderr; the exit status is 1 if the program raised.
+'use strict'
+const fs = require('fs'), path = require('path'), vm = require('vm')
+
+let args = process.argv.slice(2), root = process.env.BRYTHON_ROOT || '/app'
+if (args[0] == '--root') {
+    root = args[1]
+    args = args.slice(2)
+}
+if (args.length != 1) {
+    console.error('usage: brython-run [--root DIR] program.py')
+    process.exit(2)
+}
+const program = path.resolve(args[0])
+
+// sys.stdout and sys.stderr write what they hold, newlines included, with
+// console.log and console.error: send that text as it is
+const util = require('util')
+let last_char = {}
+for (const [method, stream] of [['log', process.stdout], ['error', process.stderr]]) {
+    console[method] = (...a) => {
+        const text = a.length == 1 && typeof a[0] == 'string' ? a[0]
+            : util.format(...a) + '\n'
+        if (text) {
+            last_char[method] = text[text.length - 1]
+            stream.write(text)
+        }
+    }
+}
+
+// What the browser would provide
+globalThis.name = ''
+globalThis.module = {exports: {}}   // py2js.js exports __BRYTHON__ for bundlers
+globalThis.self = globalThis.window = globalThis
+globalThis.addEventListener = () => {}
+globalThis.MutationObserver = class { observe() {} disconnect() {} }
+globalThis.location = {href: 'file://' + program, origin: '', pathname: program}
+globalThis.document = {
+    getElementsByTagName: () => [],
+    querySelectorAll: () => [],
+    currentScript: {src: 'file://' + path.join(root, 'www/src/brython.js')},
+    addEventListener() {},
+    createElement: () => ({}),
+    readyState: 'complete',
+    dispatchEvent() {}
+}
+
+const core = fs.readFileSync(path.join(root, 'scripts/core_scripts.py'), 'utf8')
+const names = [...core.split('compiler_scripts')[0].matchAll(/'([a-z_0-9]+)'/g)]
+    .map(m => m[1])
+for (const name of names) {
+    const file = path.join(root, 'www/src', name + '.js')
+    vm.runInThisContext(fs.readFileSync(file, 'utf8'), {filename: file})
+}
+const stdlib = path.join(root, 'www/src/brython_stdlib.js')
+vm.runInThisContext(fs.readFileSync(stdlib, 'utf8'), {filename: stdlib})
+
+const $B = __BRYTHON__
+try {
+    $B.runPythonSource(fs.readFileSync(program, 'utf8'), '__main__')
+} catch (err) {
+    // Brython has already printed the traceback of a Python exception
+    if (err === null || typeof err != 'object' || err.ob_type === undefined) {
+        console.error(err)
+    }
+    process.exitCode = 1
+}
+// write what is left in the buffers of sys.stdout and sys.stderr
+for (const stream of [$B.get_stdout(), $B.get_stderr()]) {
+    try {
+        $B.$call($B.$getattr(stream, 'flush'))
+    } catch (err) {
+        // a replaced stream without flush()
+    }
+}
+// a traceback ends with a newline, as in CPython
+if (process.exitCode == 1 && last_char.error !== undefined && last_char.error != '\n') {
+    process.stderr.write('\n')
+}

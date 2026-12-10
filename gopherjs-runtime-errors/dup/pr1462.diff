@@ -1,0 +1,942 @@
+diff --git a/compiler/errlist/errlist.go b/compiler/errlist/errlist.go
+index 891a8f92d..12258f60a 100644
+--- a/compiler/errlist/errlist.go
++++ b/compiler/errlist/errlist.go
+@@ -3,6 +3,7 @@ package errlist
+ import (
+ 	"errors"
+ 	"fmt"
++	"strings"
+ )
+ 
+ // ErrTooManyErrors is added to the ErrorList by the Trim method.
+@@ -15,7 +16,15 @@ func (errs ErrorList) Error() string {
+ 	if len(errs) == 0 {
+ 		return "<no errors>"
+ 	}
+-	return fmt.Sprintf("%s (and %d more errors)", errs[0].Error(), len(errs[1:]))
++	if len(errs) == 1 {
++		return errs[0].Error()
++	}
++
++	parts := make([]string, len(errs))
++	for i, err := range errs {
++		parts[i] = fmt.Sprintf(`%d. %s`, i, err.Error())
++	}
++	return strings.Join(parts, "\n")
+ }
+ 
+ // ErrOrNil returns nil if ErrorList is empty, or the error otherwise.
+diff --git a/compiler/linkname/linkname.go b/compiler/linkname/linkname.go
+index c5296ceba..335ac0e5d 100644
+--- a/compiler/linkname/linkname.go
++++ b/compiler/linkname/linkname.go
+@@ -112,9 +112,11 @@ func isMitigatedInsertLinkname(sym symbol.Name) bool {
+ //   - External linkname must be specified.
+ //   - The directive must be applied to a package-level function or method (variables
+ //     are not supported).
+-//   - The local function referenced by the directive must have no body (in other
+-//     words, it can only "import" an external function implementation into the
+-//     local scope).
++//   - The local function may either be body-less, in which case the directive
++//     is a "pull" that imports the external implementation into the local
++//     scope, or have a body, in which case the directive is a "push" that
++//     exports the local implementation to the external body-less stub. When
++//     both sides carry matching directives ("handshake").
+ func ParseGoLinknames(fset *token.FileSet, pkgPath string, file *ast.File) ([]GoLinkname, error) {
+ 	var errs errlist.ErrorList = nil
+ 	var directives []GoLinkname
+@@ -149,10 +151,14 @@ func ParseGoLinknames(fset *token.FileSet, pkgPath string, file *ast.File) ([]Go
+ 			if isMitigatedInsertLinkname(link.Reference) {
+ 				return nil
+ 			}
+-			return fmt.Errorf("gopherjs: //go:linkname can not insert local implementation into an external package %q", link.Implementation.PkgPath)
++			// Push link: Local function has a body meaning it is the implementation
++			// that is referencing the stub. Swap the sides so the link is the same as the pull form.
++			link.Implementation, link.Reference = link.Reference, link.Implementation
++			directives = append(directives, *link)
++			return nil
+ 		}
+ 
+-		// Local function has no body, treat it as a reference to an external implementation.
++		// Pull link: Local function has no body, treat it as a reference to an external implementation.
+ 		directives = append(directives, *link)
+ 		return nil
+ 	}
+@@ -224,11 +230,15 @@ func (gls *GoLinknameSet) Add(entries []GoLinkname) error {
+ 		gls.byReference = map[symbol.Name]GoLinkname{}
+ 	}
+ 	for _, e := range entries {
+-		gls.byImplementation[e.Implementation] = append(gls.byImplementation[e.Implementation], e)
+ 		if prev, found := gls.byReference[e.Reference]; found {
++			if prev.Implementation == e.Implementation {
++				// Ignore the duplicate
++				continue
++			}
+ 			return fmt.Errorf("conflicting go:linkname directives: two implementations for %q: %q and %q",
+ 				e.Reference, prev.Implementation, e.Implementation)
+ 		}
++		gls.byImplementation[e.Implementation] = append(gls.byImplementation[e.Implementation], e)
+ 		gls.byReference[e.Reference] = e
+ 	}
+ 	return nil
+diff --git a/compiler/linkname/linkname_test.go b/compiler/linkname/linkname_test.go
+index df81d91bd..57fb94d65 100644
+--- a/compiler/linkname/linkname_test.go
++++ b/compiler/linkname/linkname_test.go
+@@ -159,7 +159,7 @@ func TestParseGoLinknames(t *testing.T) {
+ 			`,
+ 			wantDirectives: []GoLinkname{},
+ 		}, {
+-			desc: "gopherjs: can not insert local implementation",
++			desc: "gopherjs: can insert local implementation (push link)",
+ 			src: `package testcase
+ 			
+ 			import _ "unsafe"
+@@ -167,7 +167,12 @@ func TestParseGoLinknames(t *testing.T) {
+ 			//go:linkname a other/package.a
+ 			func a() { println("do a") }
+ 			`,
+-			wantError: `can not insert local implementation`,
++			wantDirectives: []GoLinkname{
++				{
++					Reference:      symbol.Name{PkgPath: `other/package`, Name: `a`},
++					Implementation: symbol.Name{PkgPath: `testcase`, Name: `a`},
++				},
++			},
+ 		}, {
+ 			desc:    `gopherjs: ignore known local implementation insert`,
+ 			pkgPath: `runtime`, // runtime is known and ignored
+diff --git a/compiler/natives/src/internal/reflectlite/export_test.go b/compiler/natives/src/internal/reflectlite/export_test.go
+index 8270e64b3..c8a45b70b 100644
+--- a/compiler/natives/src/internal/reflectlite/export_test.go
++++ b/compiler/natives/src/internal/reflectlite/export_test.go
+@@ -3,9 +3,8 @@
+ package reflectlite
+ 
+ import (
+-	"unsafe"
+-
+ 	"internal/abi"
++	"unsafe"
+ 
+ 	"github.com/gopherjs/gopherjs/js"
+ )
+@@ -23,7 +22,7 @@ func Field(v Value, i int) Value {
+ 
+ //gopherjs:new
+ func (v Value) Field(i int) Value {
+-	tt := v.typ.StructType()
++	tt := v.typ_.StructType()
+ 	if tt == nil {
+ 		panic(&ValueError{"reflect.Value.Field", v.kind()})
+ 	}
+@@ -32,7 +31,7 @@ func (v Value) Field(i int) Value {
+ 		panic("reflect: Field index out of range")
+ 	}
+ 
+-	prop := jsType(v.typ).Get("fields").Index(i).Get("prop").String()
++	prop := jsType(v.typ_).Get("fields").Index(i).Get("prop").String()
+ 	field := &tt.Fields[i]
+ 	typ := field.Typ
+ 
+@@ -49,14 +48,14 @@ func (v Value) Field(i int) Value {
+ 		if jsTag := structTagGet(tag, `js`); jsTag != "" {
+ 			for {
+ 				v = v.Field(0)
+-				if v.typ == abi.JsObjectPtr {
++				if v.typ_ == abi.JsObjectPtr {
+ 					o := v.object().Get("object")
+ 					return Value{typ, unsafe.Pointer(typ.JsPtrTo().New(
+ 						js.InternalObject(func() *js.Object { return js.Global.Call("$internalize", o.Get(jsTag), jsType(typ)) }),
+ 						js.InternalObject(func(x *js.Object) { o.Set(jsTag, js.Global.Call("$externalize", x, jsType(typ))) }),
+ 					).Unsafe()), fl}
+ 				}
+-				if v.typ.Kind() == abi.Pointer {
++				if v.typ_.Kind() == abi.Pointer {
+ 					v = v.Elem()
+ 				}
+ 			}
+diff --git a/compiler/natives/src/internal/reflectlite/reflectlite.go b/compiler/natives/src/internal/reflectlite/reflectlite.go
+index 5995f66ae..3e69b5d70 100644
+--- a/compiler/natives/src/internal/reflectlite/reflectlite.go
++++ b/compiler/natives/src/internal/reflectlite/reflectlite.go
+@@ -3,9 +3,8 @@
+ package reflectlite
+ 
+ import (
+-	"unsafe"
+-
+ 	"internal/abi"
++	"unsafe"
+ 
+ 	"github.com/gopherjs/gopherjs/js"
+ )
+@@ -89,8 +88,8 @@ func typedmemmove(t *abi.Type, dst, src unsafe.Pointer) {
+ //gopherjs:new This is a simplified copy of the version in reflect.
+ func methodReceiver(op string, v Value, i int) (fn unsafe.Pointer) {
+ 	var prop string
+-	if v.typ.Kind() == abi.Interface {
+-		tt := v.typ.InterfaceType()
++	if v.typ_.Kind() == abi.Interface {
++		tt := v.typ_.InterfaceType()
+ 		if i < 0 || i >= len(tt.Methods) {
+ 			panic("reflect: internal error: invalid method index")
+ 		}
+@@ -100,19 +99,19 @@ func methodReceiver(op string, v Value, i int) (fn unsafe.Pointer) {
+ 		}
+ 		prop = tt.NameOff(m.Name).Name()
+ 	} else {
+-		ms := v.typ.ExportedMethods()
++		ms := v.typ_.ExportedMethods()
+ 		if uint(i) >= uint(len(ms)) {
+ 			panic("reflect: internal error: invalid method index")
+ 		}
+ 		m := ms[i]
+-		if !v.typ.NameOff(m.Name).IsExported() {
++		if !v.typ_.NameOff(m.Name).IsExported() {
+ 			panic("reflect: " + op + " of unexported method")
+ 		}
+-		prop = js.Global.Call("$methodSet", jsType(v.typ)).Index(i).Get("prop").String()
++		prop = js.Global.Call("$methodSet", jsType(v.typ_)).Index(i).Get("prop").String()
+ 	}
+ 	rcvr := v.object()
+-	if v.typ.IsWrapped() {
+-		rcvr = jsType(v.typ).New(rcvr)
++	if v.typ_.IsWrapped() {
++		rcvr = jsType(v.typ_).New(rcvr)
+ 	}
+ 	fn = unsafe.Pointer(rcvr.Get(prop).Unsafe())
+ 	return
+@@ -128,13 +127,13 @@ func valueInterface(v Value) any {
+ 		v = makeMethodValue("Interface", v)
+ 	}
+ 
+-	if v.typ.IsWrapped() {
++	if v.typ_.IsWrapped() {
+ 		if v.flag&flagIndir != 0 && v.Kind() == abi.Struct {
+-			cv := jsType(v.typ).Call("zero")
+-			abi.CopyStruct(cv, v.object(), v.typ)
+-			return any(unsafe.Pointer(jsType(v.typ).New(cv).Unsafe()))
++			cv := jsType(v.typ_).Call("zero")
++			abi.CopyStruct(cv, v.object(), v.typ_)
++			return any(unsafe.Pointer(jsType(v.typ_).New(cv).Unsafe()))
+ 		}
+-		return any(unsafe.Pointer(jsType(v.typ).New(v.object()).Unsafe()))
++		return any(unsafe.Pointer(jsType(v.typ_).New(v.object()).Unsafe()))
+ 	}
+ 	return any(unsafe.Pointer(v.object().Unsafe()))
+ }
+@@ -161,8 +160,8 @@ func makeMethodValue(op string, v Value) Value {
+ 
+ 	fn := methodReceiver(op, v, int(v.flag)>>flagMethodShift)
+ 	rcvr := v.object()
+-	if v.typ.IsWrapped() {
+-		rcvr = jsType(v.typ).New(rcvr)
++	if v.typ_.IsWrapped() {
++		rcvr = jsType(v.typ_).New(rcvr)
+ 	}
+ 	fv := js.MakeFunc(func(this *js.Object, arguments []*js.Object) any {
+ 		return js.InternalObject(fn).Call("apply", rcvr, arguments)
+diff --git a/compiler/natives/src/internal/reflectlite/value.go b/compiler/natives/src/internal/reflectlite/value.go
+index 31daacc8d..76af3a304 100644
+--- a/compiler/natives/src/internal/reflectlite/value.go
++++ b/compiler/natives/src/internal/reflectlite/value.go
+@@ -3,32 +3,35 @@
+ package reflectlite
+ 
+ import (
+-	"unsafe"
+-
+ 	"internal/abi"
++	"unsafe"
+ 
+ 	"github.com/gopherjs/gopherjs/js"
+ )
+ 
++func (v Value) typ() *abi.Type {
++	return v.typ_
++}
++
+ //gopherjs:new
+ func (v Value) object() *js.Object {
+-	if v.typ.Kind() == abi.Array || v.typ.Kind() == abi.Struct {
++	if v.typ_.Kind() == abi.Array || v.typ_.Kind() == abi.Struct {
+ 		return js.InternalObject(v.ptr)
+ 	}
+ 	if v.flag&flagIndir != 0 {
+ 		val := js.InternalObject(v.ptr).Call("$get")
+-		if val != js.Global.Get("$ifaceNil") && val.Get("constructor") != jsType(v.typ) {
+-			switch v.typ.Kind() {
++		if val != js.Global.Get("$ifaceNil") && val.Get("constructor") != jsType(v.typ_) {
++			switch v.typ_.Kind() {
+ 			case abi.Uint64, abi.Int64:
+-				val = jsType(v.typ).New(val.Get("$high"), val.Get("$low"))
++				val = jsType(v.typ_).New(val.Get("$high"), val.Get("$low"))
+ 			case abi.Complex64, abi.Complex128:
+-				val = jsType(v.typ).New(val.Get("$real"), val.Get("$imag"))
++				val = jsType(v.typ_).New(val.Get("$real"), val.Get("$imag"))
+ 			case abi.Slice:
+ 				if val == val.Get("constructor").Get("nil") {
+-					val = jsType(v.typ).Get("nil")
++					val = jsType(v.typ_).Get("nil")
+ 					break
+ 				}
+-				newVal := jsType(v.typ).New(val.Get("$array"))
++				newVal := jsType(v.typ_).New(val.Get("$array"))
+ 				newVal.Set("$offset", val.Get("$offset"))
+ 				newVal.Set("$length", val.Get("$length"))
+ 				newVal.Set("$capacity", val.Get("$capacity"))
+@@ -46,14 +49,14 @@ func (v Value) assignTo(context string, dst *abi.Type, target unsafe.Pointer) Va
+ 		v = makeMethodValue(context, v)
+ 	}
+ 	switch {
+-	case directlyAssignable(dst, v.typ):
++	case directlyAssignable(dst, v.typ_):
+ 		// Overwrite type so that they match.
+ 		// Same memory layout, so no harm done.
+ 		fl := v.flag&(flagAddr|flagIndir) | v.flag.ro()
+ 		fl |= flag(dst.Kind())
+ 		return Value{dst, v.ptr, fl}
+ 
+-	case implements(dst, v.typ):
++	case implements(dst, v.typ_):
+ 		if target == nil {
+ 			target = unsafe_New(dst)
+ 		}
+@@ -70,14 +73,14 @@ func (v Value) assignTo(context string, dst *abi.Type, target unsafe.Pointer) Va
+ 	}
+ 
+ 	// Failed.
+-	panic(context + ": value of type " + v.typ.String() + " is not assignable to type " + dst.String())
++	panic(context + ": value of type " + v.typ_.String() + " is not assignable to type " + dst.String())
+ }
+ 
+ //gopherjs:replace
+ func (v Value) IsNil() bool {
+ 	switch k := v.kind(); k {
+ 	case abi.Pointer, abi.Slice:
+-		return v.object() == jsType(v.typ).Get("nil")
++		return v.object() == jsType(v.typ_).Get("nil")
+ 	case abi.Chan:
+ 		return v.object() == js.Global.Get("$chanNil")
+ 	case abi.Func:
+@@ -113,15 +116,15 @@ func (v Value) Len() int {
+ func (v Value) Set(x Value) {
+ 	v.mustBeAssignable()
+ 	x.mustBeExported()
+-	x = x.assignTo("reflect.Set", v.typ, nil)
++	x = x.assignTo("reflect.Set", v.typ_, nil)
+ 	if v.flag&flagIndir != 0 {
+-		switch v.typ.Kind() {
++		switch v.typ_.Kind() {
+ 		case abi.Array:
+-			jsType(v.typ).Call("copy", js.InternalObject(v.ptr), js.InternalObject(x.ptr))
++			jsType(v.typ_).Call("copy", js.InternalObject(v.ptr), js.InternalObject(x.ptr))
+ 		case abi.Interface:
+ 			js.InternalObject(v.ptr).Call("$set", js.InternalObject(valueInterface(x)))
+ 		case abi.Struct:
+-			abi.CopyStruct(js.InternalObject(v.ptr), js.InternalObject(x.ptr), v.typ)
++			abi.CopyStruct(js.InternalObject(v.ptr), js.InternalObject(x.ptr), v.typ_)
+ 		default:
+ 			js.InternalObject(v.ptr).Call("$set", x.object())
+ 		}
+@@ -138,15 +141,15 @@ func (v Value) Elem() Value {
+ 		if val == js.Global.Get("$ifaceNil") {
+ 			return Value{}
+ 		}
+-		typ := abi.ReflectType(val.Get("constructor"))
+-		return makeValue(typ, val.Get("$val"), v.flag.ro())
++		typ_ := abi.ReflectType(val.Get("constructor"))
++		return makeValue(typ_, val.Get("$val"), v.flag.ro())
+ 
+ 	case abi.Pointer:
+ 		if v.IsNil() {
+ 			return Value{}
+ 		}
+ 		val := v.object()
+-		tt := (*abi.PtrType)(unsafe.Pointer(v.typ))
++		tt := (*abi.PtrType)(unsafe.Pointer(v.typ_))
+ 		fl := v.flag&flagRO | flagIndir | flagAddr
+ 		fl |= flag(tt.Elem.Kind())
+ 		return Value{tt.Elem, unsafe.Pointer(abi.WrapJsObject(tt.Elem, val).Unsafe()), fl}
+@@ -164,3 +167,6 @@ func unpackEface(i any) Value
+ 
+ //gopherjs:purge Unused method for emptyInterface
+ func packEface(v Value) any
++
++//gopherjs:purge Problematic without pointers
++func noescape(p unsafe.Pointer) unsafe.Pointer
+diff --git a/compiler/natives/src/runtime/fastrand.go b/compiler/natives/src/runtime/fastrand.go
+deleted file mode 100644
+index b902a5177..000000000
+--- a/compiler/natives/src/runtime/fastrand.go
++++ /dev/null
+@@ -1,26 +0,0 @@
+-//go:build js
+-
+-package runtime
+-
+-import "github.com/gopherjs/gopherjs/js"
+-
+-func fastrand() uint32 {
+-	// In the upstream this function is implemented with a
+-	// custom algorithm that uses bit manipulation, but it is likely to be slower
+-	// than calling Math.random().
+-	// TODO(nevkontakte): We should verify that it actually is faster and has a
+-	// similar distribution.
+-	return uint32(js.Global.Get("Math").Call("random").Float() * (1<<32 - 1))
+-}
+-
+-func fastrandn(n uint32) uint32 {
+-	return fastrand() % n
+-}
+-
+-func fastrand64() uint64 {
+-	return uint64(fastrand())<<32 | uint64(fastrand())
+-}
+-
+-func fastrandu() uint {
+-	return uint(fastrand())
+-}
+diff --git a/compiler/natives/src/runtime/rand.go b/compiler/natives/src/runtime/rand.go
+new file mode 100644
+index 000000000..ff097fa07
+--- /dev/null
++++ b/compiler/natives/src/runtime/rand.go
+@@ -0,0 +1,51 @@
++//go:build js
++
++package runtime
++
++import (
++	_ "unsafe"
++
++	"github.com/gopherjs/gopherjs/js"
++)
++
++func rand32() uint32 {
++	return uint32(rand32f())
++}
++
++//go:linkname rand
++func rand() uint64 {
++	return js.MakeUint64(rand32f(), rand32f())
++}
++
++//go:linkname randn
++func randn(n uint32) uint32 {
++	return legacy_fastrand() % n
++}
++
++// This returns a JS float filled with a randomized uint32 value.
++//
++//gopherjs:new
++func rand32f() float64 {
++	math := js.Global.Get(`Math`)
++	return math.Call("floor", math.Call("random").Float()*(1<<32-1)).Float()
++}
++
++//go:linkname legacy_fastrand runtime.fastrand
++func legacy_fastrand() uint32 {
++	return rand32()
++}
++
++//go:linkname legacy_fastrandn runtime.fastrandn
++func legacy_fastrandn(n uint32) uint32 {
++	return randn(n)
++}
++
++//go:linkname legacy_fastrand64 runtime.fastrand64
++func legacy_fastrand64() uint64 {
++	return rand()
++}
++
++//go:linkname fastrandu
++func fastrandu() uint {
++	return uint(legacy_fastrand())
++}
+diff --git a/compiler/natives/src/slices/slices_test.go b/compiler/natives/src/slices/slices_test.go
+index 13954f4f7..71b761cf6 100644
+--- a/compiler/natives/src/slices/slices_test.go
++++ b/compiler/natives/src/slices/slices_test.go
+@@ -4,6 +4,7 @@ package slices
+ 
+ import "testing"
+ 
++//gopherjs:replace
+ func TestGrow(t *testing.T) {
+ 	t.Skip("testing.AllocsPerRun not supported in GopherJS")
+ }
+diff --git a/compiler/natives/src/sync/sync.go b/compiler/natives/src/sync/sync.go
+index 6605b513d..1aa1c7adb 100644
+--- a/compiler/natives/src/sync/sync.go
++++ b/compiler/natives/src/sync/sync.go
+@@ -87,13 +87,3 @@ func runtime_nanotime() int64
+ func throw(s string) {
+ 	js.Global.Call("$throwRuntimeError", s)
+ }
+-
+-// GOPHERJS: This is identical to the original but without the go:linkname
+-// that can not be handled right now, "can not insert local implementation..."
+-// TODO(grantnelson-wf): Remove once linking works both directions.
+-//
+-//gopherjs:replace
+-func syscall_hasWaitingReaders(rw *RWMutex) bool {
+-	r := rw.readerCount.Load()
+-	return r < 0 && r+rwmutexMaxReaders > 0
+-}
+diff --git a/compiler/natives/src/syscall/syscall_js_wasm.go b/compiler/natives/src/syscall/syscall_js_wasm.go
+index 4281421c4..346da22d4 100644
+--- a/compiler/natives/src/syscall/syscall_js_wasm.go
++++ b/compiler/natives/src/syscall/syscall_js_wasm.go
+@@ -1,7 +1,6 @@
+ package syscall
+ 
+ import (
+-	"sync"
+ 	"syscall/js"
+ 	_ "unsafe" // go:linkname
+ )
+@@ -53,14 +52,6 @@ func unsetenv_c(k string) {
+ //go:linkname godebug_notify runtime.godebug_notify
+ func godebug_notify(key, value string)
+ 
+-// GOPHERJS: This was replaced so that we could add the go:linkname since
+-// sync.syscall_hasWaitingReaders had a link we can't handle right now,
+-// "can not insert local implementation..."
+-// TODO(grantnelson-wf): Remove once linking works both directions.
+-//
+-//go:linkname hasWaitingReaders sync.syscall_hasWaitingReaders
+-func hasWaitingReaders(rw *sync.RWMutex) bool
+-
+ func setStat(st *Stat_t, jsSt js.Value) {
+ 	// This method is an almost-exact copy of upstream, except for 4 places where
+ 	// time stamps are obtained as floats in lieu of int64. Upstream wasm emulates
+diff --git a/tests/fastrandBench_test.go b/tests/fastrandBench_test.go
+new file mode 100644
+index 000000000..403ba7fe9
+--- /dev/null
++++ b/tests/fastrandBench_test.go
+@@ -0,0 +1,270 @@
++//go:build js && !wasm
++
++package tests
++
++import (
++	"fmt"
++	"internal/chacha8rand"
++	"testing"
++	_ "unsafe"
++
++	"github.com/gopherjs/gopherjs/js"
++)
++
++// jsOrigRand64 is the original (`fastrand64`) equivalent to `runtime.rand`.
++func jsOrigRand64() uint64 {
++	return uint64(jsOrigRand32())<<32 | uint64(jsOrigRand32())
++}
++
++func jsOrigRand32() uint32 {
++	return uint32(js.Global.Get("Math").Call("random").Float() * (1<<32 - 1))
++}
++
++// jsAltRand64 is an alternate version of the original verison leveraging `js.MakeUint64`.
++func jsAltRand64() uint64 {
++	return js.MakeUint64(jsAltRand32f(), jsAltRand32f())
++}
++
++func jsAltRand32f() float64 {
++	math := js.Global.Get(`Math`)
++	return math.Call("floor", math.Call("random").Float()*(1<<32-1)).Float()
++}
++
++var goChacha8 chacha8rand.State
++
++// goRand64 is the upsteam implementation of `runtime.rand`.
++// based on https://cs.opensource.google/go/go/+/refs/tags/go1.22.12:src/runtime/rand.go;l=127
++func goRand64() uint64 {
++	// This is simplified because JS doesn't care about nosplit and
++	// will not prempt this run even without the pseudo locking.
++	c := &goChacha8
++	for {
++		x, ok := c.Next()
++		if ok {
++			return x
++		}
++		c.Refill()
++	}
++}
++
++// This had to be overwritten because it contains a conversion `*[16][4]uint32` => `*[16][2]uint64`.
++// Changed the `*[16][4]uint32` parameter on upstream to `*[32]uint64` so each `b[x][y]` became `b[x<<1|y]`.
++//
++// based on https://cs.opensource.google/go/go/+/refs/tags/go1.22.12:src/internal/chacha8rand/chacha8_generic.go
++func chacha8_setup(seed *[4]uint64, b *[32]uint64, counter uint32) {
++	// Constants; same as in ChaCha20: "expand 32-byte k"
++	b[0] = 0x61707865_61707865
++	b[1] = 0x61707865_61707865
++
++	b[2] = 0x3320646e_3320646e
++	b[3] = 0x3320646e_3320646e
++
++	b[4] = 0x79622d32_79622d32
++	b[5] = 0x79622d32_79622d32
++
++	b[6] = 0x6b206574_6b206574
++	b[7] = 0x6b206574_6b206574
++
++	// Seed values.
++	var x64 uint64
++	var x uint32
++
++	x = uint32(seed[0])
++	x64 = uint64(x)<<32 | uint64(x)
++	b[8] = x64
++	b[9] = x64
++
++	x = uint32(seed[0] >> 32)
++	x64 = uint64(x)<<32 | uint64(x)
++	b[10] = x64
++	b[11] = x64
++
++	x = uint32(seed[1])
++	x64 = uint64(x)<<32 | uint64(x)
++	b[12] = x64
++	b[13] = x64
++
++	x = uint32(seed[1] >> 32)
++	x64 = uint64(x)<<32 | uint64(x)
++	b[14] = x64
++	b[15] = x64
++
++	x = uint32(seed[2])
++	x64 = uint64(x)<<32 | uint64(x)
++	b[16] = x64
++	b[17] = x64
++
++	x = uint32(seed[2] >> 32)
++	x64 = uint64(x)<<32 | uint64(x)
++	b[18] = x64
++	b[19] = x64
++
++	x = uint32(seed[3])
++	x64 = uint64(x)<<32 | uint64(x)
++	b[20] = x64
++	b[21] = x64
++
++	x = uint32(seed[3] >> 32)
++	x64 = uint64(x)<<32 | uint64(x)
++	b[22] = x64
++	b[23] = x64
++
++	// Counters.
++	b[24] = uint64(counter+0) | uint64(counter+1)<<32
++	b[25] = uint64(counter+2) | uint64(counter+3)<<32
++
++	// Zeros.
++	b[26] = 0
++	b[27] = 0
++	b[28] = 0
++	b[29] = 0
++
++	b[30] = 0
++	b[31] = 0
++}
++
++// This is to override the `internal/chacha8rand/chacha8_stub.s` implementation
++// that calls block_generic and instead this is block_generic's implementation.
++//
++//go:linkname chacha8_block internal/chacha8rand.block
++func chacha8_block(seed *[4]uint64, buf *[32]uint64, counter uint32) {
++	chacha8_setup(seed, buf, counter)
++
++	halfBlock := func(b []uint64) {
++		// Load block i from b[*][i] into local variables.
++		b0hi, b0lo := js.Uint64High(b[0]), js.Uint64Low(b[0])
++		b1hi, b1lo := js.Uint64High(b[1]), js.Uint64Low(b[1])
++		b2hi, b2lo := js.Uint64High(b[2]), js.Uint64Low(b[2])
++		b3hi, b3lo := js.Uint64High(b[3]), js.Uint64Low(b[3])
++		b4hi, b4lo := js.Uint64High(b[4]), js.Uint64Low(b[4])
++		b5hi, b5lo := js.Uint64High(b[5]), js.Uint64Low(b[5])
++		b6hi, b6lo := js.Uint64High(b[6]), js.Uint64Low(b[6])
++		b7hi, b7lo := js.Uint64High(b[7]), js.Uint64Low(b[7])
++		b8hi, b8lo := js.Uint64High(b[8]), js.Uint64Low(b[8])
++		b9hi, b9lo := js.Uint64High(b[9]), js.Uint64Low(b[9])
++		b10hi, b10lo := js.Uint64High(b[10]), js.Uint64Low(b[10])
++		b11hi, b11lo := js.Uint64High(b[11]), js.Uint64Low(b[11])
++		b12hi, b12lo := js.Uint64High(b[12]), js.Uint64Low(b[12])
++		b13hi, b13lo := js.Uint64High(b[13]), js.Uint64Low(b[13])
++		b14hi, b14lo := js.Uint64High(b[14]), js.Uint64Low(b[14])
++		b15hi, b15lo := js.Uint64High(b[15]), js.Uint64Low(b[15])
++
++		// 4 iterations of eight quarter-rounds each is 8 rounds
++		for round := 0; round < 4; round++ {
++			b0hi, b4hi, b8hi, b12hi = chacha8_qr(b0hi, b4hi, b8hi, b12hi)
++			b1hi, b5hi, b9hi, b13hi = chacha8_qr(b1hi, b5hi, b9hi, b13hi)
++			b2hi, b6hi, b10hi, b14hi = chacha8_qr(b2hi, b6hi, b10hi, b14hi)
++			b3hi, b7hi, b11hi, b15hi = chacha8_qr(b3hi, b7hi, b11hi, b15hi)
++
++			b0hi, b5hi, b10hi, b15hi = chacha8_qr(b0hi, b5hi, b10hi, b15hi)
++			b1hi, b6hi, b11hi, b12hi = chacha8_qr(b1hi, b6hi, b11hi, b12hi)
++			b2hi, b7hi, b8hi, b13hi = chacha8_qr(b2hi, b7hi, b8hi, b13hi)
++			b3hi, b4hi, b9hi, b14hi = chacha8_qr(b3hi, b4hi, b9hi, b14hi)
++
++			b0lo, b4lo, b8lo, b12lo = chacha8_qr(b0lo, b4lo, b8lo, b12lo)
++			b1lo, b5lo, b9lo, b13lo = chacha8_qr(b1lo, b5lo, b9lo, b13lo)
++			b2lo, b6lo, b10lo, b14lo = chacha8_qr(b2lo, b6lo, b10lo, b14lo)
++			b3lo, b7lo, b11lo, b15lo = chacha8_qr(b3lo, b7lo, b11lo, b15lo)
++
++			b0lo, b5lo, b10lo, b15lo = chacha8_qr(b0lo, b5lo, b10lo, b15lo)
++			b1lo, b6lo, b11lo, b12lo = chacha8_qr(b1lo, b6lo, b11lo, b12lo)
++			b2lo, b7lo, b8lo, b13lo = chacha8_qr(b2lo, b7lo, b8lo, b13lo)
++			b3lo, b4lo, b9lo, b14lo = chacha8_qr(b3lo, b4lo, b9lo, b14lo)
++		}
++
++		// Store block i back into b[*][i].
++		// Add b4..b11 back to the original key material,
++		// like in ChaCha20, to avoid trivial invertibility.
++		// There is no entropy in b0..b3 and b12..b15
++		// so we can skip the additions and save some time.
++		b[0] = js.MakeUint64(float64(b0hi), float64(b0lo))
++		b[1] = js.MakeUint64(float64(b1hi), float64(b1lo))
++		b[2] = js.MakeUint64(float64(b2hi), float64(b2lo))
++		b[3] = js.MakeUint64(float64(b3hi), float64(b3lo))
++		b[4] += js.MakeUint64(float64(b4hi), float64(b4lo))
++		b[5] += js.MakeUint64(float64(b5hi), float64(b5lo))
++		b[6] += js.MakeUint64(float64(b6hi), float64(b6lo))
++		b[7] += js.MakeUint64(float64(b7hi), float64(b7lo))
++		b[8] += js.MakeUint64(float64(b8hi), float64(b8lo))
++		b[9] += js.MakeUint64(float64(b9hi), float64(b9lo))
++		b[10] += js.MakeUint64(float64(b10hi), float64(b10lo))
++		b[11] += js.MakeUint64(float64(b11hi), float64(b11lo))
++		b[12] = js.MakeUint64(float64(b12hi), float64(b12lo))
++		b[13] = js.MakeUint64(float64(b13hi), float64(b13lo))
++		b[14] = js.MakeUint64(float64(b14hi), float64(b14lo))
++		b[15] = js.MakeUint64(float64(b15hi), float64(b15lo))
++	}
++	halfBlock(buf[:16])
++	halfBlock(buf[16:])
++}
++
++//go:linkname chacha8_qr internal/chacha8rand.qr
++func chacha8_qr(a, b, c, d uint32) (_a, _b, _c, _d uint32)
++
++// Run with `go install . && gopherjs test --bench BenchmarkRuntimeRand --run=^$ ./tests`
++func BenchmarkRuntimeRand(b *testing.B) {
++	runBenchRuntimeRand(b, `jsOrigRand64`, jsOrigRand64)
++	runBenchRuntimeRand(b, `jsAltRand64`, jsAltRand64)
++	runBenchRuntimeRand(b, `goRand64`, goRand64)
++}
++
++func runBenchRuntimeRand(b *testing.B, name string, fn func() uint64) {
++	b.Run(name, func(b *testing.B) {
++		for i := 0; i < b.N; i++ {
++			_ = fn()
++		}
++	})
++}
++
++// Run with `go install . && gopherjs test --run=TestRuntimeRand ./tests`
++func TestRuntimeRand(t *testing.T) {
++	runTestRuntimeRand(t, `jsOrigRand64`, jsOrigRand64)
++	runTestRuntimeRand(t, `jsAltRand64`, jsAltRand64)
++	runTestRuntimeRand(t, `goRand64`, goRand64)
++}
++
++func runTestRuntimeRand(t *testing.T, name string, fn func() uint64) {
++	const chunkBits = 8 // must evenly divide 64
++	const chunkCount = 64 / chunkBits
++	const bucketCount = 1 << chunkBits
++	const chunkMask = bucketCount - 1
++	const sampleCount = 1_000_000
++	const mseThreshold = 0.0005 // allowed variance in distribution
++	t.Run(name, func(t *testing.T) {
++		buckets := make([]uint32, bucketCount)
++		for i := 0; i < sampleCount; i++ {
++			sample := fn()
++			// fmt.Printf("%d) sample: %016X\n", i, sample)
++			for j := 0; j < chunkCount; j++ {
++				bucketIndex := sample & chunkMask
++				sample >>= chunkBits
++				// fmt.Printf("\tremains: %016X, bucketIndex: %02X\n", sample, bucketIndex)
++				buckets[bucketIndex]++
++				if buckets[bucketIndex] == 0 {
++					t.Errorf(`bucket %d rolled over`, bucketIndex)
++				}
++			}
++		}
++		// fmt.Printf("Buckets: %v\n", buckets)
++
++		// calculate normalized mean squared error (mse)
++		predicted := float64(sampleCount) * float64(chunkCount) / float64(bucketCount)
++		// fmt.Printf("predicted = %f\n", predicted)
++		errSqrSum := 0.0
++		errMax := 0.0
++		errMin := 2.0
++		for _, bucket := range buckets {
++			normErr := (float64(bucket) - float64(predicted)) / float64(predicted)
++			errSqrSum += (normErr * normErr)
++			errMax = max(errMax, normErr)
++			errMin = min(errMin, normErr)
++		}
++		mse := errSqrSum / float64(bucketCount)
++		fmt.Printf("MSE = %f\n", mse)
++		fmt.Printf("err Max = %f\n", errMax)
++		fmt.Printf("err Min = %f\n", errMin)
++		if mse > mseThreshold {
++			t.Errorf(`mse was greater than %f: %f`, mseThreshold, mse)
++		}
++	})
++}
+diff --git a/tests/integration_test.go b/tests/integration_test.go
+index d9e659518..ac176e734 100644
+--- a/tests/integration_test.go
++++ b/tests/integration_test.go
+@@ -23,3 +23,7 @@ func Test_ProxyMethod(t *testing.T) { runOutputTest(t, `testdata`, `proxyMethod`
+ // to test that the package level type names do not conflict with function level
+ // variable names when the code is minified.
+ func Test_MinifyNaming(t *testing.T) { runOutputTest(t, `testdata`, `minifyNaming`, `-m`) }
++
++// Test_PushLinkname uses testdata/pushlinkname/main.go
++// to test that linknames can be pushed and pulled.
++func Test_PushLinkname(t *testing.T) { runOutputTest(t, `testdata`, `pushlinkname`) }
+diff --git a/tests/testdata/pushlinkname/anotherPushLink/anotherPushLink.go b/tests/testdata/pushlinkname/anotherPushLink/anotherPushLink.go
+new file mode 100644
+index 000000000..8589be1f9
+--- /dev/null
++++ b/tests/testdata/pushlinkname/anotherPushLink/anotherPushLink.go
+@@ -0,0 +1,21 @@
++package anotherPushLink
++
++import (
++	_ "unsafe"
++
++	"github.com/gopherjs/gopherjs/tests/testdata/pushlinkname/foo"
++)
++
++//go:linkname pushSetName
++func pushSetName(*foo.Foo, string)
++
++//go:linkname pushGetName
++func pushGetName(foo.Foo) string
++
++func Run() {
++	f := &foo.Foo{}
++	input := "Holland"
++	pushSetName(f, input)
++	name := pushGetName(*f)
++	println("Another Push Link: " + name)
++}
+diff --git a/tests/testdata/pushlinkname/foo/foo.go b/tests/testdata/pushlinkname/foo/foo.go
+new file mode 100644
+index 000000000..a28f944ac
+--- /dev/null
++++ b/tests/testdata/pushlinkname/foo/foo.go
+@@ -0,0 +1,24 @@
++package foo
++
++import _ "unsafe"
++
++type Foo struct{ name string }
++
++func (f *Foo) String() string { return f.name }
++
++func setName1(f *Foo, name string) { f.name = name }
++
++func getName1(f Foo) string { return f.name }
++
++//go:linkname setName2 github.com/gopherjs/gopherjs/tests/testdata/pushlinkname/pushLink.pushSetName
++func setName2(f *Foo, name string) { f.name = name }
++
++//go:linkname getName2 github.com/gopherjs/gopherjs/tests/testdata/pushlinkname/pushLink.pushGetName
++func getName2(f Foo) string { return f.name }
++
++func setName3(f *Foo, name string) { f.name = name }
++
++func getName3(f Foo) string { return f.name }
++
++//go:linkname setName3 github.com/gopherjs/gopherjs/tests/testdata/pushlinkname/anotherPushLink.pushSetName
++//go:linkname getName3 github.com/gopherjs/gopherjs/tests/testdata/pushlinkname/anotherPushLink.pushGetName
+diff --git a/tests/testdata/pushlinkname/main.go b/tests/testdata/pushlinkname/main.go
+new file mode 100644
+index 000000000..4b473fe55
+--- /dev/null
++++ b/tests/testdata/pushlinkname/main.go
+@@ -0,0 +1,13 @@
++package main
++
++import (
++	"github.com/gopherjs/gopherjs/tests/testdata/pushlinkname/anotherPushLink"
++	"github.com/gopherjs/gopherjs/tests/testdata/pushlinkname/pullLink"
++	"github.com/gopherjs/gopherjs/tests/testdata/pushlinkname/pushLink"
++)
++
++func main() {
++	pullLink.Run()
++	pushLink.Run()
++	anotherPushLink.Run()
++}
+diff --git a/tests/testdata/pushlinkname/main.out b/tests/testdata/pushlinkname/main.out
+new file mode 100644
+index 000000000..a7c07d1a8
+--- /dev/null
++++ b/tests/testdata/pushlinkname/main.out
+@@ -0,0 +1,3 @@
++Pull Link: Morse
++Push Link: Noodles
++Another Push Link: Holland
+diff --git a/tests/testdata/pushlinkname/pullLink/pullLink.go b/tests/testdata/pushlinkname/pullLink/pullLink.go
+new file mode 100644
+index 000000000..de67b2dd2
+--- /dev/null
++++ b/tests/testdata/pushlinkname/pullLink/pullLink.go
+@@ -0,0 +1,21 @@
++package pullLink
++
++import (
++	_ "unsafe"
++
++	"github.com/gopherjs/gopherjs/tests/testdata/pushlinkname/foo"
++)
++
++//go:linkname pullSetName github.com/gopherjs/gopherjs/tests/testdata/pushlinkname/foo.setName1
++func pullSetName(*foo.Foo, string)
++
++//go:linkname pullGetName github.com/gopherjs/gopherjs/tests/testdata/pushlinkname/foo.getName1
++func pullGetName(foo.Foo) string
++
++func Run() {
++	f := &foo.Foo{}
++	input := "Morse"
++	pullSetName(f, input)
++	name := pullGetName(*f)
++	println("Pull Link: " + name)
++}
+diff --git a/tests/testdata/pushlinkname/pushLink/pushLink.go b/tests/testdata/pushlinkname/pushLink/pushLink.go
+new file mode 100644
+index 000000000..bb916e9c8
+--- /dev/null
++++ b/tests/testdata/pushlinkname/pushLink/pushLink.go
+@@ -0,0 +1,21 @@
++package pushLink
++
++import (
++	_ "unsafe"
++
++	"github.com/gopherjs/gopherjs/tests/testdata/pushlinkname/foo"
++)
++
++//go:linkname pushSetName
++func pushSetName(*foo.Foo, string)
++
++//go:linkname pushGetName
++func pushGetName(foo.Foo) string
++
++func Run() {
++	f := &foo.Foo{}
++	input := "Noodles"
++	pushSetName(f, input)
++	name := pushGetName(*f)
++	println("Push Link: " + name)
++}

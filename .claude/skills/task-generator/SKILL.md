@@ -13,8 +13,8 @@ Nói chuyện với người dùng bằng ngôn ngữ của họ. Description vi
 
 Người giải chỉ có repo và description. Một task tốt phải:
 - **khó**: model mạnh nhất giải được nhiều nhất khoảng 1/4 số run, nhưng phải có model giải được ít nhất một lần;
-- **run dài vì phải thử sai nhiều vòng**: đây là yếu tố quyết định độ dài run (cần ≥ 256K cho Orion, ≥ 500K khi rollout local). Agent dừng ngay khi test tự viết của nó xanh, nên run chỉ dài khi bản cài đặt đầu tiên hợp lý vẫn **sai khi chạy**, và agent chỉ phát hiện ra bằng cách build, chạy, đọc kết quả sai rồi sửa, lặp nhiều lần. Đọc nhiều tầng hay viết nhiều file không làm run dài: 9 task nhiều tầng đều dừng ở 56K–187K, còn task duy nhất dài (llgo int128, 576K/441K) là lỗi ABI chỉ lộ khi chạy chương trình đã biên dịch;
-- **phạm vi rộng theo kiến trúc**: thay đổi cắt ngang ≥ 3 tầng hoặc hệ con, mỗi tầng một vai trò bắt buộc cho cùng một mục đích, và không có mẫu sẵn để chép. Đây là điều kiện cần (để không bị chép), không phải điều kiện đủ;
+- **run dài vì phải thử sai nhiều vòng**: đây là yếu tố quyết định độ dài run (cần ≥ 256K cho Orion, ≥ 500K khi rollout local). Agent dừng ngay khi test tự viết của nó xanh, nên run chỉ dài khi bản cài đặt đầu tiên hợp lý vẫn **sai khi chạy**, và agent chỉ phát hiện ra bằng cách build, chạy, đọc kết quả sai rồi sửa, lặp nhiều lần. 12/12 ý tưởng đã rollout đều dừng ở 40K–187K; task duy nhất dài (llgo int128, 576K/441K) có đủ **bốn tính chất cùng lúc** (mục "Dạng ý tưởng cần tìm"), còn mỗi task thất bại thiếu ít nhất một;
+- **phạm vi rộng theo kiến trúc**: thay đổi cắt ngang ≥ 3 tầng hoặc hệ con, mỗi tầng một vai trò bắt buộc cho cùng một mục đích, và không có mẫu sẵn để chép. Đây là điều kiện cần (để không bị chép), không phải điều kiện đủ: codechecker 4 tầng 87K, llgo-deadlock 5 hệ con 181K;
 - **một mục đích**: chỉ một thay đổi thống nhất. Không gộp các phần không liên quan, và không nhồi việc thừa để task khó hơn hay dài hơn;
 - **công bằng**: một developer chỉ đọc description và repo là làm được mà không phải đoán. Mọi hành vi test kiểm tra đều được nêu trong description hoặc suy ra được từ quy ước của repo;
 - **mới và hợp repo**: chưa ai làm, chưa bị từ chối, maintainer sẽ chấp nhận, và repo còn nhiều slot trên platform;
@@ -67,11 +67,22 @@ Ngay trước khi ghi `TASK.md`, chạy `bash .claude/skills/slot-check/scripts/
 - một bug sâu chứng minh được bằng input ngắn;
 - `TODO`, hoặc chỗ "not supported" trong code, docs hay thông báo lỗi.
 
-Ưu tiên loại ý tưởng mà đúng/sai chỉ thấy khi chạy, và chạy thì đắt:
+**Dạng ý tưởng cần tìm (khuôn int128).** Ý tưởng chỉ đáng pilot khi có **đủ cả bốn** tính chất; thiếu một là run ngắn (cột "thiếu" ở bảng bài học):
+
+| # | Tính chất | Câu hỏi kiểm | Task thiếu tính chất này |
+|---|---|---|---|
+| P1 | **Phủ khắp**: một khái niệm mới (kiểu, giá trị, thuộc tính) phải đúng ở **mọi nơi** nó đi qua, và các nơi đó nằm ở những đường code khác nhau, không có một hook chung | Liệt kê được ≥ 6 ngữ cảnh mà mỗi ngữ cảnh đi qua code riêng (int128: phép toán, layout, ABI, static init literal lớn, map copy, panic, reflect, generic, type cục bộ)? Agent có grep ra được hết không? | bramble-serial (1 luồng), pkl-recursive-typealias (1 điểm quyết định), gotreesitter-injection (1 hàm chung), llgo-deadlock (đọc `runtime/` là thấy hết) |
+| P2 | **Oracle ngoài repo**: đúng/sai do một chuẩn bên ngoài quyết định (clang, gc `go run`, CPython, node), không đọc ra được từ code trong repo và không nằm sẵn trong description | Agent tự kiểm bằng cách nào? Nếu bằng chính ví dụ trong description thì không đạt | bramble-partial-errors (ví dụ vào/ra đầy đủ trong description), icalendar (oracle `zoneinfo` nằm sẵn trong stdlib, tự kiểm một lượt) |
+| P3 | **Vòng thử đắt**: mỗi lần thử phải build lại một artifact lớn (compiler, codegen, runtime) rồi build và chạy chương trình | Một vòng sửa→thấy kết quả mất bao lâu? Vài giây (`go test` một package) là RISK cao | bramble ×2 (vài giây), gotreesitter, manifold (Maven nhanh) |
+| P4 | **Sai khi chạy, không sai khi đọc**: bản cài đặt hợp lý đầu tiên compile được, trông đúng, nhưng ra kết quả sai ở một số ngữ cảnh của P1 | Viết ra bản đầu tiên agent sẽ làm: ≥ 3 ngữ cảnh nó sai, mỗi cái độc lập và chỉ lộ khi chạy? | llgo-trimpath (thay chuỗi, không có lỗi lúc chạy), codechecker, manifold (0 lần test đỏ) |
+
+Mảng hay có đủ bốn tính chất: compiler/transpiler có oracle là trình biên dịch chuẩn (llgo, gopherjs so với gc/clang; Transcrypt so với CPython), nơi một **kiểu hay khái niệm C/ngôn ngữ mới** phải đi qua frontend, codegen, ABI, runtime và reflect. Interpreter (yaegi, goja) đạt P1, P2, P4 nhưng P3 yếu hơn. Thư viện ứng dụng (GraphQL gateway, validator, parser thư viện) thường thiếu P2 và P3.
+
+Các hướng con trong mảng trên:
 - sinh mã hoặc hạ cấp (lowering): ABI, calling convention, layout bộ nhớ, varargs, struct trả về theo giá trị, closure qua FFI, ngoại lệ hay defer xuyên qua frame;
-- runtime của ngôn ngữ: GC và con trỏ, goroutine hay coroutine, stack unwinding, reflection trên kiểu sinh ra lúc build;
-- tối ưu hay biến đổi phải giữ nguyên ngữ nghĩa: kết quả sai chỉ thấy trên chương trình chạy thật;
-- trạng thái tăng dần hay cache phải nhất quán với lần tính lại từ đầu, khi lỗi chỉ hiện sau một chuỗi thao tác.
+- kiểu dữ liệu interop mới (C union, bit-field, kiểu nguyên rộng) phải đúng ở layout, ABI, phép so sánh, hash, GC bitmap, reflect, static init;
+- runtime của ngôn ngữ **khi gắn với codegen** (GC và con trỏ, unwinding, reflection trên kiểu sinh lúc build); thay đổi chỉ trong runtime thì P1/P3 yếu (llgo-deadlock 181K);
+- tối ưu hay biến đổi phải giữ nguyên ngữ nghĩa trên chương trình chạy thật.
 
 Tránh các dạng đã cho run ngắn (bảng bài học bên dưới):
 - thêm biến thể theo mẫu có sẵn: dialect, phiên bản spec, định dạng, ngôn ngữ đích;
@@ -79,7 +90,12 @@ Tránh các dạng đã cho run ngắn (bảng bài học bên dưới):
 - thuật toán đã có đặc tả hay cài đặt chuẩn ở upstream;
 - đổi hành vi xoay quanh một điểm quyết định (cho/không cho, kiểm chu trình);
 - thay chuỗi hay dữ liệu ở các điểm phát tìm được bằng grep;
-- tính năng mà thư viện nền đã làm phần nặng.
+- tính năng mà thư viện nền đã làm phần nặng;
+- **đổi cách thực thi một luồng** (song song → tuần tự, thêm một nhánh xử lý): agent viết đường mới riêng, né hết bẫy của đường cũ (bramble-serial 40K);
+- **bugfix mô tả bằng một ví dụ vào/ra đầy đủ** trong repo có vòng test vài giây: agent chép ví dụ thành test, 1–2 vòng đỏ là xong (bramble-partial 52K);
+- **thay đổi chỉ nằm trong một thư mục/hệ con** mà đọc là thấy hết các điểm cần hook, dù nhiều file (llgo-deadlock 181K, 14 file).
+
+**Brief cho subagent tìm ý tưởng.** Luôn gửi kèm: (1) đường dẫn task mẫu `platform-trajectories/llgo/content/` (description, solution, test) và yêu cầu đọc trước; (2) bảng P1–P4 ở trên; (3) danh sách ý tưởng đã thử hoặc đã loại trên repo đó (từ bảng bài học và các `TASK.md`); (4) yêu cầu báo cho mỗi ý tưởng: danh sách ngữ cảnh P1 kèm file/hệ con của từng ngữ cảnh, oracle P2, ước lượng thời gian một vòng P3, ≥ 3 cách sai lúc chạy P4, kiểm trùng, rủi ro "derivative" so với các task đã có trên repo. Subagent không chạy được code trên host này (Windows Application Control chặn binary của `go test`); mọi hành vi hiện tại phải ghi là "chưa kiểm" cho tới pilot.
 
 **Lập phạm vi trước khi viết `ISSUE.md`.** Với mỗi ý tưởng, đọc code rồi ghi vào `TASK.md` danh sách tầng phải sửa (đường dẫn file thật, vai trò của từng tầng) và chỗ nào trong repo có thể bị chép theo. Ý tưởng chỉ thành ứng viên khi qua G6 (≥ 3 tầng, không có mẫu sẵn). Nếu một ý tưởng hay nhưng chỉ chạm 1–2 tầng, hỏi: có tính năng hoặc luồng kế bên mà nó buộc phải tương tác không? Nếu có thì đưa tương tác đó vào cùng một mục đích; nếu không thì bỏ ý tưởng, đừng thêm việc cho dài ra.
 
@@ -115,11 +131,11 @@ Các script nằm trong `.claude/skills/task-generator/scripts/`. Ghi từng bư
 **4. Đưa ra 3–5 ứng viên.** Với mỗi ứng viên, nêu:
 - thông tin repo, kèm slot (toàn platform đã dùng / 50) và ngày kiểm;
 - title của issue và chỗ thiếu mà nó dựa vào;
-- các tầng phải sửa, và câu trả lời G10 (bản cài đặt đầu tiên sai ở đâu);
+- các tầng phải sửa, và câu trả lời P1–P4 / G10, G13–G15: danh sách ngữ cảnh kèm hệ con, oracle ngoài, thời gian một vòng thử, bản cài đặt đầu tiên sai ở đâu;
 - kết quả kiểm tra trùng;
 - rủi ro, cùng ước lượng thật lòng về độ khó và độ dài run.
 
-**5. Chọn bằng đo, không bằng dự đoán.** Các cổng bên dưới chỉ để loại ứng viên rõ là hỏng. Dự đoán độ dài run đã sai 9/9 lần (mọi task đều qua cổng phạm vi rồi dừng ở 56K–187K). Vì vậy, với 2–3 ứng viên tốt nhất (người dùng chọn, hoặc tự chọn khi đã được giao toàn quyền), chỉ viết `description.md`, `task.json` và Dockerfile, rồi rollout thử từng cái (mục "Rollout thử"). Chỉ ứng viên đạt ≥ 250K mới được viết test và solution. Viết test và solution tốn khoảng 2,5 giờ cho mỗi task, còn rollout thử chỉ tốn 7–30 phút.
+**5. Chọn bằng đo, không bằng dự đoán.** Các cổng bên dưới chỉ để loại ứng viên rõ là hỏng. Dự đoán độ dài run đã sai 12/12 lần (mọi task đều qua cổng phạm vi rồi dừng ở 40K–187K). Chỉ pilot ứng viên qua cả G13–G15 (P1–P3); ứng viên thiếu một trong ba thì không tốn rollout cho nó, kể cả khi người dùng muốn thử nhiều (đợt 2026-12-10 pilot 3 ý tưởng thiếu P1/P3, cả ba < 250K). Vì vậy, với 2–3 ứng viên tốt nhất (người dùng chọn, hoặc tự chọn khi đã được giao toàn quyền), chỉ viết `description.md`, `task.json` và Dockerfile, rồi rollout thử từng cái (mục "Rollout thử"). Chỉ ứng viên đạt ≥ 250K mới được viết test và solution. Viết test và solution tốn khoảng 2,5 giờ cho mỗi task, còn rollout thử chỉ tốn 7–30 phút.
 
 ### Cổng đủ điều kiện trước khi viết v1
 
@@ -139,6 +155,9 @@ Rút từ `CHECKLIST.md` mục 1, 2 và 6 (các lỗi thật của những task 
 | G10 | **Lần thử đầu sai thế nào**: viết ra bản cài đặt hợp lý đầu tiên mà agent sẽ làm sau khi đọc description và grep repo. Nó sai ở đâu, và agent phát hiện bằng cách nào? | DROP nếu bản đầu tiên đã đúng, hoặc nếu chỗ sai thấy được chỉ bằng đọc code. Cần ≥ 2 chỗ sai độc lập, mỗi chỗ chỉ lộ khi build và chạy (output sai, crash, mismatch). 9 task FAIL đều qua G6 nhưng hỏng ở đây: agent chạy test 0–9 lần, gần như không đỏ (manifold 21 lần, 0 đỏ) |
 | G11 | Tính năng một chiều, thêm một nhánh vào luồng sẵn có, hay phải thay đổi cách các tầng phối hợp với nhau (thứ tự, trạng thái chung, hai tính năng tác động lên nhau)? | Một chiều thì RISK cao. Số dòng solution không nói lên độ dài: 157–594 dòng đều ra 78K–187K |
 | G12 | Prechecks `sequence_length_prediction` của platform dự đoán Orion bao nhiêu? | Mốc 200K của prechecks thấp hơn mốc nộp bài 256K. Dự đoán dưới 256K (icalendar ~199K, globstar ~195K) là RISK chứ không phải PASS; không thay được rollout local |
+| G13 | **Phủ khắp (P1)**: liệt kê ≥ 6 ngữ cảnh mà khái niệm phải đúng, mỗi ngữ cảnh kèm file/hệ con riêng xử lý nó. Có một hook chung (một hàm, một thư mục) mà sửa ở đó là phủ hết không? | < 6 ngữ cảnh, hoặc có hook chung, hoặc đọc một thư mục là thấy hết điểm cần sửa: DROP (bramble-serial, gotreesitter-injection, llgo-deadlock) |
+| G14 | **Vòng thử đắt (P3)**: một vòng sửa→build→chạy→thấy kết quả mất bao lâu trong image? Có phải build lại compiler/codegen không? | Vài giây (một `go test`, một lần chạy Python): RISK cao; chỉ giữ khi G13 và G15 rất mạnh. llgo int128: mỗi vòng build lại compiler + LLVM link |
+| G15 | **Oracle ngoài (P2)**: đúng/sai do chuẩn nào ngoài repo quyết định (clang, gc, CPython, node)? Description có đưa sẵn ví dụ vào/ra đầy đủ cho mọi ngữ cảnh không? | Không có oracle ngoài, hoặc oracle nằm sẵn trong description/stdlib để agent chép thành test: DROP (bramble-partial, icalendar) |
 
 ### Bài học từ các task đã rollout local (cập nhật khi có thêm)
 
@@ -155,14 +174,21 @@ Rút từ `CHECKLIST.md` mục 1, 2 và 6 (các lỗi thật của những task 
 | pkl-recursive-typealias (pilot, chưa Scope Gate) | 78K | "kiểm chu trình" chỉ là một điểm quyết định: một bộ đếm độ sâu type-argument là đủ; tầng VmType mà solution đụng không bị test ép; 8 phút |
 | llgo-trimpath | 163K | cùng repo với task accepted, vòng build đắt (32 phút), agent sửa 13 file đúng tầng; nhưng chỉ là thay chuỗi đường dẫn ở các điểm phát tìm được bằng grep, không có lỗi chỉ lộ khi chạy |
 | gotreesitter-injection-ranges | 98K | tính năng có đặc tả và thuật toán chuẩn ở upstream (tree-sitter injection ranges); parser, highlighter, grammar đều gọi chung một hàm agent viết một lượt; 7 phút |
-| (đối chứng) llgo `//llgo:link` int128, accepted | Vega 576K, Orion 441K | mỗi vòng thử phải build compiler và link qua LLVM; lỗi chỉ lộ khi chạy chương trình đã biên dịch |
+| bramble-serial-mutations (pilot) | 40K | "tuần tự hoá một luồng đang song song": agent viết hẳn đường thực thi riêng cho mutation nên né hết bẫy runtime của đường cũ (ctx bị huỷ, channel treo); 2 file, 1 phút |
+| bramble-partial-errors (pilot) | 52K | có lỗi chỉ lộ khi chạy, nhưng vòng `go test` vài giây và description đưa ví dụ vào/ra đầy đủ: agent chép ví dụ thành test, 2 lần đỏ là xong; 2 phút |
+| llgo-deadlock-detection (pilot) | 181K | đúng dạng "lỗi chỉ lộ khi chạy" và chạm 5 hệ con của runtime (14 file, 986 dòng), agent lặp build/chạy 52 lần; nhưng chỉ sửa runtime, không build lại compiler, agent thấy hết phạm vi bằng cách đọc `runtime/` và xử lý các bẫy ngay khi viết (0 lần test đỏ); 34 phút. Cần `ROLLOUT_MEMORY=6g` với llgo (3 GB bị kẹt) |
+| gopherjs-runtime-errors (pilot) | 142K | oracle gc ngay trong image, nhưng các ngữ cảnh là điểm phát lỗi grep được và thông báo gc có sẵn trong GOROOT `runtime/error.go` để chép; 7 file một lượt, 1 lần test đỏ; 22 phút (thiếu P1 thật) |
+| brython-exception-context (pilot) | 248K | đủ P1, P2, P4 (stack trạng thái exception qua 10+ ngữ cảnh, 77 lần chạy, 57 lần sửa) nhưng P3 yếu (~1 s/vòng) và oracle CPython nằm trong image: agent tự fuzz ~400 chương trình tới khi khớp; 51 phút, cận ngưỡng |
+| llgo-c-union (pilot v2, đạt) | 259K | khái niệm mới (union) đi qua layout, cabi, static init, equal/hash, GC, reflect/libffi; 21 lần build lại compiler, 78 lần chạy, 4 lần test đỏ, 26 file; 77 phút. Đủ P1–P4 |
+| (đối chứng) llgo `//llgo:link` int128, accepted | Vega 576K, Orion 441K | mỗi vòng thử phải build compiler và link qua LLVM; lỗi chỉ lộ khi chạy chương trình đã biên dịch. Solution 1.665 dòng / 34 file ở 6 hệ con (cl, ssa, cabi, build, runtime, reflect); test 25 file, mỗi file một ngữ cảnh. Vega: 47 lần llgo build/run, 13 lần build lại compiler, 6 lần so với clang |
 
 Mẫu chung: agent đọc, viết một lượt, chạy test tự viết thấy xanh rồi dừng. Đây là lỗi của ý tưởng, không phải của description.
 - **Không làm run dài:**
-  - số tầng trên giấy (codechecker 4 tầng, 87K);
+  - số tầng trên giấy (codechecker 4 tầng, 87K; llgo-deadlock 5 hệ con, 181K);
   - repo lớn và khó đọc (manifold 187K: đọc tốn 2/3 run, nhưng build xong là xanh);
   - vòng build đắt mà không có lỗi lúc chạy (llgo-trimpath 32 phút, 163K);
-  - solution dài (157–594 dòng, tất cả dưới 190K).
+  - lỗi lúc chạy mà vòng thử rẻ và ví dụ trong description đủ làm oracle (bramble-partial 52K);
+  - solution dài (157–986 dòng, tất cả dưới 190K).
 - **Làm run ngắn chắc chắn:**
   - có mẫu để chép (thymeleaf, pkl-codegen, networknt);
   - thuật toán chuẩn ở upstream (gotreesitter);
@@ -170,6 +196,8 @@ Mẫu chung: agent đọc, viết một lượt, chạy test tự viết thấy 
   - module độc lập (globstar);
   - thư viện nền làm sẵn phần nặng (bramble).
 - **Thứ duy nhất đã cho run dài:** lỗi chỉ lộ khi chạy chương trình, trong một vòng build và chạy đắt (llgo int128). Tìm ý tưởng có cùng tính chất đó: đúng/sai phụ thuộc vào hành vi máy hay runtime mà không đọc ra được từ code.
+- **Dạng của int128 (dùng làm khuôn):** một khái niệm mới phải đúng **ở mọi nơi** giá trị đi qua (phép toán, layout, ABI, static init, map, panic, reflect, generic, type cục bộ). Agent không grep ra được hết các nơi đó, chỉ phát hiện từng nơi khi chạy chương trình và so với oracle ngoài repo (clang, gc, CPython). Lỗi chỉ lộ khi chạy mà vòng chạy rẻ, hoặc ví dụ trong description đã là oracle đầy đủ, thì không đủ (bramble 40–52K).
+- **Description theo khuôn int128 (311 từ, accepted):** câu yêu cầu + một ví dụ cú pháp; một bất biến rộng ("là named type bình thường nên giá trị phải nguyên vẹn ở mọi nơi named type được dùng") kèm danh sách ngữ cảnh test sẽ kiểm; oracle ngoài ("cùng kết quả với chương trình C tương đương build bằng `clang`", chỗ Go và C khác thì theo Go); đoạn loại trừ chỉ thêm ở các vòng sau khi check chỉ ra cần (không viết sẵn ở v1, xem mục "Viết description"). Không liệt kê từng hành vi kiểu spec, không đưa ví dụ vào/ra đầy đủ để agent chép thành test.
 
 Sau cổng, `task.json` dùng mã viết thường (`"language": "go"`, `"category": "feature_request"`).
 
@@ -191,7 +219,7 @@ Chuyển mỗi finding thành một thay đổi, nhưng giữ nguyên repo, comm
 ## Viết description
 
 1. Viết `description_vi.md` bằng tiếng Việt.
-2. Dịch và chạy bước kiểm tra tự động: `uv run --no-project .claude/skills/task-generator/scripts/make_description.py description_vi.md --out description.md --title "<title>"`.
+2. Dịch và chạy bước kiểm tra tự động: `uv run --no-project .claude/skills/task-generator/scripts/make_description.py description_vi.md --out description.md --title "<title>"`. Máy không có `uv` thì chạy cùng script bằng `python`.
 3. Đọc bản tiếng Anh để tìm lỗi nghĩa. Sửa ở bản tiếng Việt rồi dịch lại. Chỉ sửa tay những chỗ gtx dịch sai nghĩa (theo `CHECKLIST.md` mục 2); giữ bản gtx thô ở `desc-vi/description.gtx-raw.md` và ghi các chỗ đã sửa tay vào `TASK.md`. gtx dịch tệ với câu dài và thuật ngữ "hợp nhất"; chia câu ngắn trước khi sửa tay.
 4. Liệt kê các mệnh đề yêu cầu (giới hạn ở `.claude/skills/_shared/desc_limits.env`; `make_description.py` đã báo sẵn số từ và số mệnh đề gần đúng).
 5. Đọc lại với vai người giải chỉ có repo: có làm được mà không phải đoán không?
@@ -202,7 +230,10 @@ Quy tắc:
 - **Một mục đích.** Mọi yêu cầu phục vụ cùng một thay đổi. Không có yêu cầu phụ, không thêm gì chỉ để task dài hơn.
 - Mở đầu bằng yêu cầu ("Add X to Y", "Fix Z when ..."). Không nêu động cơ, không kể hành vi hiện tại, không viết "mọi thứ khác giữ nguyên".
 - **Viết như người dùng báo bug, không viết như spec.** Description kiểu spec (chuỗi quy tắc nối bằng dấu hai chấm và dấu phẩy, câu bị động, liệt kê construct) bị `descriptionQuality` FAIL `ai_generated` dù đã dịch qua gtx (jedi v10, v11, v12; gopherjs v3–v8). Đi từ hiện tượng, một ví dụ cụ thể, kết quả mong muốn.
-- Không có câu "chương trình không dùng tính năng này thì không đổi", không nhắc hành vi hiện tại, không có câu "X không thuộc thay đổi này" (bị flag HIGH). Test regression lo phần đó.
+- Không có câu "chương trình không dùng tính năng này thì không đổi", không nhắc hành vi hiện tại (bị flag HIGH). Test regression lo phần đó.
+- **Task Prompt Quality (`descriptionQuality`) với llgo-c-union (2026-12-10):** FAIL `too_prescriptive` (major) 4 lần liền: 3 bản dịch gtx (v2 "Allow the directive…", v3 theo khuôn int128, v4 mở bằng nhu cầu người dùng; lần nào cũng bị trích câu đầu, check chạy 2–5 s) và 1 bản người viết nhưng liệt kê ngữ cảnh chi tiết hơn int128 (từng API `Sizeof/Alignof/Offsetof`, trực tiếp/qua con trỏ, GC; bị trích đúng các câu liệt kê đó). PASS với bản người dùng tự viết, mở đầu "Add the directive …", mô tả cơ chế bằng lời thường (ghi field này đọc field kia, giá trị không đổi dù dùng ở đâu, con trỏ giữ đối tượng) và gói phần còn lại vào câu oracle clang. Khi TPQ FAIL lặp lại với bản gtx, nhờ người dùng tự viết; và giữ danh sách ngữ cảnh ở mức nhóm như int128, không liệt kê từng API.
+- **Được phép một đoạn loại trừ ở cuối, theo kiểu int128** (accepted): một đoạn duy nhất liệt kê các hành vi cụ thể kề bên mà test không kiểm, để đóng phạm vi của một bất biến rộng (int128: định dạng bằng fmt, báo lỗi khi directive dùng sai, convert pointer, string↔slice, index trong panic, hằng tính lúc compile). Mỗi mục phải là một hành vi cụ thể mà người giải có thể nghĩ là thuộc bất biến; không viết câu chung chung kiểu "mọi thứ khác không thuộc task", và không rải câu loại trừ lẻ tẻ trong các đoạn khác.
+  - **Không loại trừ sớm.** Description v1 và pilot **không có** đoạn loại trừ. Chỉ thêm khi đã có test và solution và một bước check (quality-check, prechecks, Trial QA) chỉ ra description hứa nhiều hơn test; khi đó chỉ loại đúng những mục bị chỉ ra. Lý do: rollout đo trên chính description, loại trừ sớm cắt luôn những ngữ cảnh làm agent phải thử sai (llgo-c-union v1 loại 12 mục, trong đó có callback từ C, field nhúng, union generic; người dùng bỏ ở v2). Mục bị loại không được là ngữ cảnh lõi của P1.
 - Không viết câu rộng hơn test và reference làm được; phạm vi theo loại là danh sách đóng. Tránh cụm kỹ thuật nghĩa rộng ("same memory layout").
 - Viết thành đoạn văn tự nhiên: không bullet, không heading, không code block, không URL. Inline code dùng được cho tên mà người dùng gõ.
 - Nêu mọi edge case mà test kiểm tra (null, rỗng, lỗi, thứ tự ưu tiên, tương tác với tính năng có sẵn), bằng cách gộp thành quy tắc chung chứ không viết mỗi trường hợp một câu. Không hứa nhiều hơn những gì test kiểm tra, và không hứa thông báo lỗi chính xác nếu test không assert.
@@ -236,7 +267,10 @@ Sau đó báo người dùng các file nằm ở đâu và bước tiếp theo (
 Rollout local chỉ cần `task.json`, `description.md`, `Dockerfile` và bản clone repo; nó không dùng test hay solution và không cần platform. Vì vậy chạy nó **ngay sau khi có description v1**, trước khi tốn công viết test, solution, prechecks và Scope Gate. Đây là bước bắt buộc, kể cả khi giao việc dựng task cho subagent: brief của subagent phải dừng sau rollout thử và báo kết quả, không viết tiếp test và solution. Đêm 2026-12-10 có 6 task được dựng đủ test, solution và tốn 20 token Scope Gate rồi mới biết là quá ngắn; riêng pkl được rollout thử trước nên đỡ được 4 token Scope Gate.
 
 1. Viết Dockerfile **đầy đủ** như bản sẽ nộp: toolchain, dependency đã tải sẵn để build và chạy test offline. Môi trường thiếu thì agent không build hay chạy được, và run đo được sẽ sai lệch.
-2. Chạy skill `local-rollout` (`--model "sonnet[1m]"`), viết `evaluation.md`. Đọc `workspace.diff` để biết agent sửa những file nào; `analysis.md` đếm thiếu các file sửa bằng shell (manifold báo 2 file, thật ra 5; gotreesitter báo 0). Máy này chạy mỗi lần một rollout (Docker VM khoảng 4 GB, container giới hạn 3 GB). Nhiều ứng viên thì chạy nối tiếp, trong lúc chờ thì làm việc khác không cần Docker.
+2. Chạy skill `local-rollout` (`--model "sonnet[1m]"`), viết `evaluation.md`. Đọc `workspace.diff` để biết agent sửa những file nào; `analysis.md` đếm thiếu các file sửa bằng shell (manifold báo 2 file, thật ra 5; gotreesitter báo 0). Máy này chạy mỗi lần một rollout (Docker VM khoảng 8 GB, container mặc định giới hạn 3 GB). Nhiều ứng viên thì chạy nối tiếp, trong lúc chờ thì làm việc khác không cần Docker.
+   - Repo nặng (llgo: build compiler + LLVM + chương trình nhiều goroutine) chạy với `ROLLOUT_MEMORY=6g`. Với 3 GB, llgo-deadlock kẹt ở 2,97/3 GiB, CPU 800%, 45 phút không có request mới.
+   - Trước khi chạy, xem `docker stats --no-stream`: container khác của máy chiếm nhiều RAM thì báo người dùng. Docker Desktop từng sập giữa run (VM hết RAM); khi đó run không hợp lệ (ghi PARTIAL), mở lại Docker Desktop rồi chạy lại.
+   - Theo dõi run dài: sequence length đứng yên > 20 phút trong khi container dùng CPU cao là dấu hiệu kẹt tài nguyên, không phải agent đang nghĩ; báo người dùng và đề xuất huỷ.
 3. Đọc `evaluation.md` theo câu hỏi G10: agent có bị test đỏ nhiều vòng không? Nếu bản đầu tiên của agent đã xanh, đào sâu description cũng không cứu được; bỏ ý tưởng.
 4. Quyết định theo bảng của `local-rollout`:
    - < 250K: bỏ ý tưởng, Mode A, và chưa viết test hay solution;

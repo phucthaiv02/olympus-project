@@ -1,0 +1,535 @@
+diff --git a/www/src/ast_to_js.js b/www/src/ast_to_js.js
+index 148e6e948..39b6f382b 100644
+--- a/www/src/ast_to_js.js
++++ b/www/src/ast_to_js.js
+@@ -4068,6 +4068,33 @@ $B.ast.Try.prototype.to_js = function(scopes) {
+     return js
+ }
+ 
++function check_except_star_body(statements, in_loop) {
++    // A handler that runs to its end is what lets the next one run
++    for (var statement of statements) {
++        if (statement instanceof $B.ast.Return ||
++                (! in_loop && (statement instanceof $B.ast.Break ||
++                               statement instanceof $B.ast.Continue))) {
++            compiler_error(statement, "'break', 'continue' and 'return' " +
++                "cannot appear in an except* block")
++        }
++        if (statement instanceof $B.ast.FunctionDef ||
++                statement instanceof $B.ast.AsyncFunctionDef ||
++                statement instanceof $B.ast.ClassDef) {
++            continue
++        }
++        var is_loop = statement instanceof $B.ast.For ||
++                      statement instanceof $B.ast.AsyncFor ||
++                      statement instanceof $B.ast.While
++        check_except_star_body(statement.body ?? [], in_loop || is_loop)
++        for (var block of [statement.orelse, statement.finalbody]) {
++            check_except_star_body(block ?? [], in_loop)
++        }
++        for (var part of [...(statement.handlers ?? []), ...(statement.cases ?? [])]) {
++            check_except_star_body(part.body, in_loop)
++        }
++    }
++}
++
+ $B.ast.TryStar.prototype.to_js = function(scopes) {
+     // PEP 654 try...except*...
+     var id = make_id(),
+@@ -4085,9 +4112,7 @@ $B.ast.TryStar.prototype.to_js = function(scopes) {
+ 
+     // Save execution stack in case there are return statements and a finally
+     // block
+-    if (has_finally) {
+-        js += prefix + `var save_frame_obj_${id} = $B.frame_obj\n`
+-    }
++    js += prefix + `var save_frame_obj_${id} = $B.frame_obj\n`
+     if (has_else) {
+         js += prefix + `var failed${id} = false\n`
+     }
+@@ -4096,59 +4121,61 @@ $B.ast.TryStar.prototype.to_js = function(scopes) {
+     scopes.push(try_scope)
+     js += add_body(this.body, scopes) + '\n'
+     if (has_except_handlers) {
+-        var err = 'err' + id
++        var err = 'err' + id,
++            split = 'split' + id,
++            matches = 'matches' + id,
++            raised = 'raised' + id,
++            previous = 'previous' + id
+         dedent()
+         js += prefix + '}' // close try
+         js += `catch(${err}){\n`
+         indent()
+-        js += prefix + `$B.set_exc_and_trace(frame, ${err})\n` +
+-              prefix + `if (! $B.$isinstance(${err}, _b_.BaseExceptionGroup)) {\n` +
+-              prefix + tab + `${err} = _b_.BaseExceptionGroup.$factory(_b_.None, [${err}])\n` +
+-              prefix + '}\n' +
+-              prefix + `function fake_split(exc, condition) {\n` +
+-              prefix + tab + `return condition(exc) ? ` +
+-                  `$B.fast_tuple([exc, _b_.None]) : $B.fast_tuple([_b_.None, exc])\n` +
+-              prefix + '}\n'
++        js += prefix + `var ${previous} = frame.$current_exception\n` +
++              prefix + `$B.set_exc_and_trace(frame, ${err})\n` +
++              prefix + `${err} = frame.$current_exception\n` +
++              prefix + `$B.frame_obj = save_frame_obj_${id}\n` +
++              prefix + `var orig${id} = ${err},\n` +
++              prefix + tab + `${matches} = [],\n` +
++              prefix + tab + `${raised} = []\n`
+         if (has_else) {
+             js += prefix + `failed${id} = true\n`
+         }
+         for (var handler of this.handlers) {
+-            js += prefix + `$B.set_lineno(frame, ${handler.lineno})\n`
+-            if (! $B.is_none(handler.type)) {
+-                js += prefix + "var condition = function(exc) {\n" +
+-                      prefix + tab + "return $B.$isinstance(exc, " +
++            check_except_star_body(handler.body, false)
++            js += prefix + `$B.set_lineno(frame, ${handler.lineno})\n` +
++                  prefix + `var ${split} = $B.except_star_split(${err}, ` +
+                       `${$B.js_from_ast(handler.type, scopes)})\n` +
+-                      prefix + "}\n" +
+-                      prefix + `var klass = $B.get_class(${err}),\n`
+-                indent()
+-                js += prefix + `split_method = $B.$getattr(klass, 'split'),\n` +
+-                      prefix + `split = $B.$call(split_method, ${err}, condition),\n` +
+-                      prefix + 'matching = split[0],\n' +
+-                      prefix + 'rest = split[1]\n'
+-                dedent()
+-                js += prefix + 'if (matching !== _b_.None) {\n'
+-                indent()
+-                js += prefix + 'for (var err of matching.excs) {\n'
+-                indent()
+-                if (! $B.is_none(handler.name)) {
+-                    bind(handler.name, scopes)
+-                    var mangled = mangle(scopes, try_scope, handler.name)
+-                    js += prefix + `locals.${mangled} = ${err}\n`
+-                }
+-                js += add_body(handler.body, scopes) + '\n'
+-                if (! ($B.last(handler.body) instanceof $B.ast.Return)) {
+-                    // delete current exception
+-                    js += prefix + '$B.del_exc(frame)\n'
+-                }
+-                dedent()
+-                js += prefix + '}\n'
+-                dedent()
+-                js += prefix + '}\n'
+-                js += prefix + `${err} = rest\n`
++                  prefix + `${err} = ${split}[1]\n` +
++                  prefix + `if (${split}[0] !== _b_.None) {\n`
++            indent()
++            js += prefix + `${matches}.push(${split}[0])\n` +
++                  prefix + `$B.set_exc(${split}[0], frame)\n`
++            var mangled = null
++            if (! $B.is_none(handler.name)) {
++                bind(handler.name, scopes)
++                mangled = mangle(scopes, try_scope, handler.name)
++                js += prefix + `locals.${mangled} = ${split}[0]\n`
++            }
++            js += prefix + 'try {\n'
++            indent()
++            js += add_body(handler.body, scopes) + '\n'
++            dedent()
++            js += prefix + `} catch(${raised}_err) {\n` +
++                  prefix + tab + `${raised}.push($B.exception(${raised}_err))\n` +
++                  prefix + tab + `$B.frame_obj = save_frame_obj_${id}\n`
++            if (mangled !== null) {
++                js += prefix + '} finally {\n' +
++                      prefix + tab + `delete locals.${mangled}\n`
+             }
++            js += prefix + '}\n'
++            dedent()
++            js += prefix + '}\n'
+         }
+-        js += prefix + `if (${err} !== _b_.None) {\n` +
+-              prefix + tab + `throw ${err}\n` +
++        js += prefix + `frame.$current_exception = ${previous}\n` +
++              prefix + `var final${id} = $B.except_star_raised(orig${id}, ` +
++                  `${matches}, ${raised}, ${err})\n` +
++              prefix + `if (final${id} !== _b_.None) {\n` +
++              prefix + tab + `throw final${id}\n` +
+               prefix + '}\n'
+         dedent()
+     }
+diff --git a/www/src/py_exceptions.js b/www/src/py_exceptions.js
+index b2aa91cf7..d124c0e6a 100644
+--- a/www/src/py_exceptions.js
++++ b/www/src/py_exceptions.js
+@@ -1208,6 +1208,11 @@ _b_.BaseExceptionGroup.tp_new = function(cls, args, kw) {
+     var [message, exceptions] = $B.unpack_args('BaseExceptionGroup', args,
+         ['message', 'exceptions'], {})
+ 
++    if (! $B.is_str(message)) {
++        $B.RAISE(_b_.TypeError, "BaseExceptionGroup.__new__() argument 1 " +
++            `must be str, not ${$B.class_name(message)}`)
++    }
++
+     if (! $B.is_sequence(exceptions)) {
+         $B.RAISE(_b_.TypeError,
+             "second argument (exceptions) must be a sequence")
+@@ -1275,58 +1280,142 @@ BaseExceptionGroup_funcs.derive = function(self, excs) {
+     return $B.$call(_b_.BaseExceptionGroup, ...init_args)
+ }
+ 
++function is_exception_class(obj) {
++    return $B.is_type(obj) && _b_.issubclass(obj, _b_.BaseException)
++}
++
++function group_matcher(condition) {
++    // The condition of split() and subgroup() as a test on an exception
++    if ($B.$isinstance(condition, _b_.tuple) ?
++            condition.every(is_exception_class) :
++            is_exception_class(condition)) {
++        return exc => $B.is_exc(exc, condition)
++    }
++    if (_b_.callable(condition) && ! $B.is_type(condition)) {
++        return exc => $B.$bool($B.$call(condition, exc))
++    }
++    $B.RAISE(_b_.TypeError, "expected an exception type, a tuple of " +
++        "exception types, or a callable (other than a class)")
++}
++
++function group_subset(group, excs) {
++    // A group of the kind of "group", with its metadata, holding "excs"
++    if (excs.length == 0) {
++        return _b_.None
++    }
++    var res = $B.$call($B.$getattr(group, 'derive'), $B.$list(excs))
++    if (! $B.$isinstance(res, _b_.BaseExceptionGroup)) {
++        $B.RAISE(_b_.TypeError,
++            "derive must return an instance of BaseExceptionGroup")
++    }
++    res.__cause__ = group.__cause__
++    res.__context__ = group.__context__
++    res.__traceback__ = group.__traceback__
++    var notes = $B.$getattr(group, '__notes__', $B.NULL)
++    if (notes !== $B.NULL && $B.is_sequence(notes)) {
++        $B.$setattr(res, '__notes__', $B.$list(Array.from($B.make_js_iterator(notes))))
++    }
++    return res
++}
++
++function group_split(exc, match) {
++    // [matching, rest], either of them None when nothing goes there
++    if (match(exc)) {
++        return [exc, _b_.None]
++    }
++    if (! $B.$isinstance(exc, _b_.BaseExceptionGroup)) {
++        return [_b_.None, exc]
++    }
++    var matching = [],
++        rest = []
++    for (var one of exc.excs) {
++        var parts = group_split(one, match)
++        if (parts[0] !== _b_.None) {
++            matching.push(parts[0])
++        }
++        if (parts[1] !== _b_.None) {
++            rest.push(parts[1])
++        }
++    }
++    return [group_subset(exc, matching), group_subset(exc, rest)]
++}
++
+ BaseExceptionGroup_funcs.split = function(self, condition) {
+-    // condition is a function applied to exceptions
+-    // returns (matching_be, non_matching_be)
+-    var matching_excs = [],
+-        non_matching_excs = []
+-    for (var exc of self.excs) {
+-        if ($B.$isinstance(exc, _b_.BaseExceptionGroup)) {
+-            var subsplit = BaseExceptionGroup_funcs.split(exc, condition),
+-                matching = subsplit[0],
+-                non_matching = subsplit[1]
+-            if (matching === _b_.None) {
+-                non_matching_excs.push(exc)
+-            } else if (matching.excs.length == exc.excs.length) {
+-                matching_excs.push(exc)
+-            } else {
+-                if (matching.excs.length > 0) {
+-                    matching_excs = matching_excs.concat(matching)
+-                }
+-                if (non_matching.excs.length > 0) {
+-                    non_matching_excs = non_matching_excs.concat(non_matching)
+-                }
+-            }
+-        } else if (condition(exc)) {
+-            matching_excs.push(exc)
+-        } else {
+-            non_matching_excs.push(exc)
++    return $B.fast_tuple(group_split(self, group_matcher(condition)))
++}
++
++BaseExceptionGroup_funcs.subgroup = function(self, condition) {
++    return group_split(self, group_matcher(condition))[0]
++}
++
++$B.except_star_split = function(exc, type) {
++    // What the handler "except* type" takes of the exception left by the
++    // handlers before it, and what it leaves
++    for (var one of $B.$isinstance(type, _b_.tuple) ? type : [type]) {
++        if (! is_exception_class(one)) {
++            $B.RAISE(_b_.TypeError, "catching classes that do not inherit " +
++                "from BaseException is not allowed")
+         }
+     }
+-    if (matching_excs.length == 0) {
+-        matching_excs = _b_.None
++    for (var one of $B.$isinstance(type, _b_.tuple) ? type : [type]) {
++        if (_b_.issubclass(one, _b_.BaseExceptionGroup)) {
++            $B.RAISE(_b_.TypeError, "catching ExceptionGroup with except* " +
++                "is not allowed. Use except instead.")
++        }
+     }
+-    if (non_matching_excs.length == 0) {
+-        non_matching_excs = _b_.None
++    if (exc === _b_.None) {
++        return [_b_.None, _b_.None]
+     }
+-    var res = []
+-    for (var item of [matching_excs, non_matching_excs]) {
+-        if (item === _b_.None) {
+-            res.push(item)
+-        } else {
+-            var eg = _b_.BaseExceptionGroup.tp_new(_b_.BaseExceptionGroup,
+-                [self.msg, $B.$list(item)])
+-            eg.__cause__ = self.__cause__
+-            eg.__context__ = self.__context__
+-            eg.__traceback__ = self.__traceback__
+-            res.push(eg)
++    var is_group = $B.$isinstance(exc, _b_.BaseExceptionGroup)
++    if ($B.is_exc(exc, type)) {
++        if (is_group) {
++            return [exc, _b_.None]
++        }
++        var wrapped = _b_.BaseExceptionGroup.$factory('', [exc])
++        wrapped.__traceback__ = exc.__traceback__
++        return [wrapped, _b_.None]
++    }
++    if (is_group) {
++        return $B.$call($B.$getattr(exc, 'split'), type)
++    }
++    return [_b_.None, exc]
++}
++
++function group_leaves(exc, leaves) {
++    if ($B.$isinstance(exc, _b_.BaseExceptionGroup)) {
++        for (var one of exc.excs) {
++            group_leaves(one, leaves)
+         }
++    } else {
++        leaves.add(exc)
+     }
+-    return $B.fast_tuple(res)
+ }
+ 
+-BaseExceptionGroup_funcs.subgroup = function(self, condition) {
+-    return BaseExceptionGroup_funcs.split(self, condition)[0]
++$B.except_star_raised = function(orig, matches, raised, rest) {
++    // What an except* raises when its handlers have run: what was raised anew,
++    // beside what remains of the original group, its structure kept
++    var excs = rest === _b_.None ? raised : [...raised, rest]
++    if (! $B.$isinstance(orig, _b_.BaseExceptionGroup)) {
++        return excs[0] ?? _b_.None
++    }
++    var reraised = new Set(),
++        anew = []
++    for (var exc of excs) {
++        if (exc === rest || matches.includes(exc)) {
++            group_leaves(exc, reraised)
++        } else {
++            anew.push(exc)
++        }
++    }
++    var remains = group_split(orig, exc => reraised.has(exc))[0]
++    if (anew.length == 0) {
++        return remains
++    }
++    if (remains !== _b_.None) {
++        anew.push(remains)
++    }
++    return anew.length == 1 ? anew[0] :
++        _b_.BaseExceptionGroup.$factory('', anew)
+ }
+ 
+ _b_.BaseExceptionGroup.classmethods = ["__class_getitem__"]
+diff --git a/www/tests/test_exceptions.py b/www/tests/test_exceptions.py
+index 7cba6e0e1..d0a75a955 100644
+--- a/www/tests/test_exceptions.py
++++ b/www/tests/test_exceptions.py
+@@ -186,6 +186,175 @@ def f(src):
+ assert f("1 / 0") == ['zero', 'end']
+ assert f("x = 0") == ['no exception', 'end']
+ 
++# a group's split() and subgroup()
++def shape(exc):
++    if exc is None:
++        return None
++    if isinstance(exc, BaseExceptionGroup):
++        return (exc.message, [shape(one) for one in exc.exceptions])
++    return repr(exc)
++
++def group():
++    return ExceptionGroup("g",
++        [ValueError(1), TypeError(2), ExceptionGroup("n", [ValueError(3), KeyError(4)])])
++
++assert [shape(one) for one in group().split(ValueError)] == [
++    ('g', ['ValueError(1)', ('n', ['ValueError(3)'])]),
++    ('g', ['TypeError(2)', ('n', ['KeyError(4)'])])]
++assert [shape(one) for one in group().split((ValueError, KeyError))] == [
++    ('g', ['ValueError(1)', ('n', ['ValueError(3)', 'KeyError(4)'])]),
++    ('g', ['TypeError(2)'])]
++assert shape(group().subgroup(lambda e: isinstance(e, KeyError))) == \
++    ('g', [('n', ['KeyError(4)'])])
++assert group().subgroup(OSError) is None
++g = group()
++assert g.split(Exception) == (g, None)
++assert_raises(TypeError, g.split, 1)
++assert_raises(TypeError, ExceptionGroup, 1, [ValueError()])
++
++g.add_note('note')
++match, rest = g.split(ValueError)
++assert match.__notes__ == rest.__notes__ == ['note']
++assert match.__notes__ is not g.__notes__
++
++class MyGroup(ExceptionGroup):
++    def derive(self, excs):
++        return MyGroup(self.message, excs)
++
++assert [type(one) for one in MyGroup("m", [ValueError(1), TypeError(2)]).split(ValueError)] \
++    == [MyGroup, MyGroup]
++
++# except* runs a handler once, on what it takes of the group
++def except_star(raised):
++    seen = []
++    try:
++        try:
++            raise raised
++        except* ValueError as e:
++            seen.append(('value', shape(e)))
++            assert sys.exception() is e
++        except* (TypeError, KeyError) as e:
++            seen.append(('type', shape(e)))
++        else:
++            seen.append('else')
++    except BaseException as escaped:
++        seen.append(('escaped', shape(escaped)))
++    return seen
++
++assert except_star(group()) == [
++    ('value', ('g', ['ValueError(1)', ('n', ['ValueError(3)'])])),
++    ('type', ('g', ['TypeError(2)', ('n', ['KeyError(4)'])]))]
++assert except_star(ExceptionGroup("g", [ValueError(1), ValueError(2)])) == [
++    ('value', ('g', ['ValueError(1)', 'ValueError(2)']))]
++assert except_star(ExceptionGroup("g", [ValueError(1), OSError(2)])) == [
++    ('value', ('g', ['ValueError(1)'])),
++    ('escaped', ('g', ['OSError(2)']))]
++# an exception that is no group is wrapped when taken, and left as it is otherwise
++assert except_star(ValueError(1)) == [('value', ('', ['ValueError(1)']))]
++assert except_star(OSError(1)) == [('escaped', 'OSError(1)')]
++
++g = ExceptionGroup("g", [ValueError(1)])
++try:
++    raise g
++except* Exception as e:
++    assert e is g
++
++# the handlers all run, then what they raised is raised, with what remains
++def escaping(handlers):
++    try:
++        handlers()
++    except BaseException as escaped:
++        return shape(escaped)
++
++def one_raises():
++    try:
++        raise ExceptionGroup("g", [ValueError(1), KeyError(2)])
++    except* ValueError:
++        raise OSError("new")
++
++assert escaping(one_raises) == ('', ["OSError('new')", ('g', ['KeyError(2)'])])
++
++def both_raise():
++    try:
++        raise ExceptionGroup("g", [ValueError(1), TypeError(2)])
++    except* ValueError:
++        raise OSError("one")
++    except* TypeError:
++        raise KeyError("two")
++
++assert escaping(both_raise) == ('', ["OSError('one')", "KeyError('two')"])
++
++def reraises():
++    try:
++        raise ExceptionGroup("g", [ValueError(1), TypeError(2), OSError(3)])
++    except* ValueError:
++        raise
++    except* TypeError:
++        pass
++
++assert escaping(reraises) == ('g', ['ValueError(1)', 'OSError(3)'])
++
++def reraises_and_raises():
++    try:
++        raise ExceptionGroup("g", [ValueError(1), TypeError(2)])
++    except* ValueError:
++        raise
++    except* TypeError:
++        raise OSError("new")
++
++assert escaping(reraises_and_raises) == ('', ["OSError('new')", ('g', ['ValueError(1)'])])
++
++def reraises_naked():
++    try:
++        raise ValueError(1)
++    except* ValueError:
++        raise
++
++assert escaping(reraises_naked) == ('', ['ValueError(1)'])
++
++# the types of except*
++def star_group():
++    try:
++        raise ValueError(1)
++    except* (ValueError, ExceptionGroup):
++        pass
++
++assert_raises(TypeError, star_group,
++    msg='catching ExceptionGroup with except* is not allowed. Use except instead.')
++
++def star_not_a_type():
++    try:
++        raise ValueError(1)
++    except* 1:
++        pass
++
++assert_raises(TypeError, star_not_a_type,
++    msg='catching classes that do not inherit from BaseException is not allowed')
++
++# the name is unbound after the handler
++def star_name():
++    try:
++        raise ValueError(1)
++    except* ValueError as e:
++        pass
++    return e
++
++assert_raises(UnboundLocalError, star_name)
++
++jump_error = "'break', 'continue' and 'return' cannot appear in an except* block"
++for jump in ["for i in []:\n  try:\n    pass\n  except* ValueError:\n    break\n",
++             "for i in []:\n  try:\n    pass\n  except* ValueError:\n    continue\n",
++             "def f():\n  try:\n    pass\n  except* ValueError:\n    if 1:\n      return\n"]:
++    try:
++        compile(jump, 'x', 'exec')
++        raise AssertionError('should have raised SyntaxError')
++    except SyntaxError as exc:
++        assert exc.msg == jump_error
++
++# a loop or a function inside the handler has its own jumps
++compile("try:\n  pass\nexcept* ValueError:\n  for i in []:\n    break\n", 'x', 'exec')
++compile("try:\n  pass\nexcept* ValueError:\n  def f():\n    return 1\n", 'x', 'exec')
++
+ # PEP 678 : Enriching Exceptions with Notes
+ try:
+     1 / 0

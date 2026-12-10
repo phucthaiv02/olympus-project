@@ -1,0 +1,124 @@
+ execution.go | 52 ++++++++++++++++++++++++++++++++++++++++++++++++++++
+ plan.go      | 39 +++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 91 insertions(+)
+diff --git a/execution.go b/execution.go
+index e5df775..0d647e8 100644
+--- a/execution.go
++++ b/execution.go
+@@ -51,7 +51,59 @@ func newQueryExecution(ctx context.Context, operationName string, client *GraphQ
+ 	}
+ }
+ 
++func (q *queryExecution) executeMutation(queryPlan *QueryPlan) ([]executionResult, gqlerror.List) {
++	wg := &sync.WaitGroup{}
++	results := []executionResult{}
++
++	wg.Add(1)
++	go func() {
++		defer wg.Done()
++		for result := range q.results {
++			results = append(results, result)
++		}
++	}()
++
++	parentCtx := q.ctx
++	var fatal gqlerror.List
++	for _, step := range queryPlan.RootSteps {
++		if step.ServiceURL == internalServiceName {
++			reqStart := time.Now()
++			r, err := executeBrambleStep(step)
++			if err != nil {
++				fatal = q.createGQLErrors(step, err)
++				break
++			}
++			step.executionResult = &executionStepResult{executed: true, timeTaken: time.Since(reqStart)}
++			q.results <- *r
++			continue
++		}
++
++		// each root step, including all of its boundary children, must be
++		// completely finished before the next one starts
++		q.group, q.ctx = errgroup.WithContext(parentCtx)
++		step := step
++		q.group.Go(func() error {
++			return q.executeRootStep(step)
++		})
++		if err := q.group.Wait(); err != nil {
++			fatal = gqlerror.List{&gqlerror.Error{Message: err.Error()}}
++			break
++		}
++	}
++	q.ctx = parentCtx
++	close(q.results)
++	wg.Wait()
++	if fatal != nil {
++		return nil, fatal
++	}
++	return results, nil
++}
++
+ func (q *queryExecution) Execute(queryPlan *QueryPlan) ([]executionResult, gqlerror.List) {
++	if len(queryPlan.RootSteps) > 0 && queryPlan.RootSteps[0].ParentType == mutationObjectName {
++		return q.executeMutation(queryPlan)
++	}
++
+ 	wg := &sync.WaitGroup{}
+ 	results := []executionResult{}
+ 
+diff --git a/plan.go b/plan.go
+index 957b145..2fe98e3 100644
+--- a/plan.go
++++ b/plan.go
+@@ -90,6 +90,10 @@ func Plan(ctx *PlanningContext) (*QueryPlan, error) {
+ 		return nil, fmt.Errorf("not implemented")
+ 	}
+ 
++	if ctx.Operation.Operation == ast.Mutation {
++		return planMutation(ctx, parentType)
++	}
++
+ 	steps, err := createSteps(ctx, nil, parentType, "", ctx.Operation.SelectionSet)
+ 	if err != nil {
+ 		return nil, err
+@@ -99,6 +103,41 @@ func Plan(ctx *PlanningContext) (*QueryPlan, error) {
+ 	}, nil
+ }
+ 
++// planMutation creates one root step per mutation field (including fields
++// nested in namespaces), in the order they are written in the query. The
++// executor runs these root steps strictly sequentially.
++func planMutation(ctx *PlanningContext, parentType string) (*QueryPlan, error) {
++	plan := &QueryPlan{}
++	for _, selection := range splitMutationSelections(ctx, parentType, ctx.Operation.SelectionSet) {
++		steps, err := createSteps(ctx, nil, parentType, "", ast.SelectionSet{selection})
++		if err != nil {
++			return nil, err
++		}
++		plan.RootSteps = append(plan.RootSteps, steps...)
++	}
++	return plan, nil
++}
++
++// splitMutationSelections flattens fragments and splits namespaces so that each
++// returned selection contains exactly one leaf mutation field, wrapped in its
++// namespace fields if any. The order of the query is preserved.
++func splitMutationSelections(ctx *PlanningContext, parentType string, ss ast.SelectionSet) []ast.Selection {
++	var result []ast.Selection
++	for _, field := range selectionSetToFields(ss) {
++		if _, err := ctx.Locations.URLFor(parentType, "", field.Name); err != nil && field.Definition != nil && len(field.SelectionSet) > 0 {
++			// namespace
++			for _, sub := range splitMutationSelections(ctx, field.Definition.Type.Name(), field.SelectionSet) {
++				wrapper := *field
++				wrapper.SelectionSet = ast.SelectionSet{sub}
++				result = append(result, &wrapper)
++			}
++			continue
++		}
++		result = append(result, field)
++	}
++	return result
++}
++
+ func createSteps(ctx *PlanningContext, insertionPoint []string, parentType string, parentLocation string, selectionSet ast.SelectionSet) ([]*QueryPlanStep, error) {
+ 	var result []*QueryPlanStep
+ 

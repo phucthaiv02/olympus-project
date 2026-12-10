@@ -1,0 +1,9 @@
+Hãy sửa Brython để implicit exception chaining và trạng thái của ngoại lệ đang được xử lý hoạt động giống hệt CPython. Ví dụ, trong khối `except KeyError:` tôi gọi một hàm, và hàm đó ném `ValueError`. Với CPython, `__context__` của `ValueError` chính là `KeyError` mà handler đang xử lý.
+
+Khi một ngoại lệ đang được xử lý, mọi ngoại lệ mới được ném ra phải nhận nó làm `__context__`. Điều này đúng dù ngoại lệ mới đến từ câu lệnh `raise`, từ một lỗi lúc chạy, từ một hàm builtin, hay từ code trong một hàm khác được gọi. `sys.exception()` và `sys.exc_info()` phải luôn trả về ngoại lệ của handler trong cùng còn đang chạy, kể cả sau khi một handler lồng bên trong đã kết thúc.
+
+Tôi cần điều này đúng trong khối `except` và `except*`, và trong khối `finally` chạy trong lúc một ngoại lệ đang được truyền lên. Nó cũng phải đúng trong lambda, comprehension, generator expression, thân class, getter của property, `__init__`, và trong `__enter__` và `__exit__` của câu lệnh `with`. Generator cũng vậy. Điều này áp dụng khi generator được chạy tiếp bằng `next()`, `send()`, `throw()` hay `close()`, kể cả qua `yield from`. Một generator dừng ở `yield` bên trong handler của chính nó phải thấy lại ngoại lệ của nó khi được chạy tiếp, trong khi code gọi nó vẫn thấy ngoại lệ của chính code đó. Code chạy bằng `exec()` và `eval()` cũng phải như vậy.
+
+Câu lệnh `raise` không có đối số giữ nguyên `__context__` cũ của ngoại lệ. `raise ... from` và `__suppress_context__` phải giống CPython. Chuỗi các ngoại lệ nối qua `__context__` không bao giờ tạo thành vòng, và vòng được cắt ở cùng chỗ như CPython. Khi chương trình dừng vì một ngoại lệ mà không handler nào bắt, traceback in ra phải hiện mọi ngoại lệ của chuỗi, theo cùng thứ tự và với cùng các câu nối như CPython.
+
+Mọi kết quả phải giống CPython 3.15 (`python3.15` trong môi trường) khi chạy cùng chương trình. Tôi chạy chương trình bằng lệnh `brython-run prog.py`.
