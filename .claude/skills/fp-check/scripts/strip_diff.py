@@ -30,7 +30,9 @@ def main(argv):
             dropped.append(f)
         else:
             kept.append(p)
-    open(dst, "w").write("".join(kept))
+    # Patches are LF; reading above already turned CRLF into LF (e.g. a run
+    # downloaded on Windows), and newline="\n" keeps Windows from writing CRLF.
+    open(dst, "w", newline="\n").write("".join(kept))
     print(f"kept {len(kept) - (0 if kept and not kept[0].startswith('diff') else 0)} parts; dropped: {', '.join(dropped) or '-'}")
 
 

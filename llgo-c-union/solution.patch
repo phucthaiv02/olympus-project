@@ -317,6 +317,33 @@ index e19e18641..1cf13d84e 100644
  
  ## Reflection of native callback slices
  
+diff --git a/runtime/abi/type.go b/runtime/abi/type.go
+index bd5b3e911..bd3c43169 100644
+--- a/runtime/abi/type.go
++++ b/runtime/abi/type.go
+@@ -185,6 +185,10 @@ const (
+ 	// TFlagClosure marks a struct descriptor for a Go closure.
+ 	TFlagClosure TFlag = 1 << 5
+ 
++	// On Struct descriptors this kind-specific bit marks a C union declared
++	// with //llgo:union: every field starts at offset 0.
++	TFlagUnion TFlag = TFlagVariadic
++
+ 	// On Func descriptors this kind-specific bit marks native signatures that
+ 	// can call an environment-free Go entry without an ABI adapter.
+ 	TFlagDirectGoCallback TFlag = TFlagClosure
+@@ -478,6 +482,11 @@ func (t *Type) IsDirectIface() bool {
+ 	return t.Kind_&KindDirectIface != 0
+ }
+ 
++// IsUnion reports whether t is a C union declared with //llgo:union.
++func (t *Type) IsUnion() bool {
++	return t.TFlag&TFlagUnion != 0 && t.Kind() == Struct
++}
++
+ // IsClosure reports whether t is closure struct
+ func (t *Type) IsClosure() bool {
+ 	return t.TFlag&TFlagClosure != 0 && t.Kind() == Struct
 diff --git a/runtime/abi/union.go b/runtime/abi/union.go
 new file mode 100644
 index 000000000..47820b316
@@ -420,39 +447,23 @@ index 000000000..47820b316
 +	return units
 +}
 diff --git a/runtime/internal/lib/reflect/call_bridge_ffi.go b/runtime/internal/lib/reflect/call_bridge_ffi.go
-index bd4236e65..f78b05c41 100644
+index bd4236e65..9c1a8d40a 100644
 --- a/runtime/internal/lib/reflect/call_bridge_ffi.go
 +++ b/runtime/internal/lib/reflect/call_bridge_ffi.go
 @@ -96,6 +96,9 @@ func toFFITypeIn(typ, container *abi.Type) *ffi.Type {
  
  func toFFIStructType(typ *abi.Type) *ffi.Type {
  	st := typ.StructType()
-+	if isUnionStruct(st) {
++	if typ.IsUnion() {
 +		return toFFIUnionType(typ)
 +	}
  	fields := make([]*ffi.Type, 0, len(st.Fields))
  	var off uintptr
  	for _, fs := range st.Fields {
-@@ -119,6 +122,73 @@ func toFFIStructType(typ *abi.Type) *ffi.Type {
+@@ -119,6 +122,57 @@ func toFFIStructType(typ *abi.Type) *ffi.Type {
  	return ffi.StructOf(fields...)
  }
  
-+// isUnionStruct reports whether the fields of st overlap, as those of a C
-+// union declared with //llgo:union do.
-+func isUnionStruct(st *abi.StructType) bool {
-+	var end uintptr
-+	for _, f := range st.Fields {
-+		if f.Typ.Size_ == 0 {
-+			continue
-+		}
-+		if f.Offset < end {
-+			return true
-+		}
-+		end = f.Offset + f.Typ.Size_
-+	}
-+	return false
-+}
-+
 +// toFFIUnionType describes a union as the storage units the compiler gives
 +// it, so that libffi passes it as clang passes the C union.
 +func toFFIUnionType(typ *abi.Type) *ffi.Type {
@@ -549,7 +560,7 @@ index d841bab54..de76a9dae 100644
  	case abi.Array:
  		x := (*arraytype)(unsafe.Pointer(t))
 diff --git a/ssa/abi/abi.go b/ssa/abi/abi.go
-index f39fe6e4c..eb2c70df1 100644
+index f39fe6e4c..ebac04405 100644
 --- a/ssa/abi/abi.go
 +++ b/ssa/abi/abi.go
 @@ -137,6 +137,8 @@ type Builder struct {
@@ -561,11 +572,36 @@ index f39fe6e4c..eb2c70df1 100644
  }
  
  // New creates a new ABI type Builder.
+@@ -416,7 +418,13 @@ func IsClosureFields(fields []*types.Var) bool {
+ func (b *Builder) structHash(t *types.Struct) (ret []byte, pkg string) {
+ 	h := sha256.New()
+ 	n := t.NumFields()
+-	fmt.Fprintln(h, "struct", n)
++	kind := "struct"
++	if b.IsUnion != nil && b.IsUnion(t) {
++		// A union and a plain struct with the same fields are identical
++		// to go/types but have different storage and field offsets.
++		kind = "union"
++	}
++	fmt.Fprintln(h, kind, n)
+ 	for i := 0; i < n; i++ {
+ 		f := t.Field(i)
+ 		if pkg == "" && !f.Exported() && f.Pkg() != nil {
 diff --git a/ssa/abi/type.go b/ssa/abi/type.go
-index 986193e00..3108c25b2 100644
+index 986193e00..d7d2fac8c 100644
 --- a/ssa/abi/type.go
 +++ b/ssa/abi/type.go
-@@ -284,6 +284,10 @@ func (b *Builder) IsRegularMemory(t types.Type) bool {
+@@ -250,6 +250,9 @@ func (b *Builder) TFlag(t types.Type) (flag abi.TFlag) {
+ 		if IsClosure(t) {
+ 			flag |= abi.TFlagClosure
+ 		}
++		if b.IsUnion != nil && b.IsUnion(t) {
++			flag |= abi.TFlagUnion
++		}
+ 	case *types.Pointer:
+ 		if b.TFlag(t.Elem())&abi.TFlagExtraStar == 0 {
+ 			flag |= abi.TFlagExtraStar
+@@ -284,6 +287,10 @@ func (b *Builder) IsRegularMemory(t types.Type) bool {
  	case *types.Interface:
  		return false
  	case *types.Struct:
@@ -576,7 +612,7 @@ index 986193e00..3108c25b2 100644
  		switch n := t.NumFields(); n {
  		case 0:
  			return true
-@@ -421,6 +425,13 @@ func (b *Builder) PtrBytes(t types.Type) uintptr {
+@@ -421,6 +428,13 @@ func (b *Builder) PtrBytes(t types.Type) uintptr {
  		if field == -1 {
  			return 0
  		}
@@ -686,10 +722,38 @@ index 703c54a0b..7617b6a2e 100644
  	for i, fld := range flds {
  		agg = b.impl.CreateInsertValue(agg, b.wrapStructField(t, i, fld), i, "")
 diff --git a/ssa/package.go b/ssa/package.go
-index 54fbb8d23..c93d28a02 100644
+index 54fbb8d23..e2ccdcf4f 100644
 --- a/ssa/package.go
 +++ b/ssa/package.go
-@@ -378,6 +378,7 @@ func NewProgram(target *Target) Program {
+@@ -122,8 +122,13 @@ type aProgram struct {
+ 	ctx      llvm.Context
+ 	funcPtrs map[types.Type]Type
+ 	typs     typeutil.Map // rawType -> Type
+-	sizes    types.Sizes  // provided by Go compiler
+-	gocvt    goTypes
++	// unionTyps holds the types of the underlying structs of unions, by the
++	// position of their first field. typs can't hold them: it identifies
++	// types with types.Identical, which doesn't tell a union from a plain
++	// struct with the same fields.
++	unionTyps map[token.Pos]Type
++	sizes     types.Sizes // provided by Go compiler
++	gocvt     goTypes
+ 
+ 	patchType func(types.Type) types.Type
+ 
+@@ -346,8 +351,9 @@ func NewProgram(target *Target) Program {
+ 	}
+ 	prog := &aProgram{
+ 		ctx: ctx, gocvt: newGoTypes(packageSyntax),
+-		funcPtrs: make(map[types.Type]Type),
+-		target:   target, td: td, tm: tm,
++		funcPtrs:  make(map[types.Type]Type),
++		unionTyps: make(map[token.Pos]Type),
++		target:    target, td: td, tm: tm,
+ 		ptrSize: ptrSize, goWordSize: goWordSize,
+ 		named: make(map[string]Type), fnnamed: make(map[string]int),
+ 		packageSyntax: packageSyntax, localities: newLocalityInfos(),
+@@ -378,6 +384,7 @@ func NewProgram(target *Target) Program {
  	prog.is32Bits = prog.GoWordSize() == 4
  	prog.abi.Init(uintptr(prog.GoWordSize()), (*goProgram)(unsafe.Pointer(prog)))
  	prog.abi.NativeFuncAliasABI = prog.nativeFuncAliasABI
@@ -726,7 +790,7 @@ index 9ffd8463e..5dc2036e0 100644
  }
  
 diff --git a/ssa/type.go b/ssa/type.go
-index 5500e30c8..d1dd62d29 100644
+index 5500e30c8..c5e48b4d9 100644
 --- a/ssa/type.go
 +++ b/ssa/type.go
 @@ -100,6 +100,9 @@ func (p *goProgram) Alignof(T types.Type) int64 {
@@ -769,10 +833,35 @@ index 5500e30c8..d1dd62d29 100644
  	return p.td.ElementOffset(p.storageType(typ), i)
  }
  
+@@ -389,6 +401,15 @@ func (p Program) rawType(raw types.Type) Type {
+ 		p.funcPtrs[raw] = t
+ 		return t
+ 	}
++	if st, ok := raw.(*types.Struct); ok && p.isUnionStruct(st) {
++		pos := st.Field(0).Pos()
++		if t := p.unionTyps[pos]; t != nil {
++			return t
++		}
++		t := p.toType(raw)
++		p.unionTyps[pos] = t
++		return t
++	}
+ 	if v := p.typs.At(raw); v != nil {
+ 		return v.(Type)
+ 	}
 diff --git a/ssa/type_layout.go b/ssa/type_layout.go
-index 8d7b8f37e..355ebee17 100644
+index 8d7b8f37e..961d66829 100644
 --- a/ssa/type_layout.go
 +++ b/ssa/type_layout.go
+@@ -56,7 +56,7 @@ func (p Program) setStructLayout(typ types.Type, layout *structLayout) {
+ }
+ 
+ func (p Program) structLayout(typ Type) (structLayout, bool) {
+-	if !p.hasStructLayouts {
++	if !p.hasStructLayouts || p.isUnion(typ) {
+ 		return structLayout{}, false
+ 	}
+ 	layout := p.structLayouts.At(typ.raw.Type)
 @@ -71,6 +71,9 @@ func (p Program) structLayout(typ Type) (structLayout, bool) {
  // removing zero-sized tail protection. When the desired layout differs from
  // LLVM's natural layout, wrap only affected fields and preserve Go field indices.
@@ -812,7 +901,7 @@ index 8d7b8f37e..355ebee17 100644
 +}
 diff --git a/ssa/union.go b/ssa/union.go
 new file mode 100644
-index 000000000..0d23964a9
+index 000000000..42cde57f6
 --- /dev/null
 +++ b/ssa/union.go
 @@ -0,0 +1,329 @@
@@ -864,22 +953,22 @@ index 000000000..0d23964a9
 +	}
 +}
 +
-+func (p Program) unionFields(fields []*types.Var) bool {
-+	if len(fields) == 0 || !p.packageSyntax.hasUnion.Load() {
++// isUnionField reports whether first is the first field of a union.
++func (p Program) isUnionField(first *types.Var) bool {
++	if !p.packageSyntax.hasUnion.Load() {
 +		return false
 +	}
 +	p.packageSyntax.mu.RLock()
 +	defer p.packageSyntax.mu.RUnlock()
-+	return p.packageSyntax.unionFields[fields[0].Pos()]
++	return p.packageSyntax.unionFields[first.Pos()]
++}
++
++func (p Program) unionFields(fields []*types.Var) bool {
++	return len(fields) != 0 && p.isUnionField(fields[0])
 +}
 +
 +func (p Program) isUnionStruct(st *types.Struct) bool {
-+	if st.NumFields() == 0 || !p.packageSyntax.hasUnion.Load() {
-+		return false
-+	}
-+	p.packageSyntax.mu.RLock()
-+	defer p.packageSyntax.mu.RUnlock()
-+	return p.packageSyntax.unionFields[st.Field(0).Pos()]
++	return st.NumFields() != 0 && p.isUnionField(st.Field(0))
 +}
 +
 +// IsUnion reports whether t is a union type.

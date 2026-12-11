@@ -860,10 +860,10 @@ index 000000000..51f127b58
 +}
 diff --git a/test/cunion_4f7a/cabi/cabi_b81c2e_test.go b/test/cunion_4f7a/cabi/cabi_b81c2e_test.go
 new file mode 100644
-index 000000000..1f24c5711
+index 000000000..793823e08
 --- /dev/null
 +++ b/test/cunion_4f7a/cabi/cabi_b81c2e_test.go
-@@ -0,0 +1,347 @@
+@@ -0,0 +1,343 @@
 +//go:build llgo && amd64 && linux
 +
 +package cabi
@@ -1162,20 +1162,16 @@ index 000000000..1f24c5711
 +	var l QLast
 +	var pu QPU
 +	sizes := []struct {
-+		name string
-+		v    uintptr
++		name    string
++		v, want uintptr
 +	}{
-+		{"sizeof QU", unsafe.Sizeof(u)}, {"offsetof QU.IntF", unsafe.Offsetof(u.IntF)}, {"offsetof QU.D", unsafe.Offsetof(u.D)},
-+		{"sizeof QLast", unsafe.Sizeof(l)}, {"offsetof QLast.D", unsafe.Offsetof(l.D)}, {"offsetof QLast.IntF", unsafe.Offsetof(l.IntF)},
-+		{"sizeof QPU", unsafe.Sizeof(pu)}, {"offsetof QPU.Pt", unsafe.Offsetof(pu.Pt)}, {"offsetof QPU.N", unsafe.Offsetof(pu.N)},
++		{"sizeof QU", unsafe.Sizeof(u), 8}, {"offsetof QU.IntF", unsafe.Offsetof(u.IntF), 0}, {"offsetof QU.D", unsafe.Offsetof(u.D), 0},
++		{"sizeof QLast", unsafe.Sizeof(l), 8}, {"offsetof QLast.D", unsafe.Offsetof(l.D), 0}, {"offsetof QLast.IntF", unsafe.Offsetof(l.IntF), 0},
++		{"sizeof QPU", unsafe.Sizeof(pu), 8}, {"offsetof QPU.Pt", unsafe.Offsetof(pu.Pt), 0}, {"offsetof QPU.N", unsafe.Offsetof(pu.N), 0},
 +	}
 +	for _, s := range sizes {
-+		want := uintptr(0)
-+		if s.name[:6] == "sizeof" {
-+			want = 8
-+		}
-+		if s.v != want {
-+			t.Errorf("%s = %d, want %d", s.name, s.v, want)
++		if s.v != s.want {
++			t.Errorf("%s = %d, want %d", s.name, s.v, s.want)
 +		}
 +	}
 +
@@ -1549,6 +1545,133 @@ index 000000000..24c69b6a3
 +		}
 +	}
 +}
+diff --git a/test/cunion_4f7a/equal_runtime_b81c2e_test.go b/test/cunion_4f7a/equal_runtime_b81c2e_test.go
+new file mode 100644
+index 000000000..12b4bf4e3
+--- /dev/null
++++ b/test/cunion_4f7a/equal_runtime_b81c2e_test.go
+@@ -0,0 +1,121 @@
++//go:build llgo && amd64 && linux
++
++package cunion
++
++import (
++	"math"
++	"testing"
++)
++
++// Structs holding a union next to a field that is not plain memory (a string,
++// a float, an interface, a complex number). Go compares such structs field by
++// field, and the union field compares as its bytes.
++type (
++	strKey struct {
++		S string
++		V Value
++	}
++	floatKey struct {
++		F float64
++		V Value
++	}
++	ifaceKey struct {
++		X any
++		V Value
++	}
++	complexKey struct {
++		V SSE8
++		C complex64
++	}
++	arrayKey struct {
++		S string
++		A [2]Value
++	}
++	deepKey struct {
++		S  string
++		In struct {
++			F  float32
++			It Item
++		}
++	}
++)
++
++// checkKeyEquality checks that k equals same and differs from diff with ==,
++// through interfaces, as a map key, as a key of map[any], in a type switch
++// and in an array.
++func checkKeyEquality[K comparable](t *testing.T, name string, k, same, diff K) {
++	t.Helper()
++	if !(k == same) || k == diff {
++		t.Errorf("%s: k == same is %v, k == diff is %v; want true, false", name, k == same, k == diff)
++	}
++	if any(k) != any(same) {
++		t.Errorf("%s: any(k) != any(same), although k == same", name)
++	}
++	if any(k) == any(diff) {
++		t.Errorf("%s: any(k) == any(diff), although their unions hold different bytes", name)
++	}
++
++	m := map[K]int{k: 1}
++	if got, ok := m[same]; !ok || got != 1 {
++		t.Errorf("%s: m[same] = %d, %v; want 1, true", name, got, ok)
++	}
++	m[same] = 2
++	if len(m) != 1 || m[k] != 2 {
++		t.Errorf("%s: storing under same added an entry: len %d, m[k] = %d", name, len(m), m[k])
++	}
++	if _, ok := m[diff]; ok {
++		t.Errorf("%s: m[diff] found the entry stored under k", name)
++	}
++	m[diff] = 3
++	delete(m, same)
++	if _, ok := m[k]; ok || len(m) != 1 || m[diff] != 3 {
++		t.Errorf("%s: delete(m, same) left len %d, m[diff] = %d", name, len(m), m[diff])
++	}
++
++	ma := map[any]int{k: 1, [1]K{k}: 2}
++	if ma[same] != 1 || ma[[1]K{same}] != 2 {
++		t.Errorf("%s: map[any] lookups with same = %d, %d; want 1, 2", name, ma[same], ma[[1]K{same}])
++	}
++	if _, ok := ma[diff]; ok {
++		t.Errorf("%s: map[any] found diff", name)
++	}
++
++	switch x := any(same); x {
++	case any(k):
++	default:
++		t.Errorf("%s: switch on any(same) does not match case any(k)", name)
++	}
++}
++
++func TestStructsHoldingUnionsCompareUnionsAsBytes(t *testing.T) {
++	defer FailOnPanic(t)
++	// nan and nan2 hold the same NaN bytes; a and b hold the same bytes
++	// written through different members; c and the zeros differ in bytes.
++	var nan, nan2, c Value
++	nan.D = math.Float64frombits(0x7ff8_0000_0000_0123)
++	nan2 = nan
++	a, b := valuePair()
++	c.D = math.Float64frombits(0x1_0000_0005)
++	zero, negZero := Value{D: OpaqueF64(0)}, Value{D: math.Copysign(0, -1)}
++
++	checkKeyEquality(t, "strKey NaN", strKey{"k", nan}, strKey{"k", nan2}, strKey{"k", c})
++	checkKeyEquality(t, "strKey members", strKey{"k", a}, strKey{"k", b}, strKey{"k", c})
++	checkKeyEquality(t, "strKey zeros", strKey{"k", zero}, strKey{"k", zero}, strKey{"k", negZero})
++	checkKeyEquality(t, "floatKey", floatKey{1.5, nan}, floatKey{1.5, nan2}, floatKey{1.5, negZero})
++	checkKeyEquality(t, "ifaceKey", ifaceKey{"x", nan}, ifaceKey{"x", nan2}, ifaceKey{"x", a})
++
++	var s1, s2, s3 SSE8
++	s1.F[0], s1.F[1] = float32(math.NaN()), OpaqueF32(1)
++	s2.D = s1.D
++	s3.F[0], s3.F[1] = s1.F[0], 2
++	checkKeyEquality(t, "complexKey", complexKey{s1, 2i}, complexKey{s2, 2i}, complexKey{s3, 2i})
++
++	checkKeyEquality(t, "arrayKey", arrayKey{"k", [2]Value{a, nan}}, arrayKey{"k", [2]Value{b, nan2}}, arrayKey{"k", [2]Value{a, c}})
++
++	var d1, d2, d3 deepKey
++	d1.S, d1.In.F, d1.In.It = "k", 0.5, Item{Kind: 1, V: nan}
++	d2.S, d2.In.F, d2.In.It = "k", 0.5, Item{Kind: 1, V: nan2}
++	d3 = d1
++	d3.In.It.V = c
++	checkKeyEquality(t, "deepKey", d1, d2, d3)
++}
 diff --git a/test/cunion_4f7a/gc_b81c2e_test.go b/test/cunion_4f7a/gc_b81c2e_test.go
 new file mode 100644
 index 000000000..25a527d97
@@ -1895,10 +2018,10 @@ index 000000000..a877b0202
 +}
 diff --git a/test/cunion_4f7a/layout_b81c2e_test.go b/test/cunion_4f7a/layout_b81c2e_test.go
 new file mode 100644
-index 000000000..f737cb478
+index 000000000..96a95377f
 --- /dev/null
 +++ b/test/cunion_4f7a/layout_b81c2e_test.go
-@@ -0,0 +1,146 @@
+@@ -0,0 +1,143 @@
 +//go:build llgo && amd64 && linux
 +
 +package cunion
@@ -2011,25 +2134,22 @@ index 000000000..f737cb478
 +		em  Emb
 +	)
 +	offsets := []struct {
-+		name string
-+		v    uintptr
++		name    string
++		v, want uintptr
 +	}{
-+		{"Value.I", unsafe.Offsetof(v.I)}, {"Value.D", unsafe.Offsetof(v.D)}, {"Value.P", unsafe.Offsetof(v.P)},
-+		{"Mixed.B", unsafe.Offsetof(m.B)}, {"Mixed.H", unsafe.Offsetof(m.H)},
-+		{"Wide.D", unsafe.Offsetof(w.D)}, {"Wide.I", unsafe.Offsetof(w.I)}, {"Wide.F", unsafe.Offsetof(w.F)},
-+		{"Nested.S", unsafe.Offsetof(n.S)}, {"Nested.In", unsafe.Offsetof(n.In)}, {"Nested.Q", unsafe.Offsetof(n.Q)},
-+		{"Nested.S.B", unsafe.Offsetof(n.S.B)},
-+		{"Outer.T", unsafe.Offsetof(out.T)}, {"Outer.V", unsafe.Offsetof(out.V)},
-+		{"Flag.B", unsafe.Offsetof(fl.B)}, {"Flag.N", unsafe.Offsetof(fl.N)},
-+		{"Emb.IntF", unsafe.Offsetof(em.IntF)}, {"Emb.D", unsafe.Offsetof(em.D)}, {"Emb.I", unsafe.Offsetof(em.I)},
++		{"Value.I", unsafe.Offsetof(v.I), 0}, {"Value.D", unsafe.Offsetof(v.D), 0}, {"Value.P", unsafe.Offsetof(v.P), 0},
++		{"Mixed.B", unsafe.Offsetof(m.B), 0}, {"Mixed.H", unsafe.Offsetof(m.H), 0},
++		{"Wide.D", unsafe.Offsetof(w.D), 0}, {"Wide.I", unsafe.Offsetof(w.I), 0}, {"Wide.F", unsafe.Offsetof(w.F), 0},
++		{"Nested.S", unsafe.Offsetof(n.S), 0}, {"Nested.In", unsafe.Offsetof(n.In), 0}, {"Nested.Q", unsafe.Offsetof(n.Q), 0},
++		// A field of a struct member keeps its offset in that struct.
++		{"Nested.S.B", unsafe.Offsetof(n.S.B), 4},
++		{"Outer.T", unsafe.Offsetof(out.T), 0}, {"Outer.V", unsafe.Offsetof(out.V), 0},
++		{"Flag.B", unsafe.Offsetof(fl.B), 0}, {"Flag.N", unsafe.Offsetof(fl.N), 0},
++		{"Emb.IntF", unsafe.Offsetof(em.IntF), 0}, {"Emb.D", unsafe.Offsetof(em.D), 0}, {"Emb.I", unsafe.Offsetof(em.I), 0},
 +	}
 +	for _, o := range offsets {
-+		want := uintptr(0)
-+		if o.name == "Nested.S.B" {
-+			want = 4 // a field of a struct member keeps its offset in the struct
-+		}
-+		if o.v != want {
-+			t.Errorf("unsafe.Offsetof(%s) = %d, want %d", o.name, o.v, want)
++		if o.v != o.want {
++			t.Errorf("unsafe.Offsetof(%s) = %d, want %d", o.name, o.v, o.want)
 +		}
 +	}
 +	// The addresses agree with the offsets.

@@ -1,0 +1,2184 @@
+diff --git a/README.md b/README.md
+index 280e72b..6f44760 100644
+--- a/README.md
++++ b/README.md
+@@ -229,6 +229,31 @@ struct literals must be adjusted when adding it.
+ The runtime uses an internal compatibility marker on Go 1.20–1.22 and an alias
+ to the standard `structs.HostLayout` on Go 1.23 and later.
+ 
++### C unions
++
++Place `//llgo:union` on a named struct declaration to give its fields overlapping
++storage, including when the type is embedded in another record or passed by value
++to a `//go:linkname` C function.
++
++```go
++// Value overlays the members of a C union.
++//llgo:union
++type Value struct {
++    I int32
++    D float64
++    P *byte
++}
++```
++
++Every member starts at offset zero. The union uses the largest member size
++rounded up to the strictest member alignment. Writing a smaller member changes
++only its bytes; reading a different member interprets those bytes in the target's
++byte order. Members may be integers, floats, booleans, pointers, arrays, structs
++or nested unions composed of these types. Pointer members keep Go objects alive.
++Assignment copies the entire union. Equality and map keys compare all its bytes,
++including padding: identical NaN bit patterns compare equal, and positive and
++negative floating-point zero compare unequal.
++
+ ### C/C++ standard libraries
+ 
+ LLGo provides Go bindings for the C/C++ standard library:
+diff --git a/cl/compile.go b/cl/compile.go
+index 029dd76..e6407e1 100644
+--- a/cl/compile.go
++++ b/cl/compile.go
+@@ -1015,6 +1015,11 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
+ 			p.prepareExportedLocalContext(f)
+ 			p.bvals = make(map[ssa.Value]llssa.Expr)
+ 			p.mapLitLoops = collectLargeMapLits(f)
++			for update, plan := range p.mapLitLoops {
++				if plan.structTy != nil && p.prog.IsUnion(plan.structTy) {
++					delete(p.mapLitLoops, update)
++				}
++			}
+ 			p.applyMapLitPlans(p.mapLitLoops)
+ 			p.prepareStringConcatPlans(f)
+ 			p.methodNilDerefChecks, p.recvNilDerefChecks = collectMethodNilDerefChecks(f, p.options.ReceiverNilChecks)
+@@ -2485,7 +2490,7 @@ func (p *context) arrayCompareAddr(b llssa.Builder, v ssa.Value) llssa.Expr {
+ // load, and structZeroCompareLoad has verified that no executable instruction
+ // occurs before the comparison, so the address still holds the loaded value.
+ func (p *context) structZeroCompareAddr(b llssa.Builder, value, other ssa.Value, comparison *ssa.BinOp) llssa.Expr {
+-	load := structZeroCompareLoad(value, other, comparison)
++	load := p.structZeroCompareLoad(value, other, comparison)
+ 	if load == nil {
+ 		return llssa.Nil
+ 	}
+@@ -2519,10 +2524,10 @@ func (p *context) canElideStructZeroCompareLoad(load *ssa.UnOp) bool {
+ 	if other == load {
+ 		other = comparison.Y
+ 	}
+-	return structZeroCompareLoad(load, other, comparison) != nil
++	return p.structZeroCompareLoad(load, other, comparison) != nil
+ }
+ 
+-func structZeroCompareLoad(value, other ssa.Value, comparison *ssa.BinOp) *ssa.UnOp {
++func (p *context) structZeroCompareLoad(value, other ssa.Value, comparison *ssa.BinOp) *ssa.UnOp {
+ 	load, ok := value.(*ssa.UnOp)
+ 	if !ok || load.Op != token.MUL || load.Block() == nil || load.Block() != comparison.Block() {
+ 		return nil
+@@ -2534,6 +2539,9 @@ func structZeroCompareLoad(value, other ssa.Value, comparison *ssa.BinOp) *ssa.U
+ 	if _, ok := zero.Type().Underlying().(*types.Struct); !ok {
+ 		return nil
+ 	}
++	if p.prog.IsUnion(load.Type()) != p.prog.IsUnion(zero.Type()) {
++		return nil
++	}
+ 	seenLoad := false
+ 	for _, instruction := range load.Block().Instrs {
+ 		switch instruction {
+@@ -3504,6 +3512,9 @@ func newPackageEx(prog llssa.Program, ct *CallerTracking, patches Patches, rewri
+ 	if err = prog.ValidateLocalitiesFor(pkgTypes); err != nil {
+ 		return nil, nil, err
+ 	}
++	if err = prog.ValidateUnions(pkgTypes, pkgProg.Fset); err != nil {
++		return nil, nil, err
++	}
+ 	if err = validateLocalInitializers(prog, pkgTypes); err != nil {
+ 		return nil, nil, err
+ 	}
+diff --git a/cl/import.go b/cl/import.go
+index 4b18792..6130485 100644
+--- a/cl/import.go
++++ b/cl/import.go
+@@ -1047,6 +1047,9 @@ func ParsePkgSyntaxWithOptions(prog llssa.Program, fset *token.FileSet, pkg *typ
+ 	syms := make(map[string]string)
+ 	linkDocs := make(map[*ast.CommentGroup]bool)
+ 	for _, file := range files {
++		if err := collectUnionDecls(prog, fset, pkg, file); err != nil {
++			return err
++		}
+ 		for _, decl := range file.Decls {
+ 			switch decl := decl.(type) {
+ 			case *ast.FuncDecl:
+diff --git a/cl/static_init.go b/cl/static_init.go
+index 450c32e..77c07df 100644
+--- a/cl/static_init.go
++++ b/cl/static_init.go
+@@ -1175,6 +1175,9 @@ func (p *context) buildStaticInitExprNamed(typ types.Type, node *staticInitNode,
+ 
+ 	switch u := typ.Underlying().(type) {
+ 	case *types.Struct:
++		if p.prog.ContainsUnion(typ) {
++			return llssa.Expr{}, false
++		}
+ 		values := make([]llssa.Expr, u.NumFields())
+ 		for i := range values {
+ 			child := node.children[i]
+diff --git a/cl/union.go b/cl/union.go
+new file mode 100644
+index 0000000..fc5c3eb
+--- /dev/null
++++ b/cl/union.go
+@@ -0,0 +1,72 @@
++package cl
++
++import (
++	"fmt"
++	"go/ast"
++	"go/token"
++	"go/types"
++
++	"github.com/xgo-dev/llgo/internal/directive"
++	llssa "github.com/xgo-dev/llgo/ssa"
++)
++
++func collectUnionDecls(prog llssa.Program, fset *token.FileSet, pkg *types.Package, file *ast.File) error {
++	var groups map[*ast.CommentGroup]token.Pos
++	for _, group := range file.Comments {
++		for _, comment := range group.List {
++			if dir, ok := directive.Parse(comment); ok && dir.Name == "llgo:union" {
++				if dir.Args != "" {
++					return fmt.Errorf("%s: //llgo:union does not accept arguments", fset.Position(dir.Pos))
++				}
++				if groups == nil {
++					groups = make(map[*ast.CommentGroup]token.Pos)
++				}
++				if _, exists := groups[group]; exists {
++					return fmt.Errorf("%s: duplicate //llgo:union directive", fset.Position(dir.Pos))
++				}
++				groups[group] = dir.Pos
++			}
++		}
++	}
++	if len(groups) == 0 {
++		return nil
++	}
++	ast.Inspect(file, func(node ast.Node) bool {
++		decl, ok := node.(*ast.GenDecl)
++		if !ok || decl.Tok != token.TYPE {
++			return true
++		}
++		for _, item := range decl.Specs {
++			spec := item.(*ast.TypeSpec)
++			doc := spec.Doc
++			if doc == nil && len(decl.Specs) == 1 {
++				doc = decl.Doc
++			}
++			if _, ok := groups[doc]; !ok {
++				continue
++			}
++			body, ok := spec.Type.(*ast.StructType)
++			if !ok || spec.Assign.IsValid() {
++				continue
++			}
++			first := token.NoPos
++			if len(body.Fields.List) != 0 {
++				field := body.Fields.List[0]
++				if len(field.Names) != 0 {
++					first = field.Names[0].Pos()
++				} else {
++					first = embeddedStructFieldPos(field.Type)
++				}
++			}
++			prog.SetUnionDecl(pkg, spec.Name.Name, spec.Name.Pos(), first)
++			delete(groups, doc)
++		}
++		return true
++	})
++	for _, group := range file.Comments {
++		if pos, ok := groups[group]; ok {
++			return fmt.Errorf("%s: //llgo:union requires a named struct declaration", fset.Position(pos))
++		}
++	}
++	return nil
++}
+diff --git a/cl/union_test.go b/cl/union_test.go
+new file mode 100644
+index 0000000..be89a72
+--- /dev/null
++++ b/cl/union_test.go
+@@ -0,0 +1,209 @@
++package cl
++
++import (
++	"go/ast"
++	"go/importer"
++	"go/parser"
++	"go/token"
++	"go/types"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	"github.com/xgo-dev/llgo/internal/cabi"
++	llssa "github.com/xgo-dev/llgo/ssa"
++	"github.com/xgo-dev/llvm"
++	"golang.org/x/tools/go/ssa"
++	"golang.org/x/tools/go/ssa/ssautil"
++)
++
++func TestUnionLayout(t *testing.T) {
++	const source = `package layout
++import "unsafe"
++//llgo:union
++type U struct { Header [2]*byte; P *byte; Bytes [17]byte; D float64 }
++type Alias = U
++type Outer struct { Lead byte; Members [2]Alias; Tail uint16 }
++type Ordinary struct { Header [2]*byte; P *byte; Bytes [17]byte; D float64 }
++type Payload struct { Lead byte; D float64; P *byte }
++//llgo:union
++type Wrapped struct { Items [2]Payload; P *byte }
++type Message struct { P *byte; Tag uint32; Wrapped Wrapped }
++const payloads = unsafe.Sizeof(Wrapped{})
++const embedded = unsafe.Offsetof(Message{}.Wrapped)
++func pack(items [2]Payload) Wrapped { return Wrapped{Items: items} }
++func unpack(w Wrapped) [2]Payload { return w.Items }
++func exchange(w Wrapped) Wrapped {
++	items := unpack(w)
++	items[0].P = items[1].P
++	items[1].D += 2.5
++	return pack(items)
++}
++func update(w *Wrapped, item Payload) { w.Items[1] = item }
++func address(w *Wrapped) *byte { return w.Items[1].P }
++const size = unsafe.Sizeof(U{})
++const alignment = unsafe.Alignof(U{})
++const member = unsafe.Offsetof(U{}.D)
++const tail = unsafe.Offsetof(Outer{}.Tail)
++var control Ordinary
++//llgo:union
++type F struct { Floats [2]float32; D float64 }
++//go:linkname foreign C.llgo_foreign
++func foreign(F) F
++func round(f F) F { return foreign(f) }
++type Large struct { Body [65]byte; Tail F }
++//go:linkname foreignLarge C.llgo_foreign_large
++func foreignLarge(Large) Large
++func roundLarge(value Large) Large { return foreignLarge(value) }
++`
++	for _, tc := range []struct {
++		goos, arch, profile string
++		size, align, tail   uint64
++		param               string
++	}{
++		{"linux", "amd64", "", 24, 8, 56, "double"},
++		{"linux", "arm64", "", 24, 8, 56, "i64"},
++		{"linux", "arm", "", 24, 8, 56, "[1 x i64]"},
++		{"linux", "riscv64", "", 24, 8, 56, "i64"},
++		{"linux", "386", "", 20, 4, 44, "ptr"},
++		{"windows", "386", "", 24, 8, 56, "ptr"},
++		{"wasip1", "wasm", "w32", 24, 8, 56, "ptr"},
++	} {
++		t.Run(tc.goos+"-"+tc.arch, func(t *testing.T) {
++			prog := newLLSSAProgForTarget(t, &llssa.Target{GOOS: tc.goos, GOARCH: tc.arch, WasmProfile: tc.profile})
++			defer prog.Dispose()
++			sizes := prog.TypeSizes(types.SizesFor("gc", tc.arch))
++			fset := token.NewFileSet()
++			file, err := parser.ParseFile(fset, "u.go", source, parser.ParseComments)
++			if err != nil {
++				t.Fatal(err)
++			}
++			files := []*ast.File{file}
++			pkg := types.NewPackage("layout", "layout")
++			if err := ParsePkgSyntax(prog, fset, pkg, files); err != nil {
++				t.Fatal(err)
++			}
++			gopkg, _, err := ssautil.BuildPackage(&types.Config{Sizes: sizes, Importer: importer.Default()}, fset, pkg, files, ssa.SanityCheckFunctions)
++			if err != nil {
++				t.Fatal(err)
++			}
++			payloads, embedded := uint64(48), uint64(8)
++			if prog.PointerSize() == 8 {
++				embedded = 16
++			} else if tc.align == 4 {
++				payloads = 32
++			}
++			for name, want := range map[string]uint64{"size": tc.size, "alignment": tc.align, "member": 0, "tail": tc.tail, "payloads": payloads, "embedded": embedded} {
++				got := gopkg.Members[name].(*ssa.NamedConst).Value.Uint64()
++				if got != want {
++					t.Errorf("%s = %d, want %d", name, got, want)
++				}
++			}
++			backend := prog.NewBackendProgram()
++			defer backend.Dispose()
++			lowered, err := NewPackage(backend, gopkg, files)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer lowered.Module().Dispose()
++			union := backend.Type(pkg.Scope().Lookup("U").Type(), llssa.GoDecl)
++			if backend.SizeOf(union) != tc.size || backend.AlignOf(union) != tc.align || backend.OffsetOf(union, 3) != 0 {
++				t.Fatal("LLVM union layout differs from frontend constants")
++			}
++			outer := backend.Type(pkg.Scope().Lookup("Outer").Type(), llssa.GoDecl)
++			if got := backend.OffsetOf(outer, 2); got != tc.tail {
++				t.Fatalf("LLVM outer offset = %d, want %d", got, tc.tail)
++			}
++			wrapped := backend.Type(pkg.Scope().Lookup("Wrapped").Type(), llssa.GoDecl)
++			message := backend.Type(pkg.Scope().Lookup("Message").Type(), llssa.GoDecl)
++			if backend.SizeOf(wrapped) != payloads || backend.OffsetOf(message, 2) != embedded {
++				t.Fatal("C layout lost through a nested member")
++			}
++			if got := backend.GCRootCount(union); got != 2 {
++				t.Fatalf("got %d GC roots, want two distinct pointer locations", got)
++			}
++			plain := backend.Type(pkg.Scope().Lookup("Ordinary").Type(), llssa.GoDecl)
++			if backend.OffsetOf(plain, 3) == 0 {
++				t.Fatal("union layout leaked into an ordinary struct with identical fields")
++			}
++			cabi.NewTransformer(backend, "", "", false).TransformModule("layout", lowered.Module())
++			if err := llvm.VerifyModule(lowered.Module(), llvm.ReturnStatusAction); err != nil {
++				t.Fatal(err)
++			}
++			foreign := lowered.Module().NamedFunction("llgo_foreign")
++			params := foreign.GlobalValueType().ParamTypes()
++			if got := params[len(params)-1].String(); got != tc.param {
++				t.Errorf("C parameter = %s, want %s", got, tc.param)
++			}
++			if tc.arch == "arm" {
++				large := lowered.Module().NamedFunction("llgo_foreign_large")
++				alignment := large.GetEnumAttributeAtIndex(2, llvm.AttributeKindID("align"))
++				if large.GetEnumAttributeAtIndex(2, llvm.AttributeKindID("byval")).IsNil() || alignment.IsNil() || alignment.GetEnumValue() != 8 {
++					t.Error("large ARM32 union record must be passed on the stack with 8-byte alignment")
++				}
++			}
++			if tc.profile == "w32" {
++				t.Run("clang", func(t *testing.T) { runWasmUnionOracle(t, lowered.String()) })
++			}
++		})
++	}
++}
++
++func runWasmUnionOracle(t *testing.T, ir string) {
++	for _, tool := range []string{"clang", "wasm-ld", "node"} {
++		if _, err := exec.LookPath(tool); err != nil {
++			t.Skipf("%s required for freestanding Wasm interop", tool)
++		}
++	}
++	dir := t.TempDir()
++	input, output := filepath.Join(dir, "union.ll"), filepath.Join(dir, "probe.wasm")
++	if err := os.WriteFile(input, []byte(ir), 0600); err != nil {
++		t.Fatal(err)
++	}
++	cmd := exec.Command("clang", "--target=wasm32-unknown-unknown", "-O2", "-mbulk-memory", "-nostdlib",
++		"-Wl,--no-entry,--export=probe,--unresolved-symbols=ignore-all", input, "-x", "c", "-", "-o", output)
++	cmd.Stdin = strings.NewReader(`
++struct Payload { unsigned char lead; double d; unsigned char *p; };
++union Wrapped { struct Payload items[2]; unsigned char *p; };
++extern union Wrapped exchange(union Wrapped) __asm__("layout.exchange");
++int probe(void) {
++	static unsigned char marker;
++	union Wrapped w = {.items = {{1, 0, 0}, {2, 1.5, &marker}}};
++	w = exchange(w);
++	return w.items[0].lead != 1 || w.items[0].p != &marker ||
++		w.items[1].lead != 2 || w.items[1].d != 4 || w.items[1].p != &marker;
++}`)
++	if out, err := cmd.CombinedOutput(); err != nil {
++		t.Fatalf("clang: %v\n%s", err, out)
++	}
++	const run = `const mod = new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));
++process.exit(new WebAssembly.Instance(mod).exports.probe());`
++	if out, err := exec.Command("node", "-e", run, output).CombinedOutput(); err != nil {
++		t.Fatalf("Wasm union exchange: %v\n%s", err, out)
++	}
++}
++
++func TestInvalidUnion(t *testing.T) {
++	for _, decl := range []string{
++		"//llgo:union\ntype Bad int",
++		"//llgo:union\ntype Bad = struct{ B byte }",
++		"//llgo:union extra\ntype Bad struct{}",
++		"//llgo:union\nvar Bad struct{}",
++		"//llgo:union\ntype ( Bad struct{}; Also struct{} )",
++	} {
++		if _, err := parseSyntaxCapturingStderr(t, "invalid", "package invalid\n"+decl); err == nil {
++			t.Errorf("accepted %s", decl)
++		}
++	}
++	for _, member := range []string{"string", "complex64", "[]int", "func()", "any", "chan int", "map[int]int", "[2]struct{ X []byte }"} {
++		pkg, _, files := buildGoSSAPkg(t, "package invalid\n//llgo:union\ntype U struct { Bad "+member+" }\n")
++		prog := newLLSSAProg(t)
++		_, err := NewPackage(prog, pkg, files)
++		prog.Dispose()
++		if err == nil || !strings.Contains(err.Error(), "//llgo:union member Bad") {
++			t.Errorf("invalid member %s: %v", member, err)
++		}
++	}
++}
+diff --git a/doc/Type-Mapping-between-C-and-Go.md b/doc/Type-Mapping-between-C-and-Go.md
+index e19e186..95e050d 100644
+--- a/doc/Type-Mapping-between-C-and-Go.md
++++ b/doc/Type-Mapping-between-C-and-Go.md
+@@ -27,6 +27,12 @@ Type Mapping between C and Go
+ | func ptr (in parameter) | func | LLGo knows `func ptr` in C function parameters is `func ptr` not `closure` |
+ | func ptr (in struct) | c.Pointer | C `func ptr` not Go `func()` |
+ | struct | struct | |
++| union | named struct with `//llgo:union` | members overlap at offset zero |
++
++On Wasm Memory32, a pointer or `uintptr` member of a union occupies a
++four-byte C slot, even when ordinary Go storage uses eight bytes. Pass the
++union by value or pass a pointer to the union and select the member in the
++callee. A standalone Go pointer to the member does not carry its slot width.
+ 
+ ## Reflection of native callback slices
+ 
+diff --git a/internal/cabi/arch.go b/internal/cabi/arch.go
+index 211f932..21d704a 100644
+--- a/internal/cabi/arch.go
++++ b/internal/cabi/arch.go
+@@ -368,7 +368,7 @@ type TypeInfoArm struct {
+ }
+ 
+ func (p *TypeInfoArm) SupportByVal() bool {
+-	return false
++	return true
+ }
+ 
+ func (p *TypeInfoArm) SkipEmptyParams() bool {
+@@ -418,6 +418,7 @@ func (p *TypeInfoArm) GetTypeInfo(ctx llvm.Context, ftyp llvm.Type, typ llvm.Typ
+ 			if info.Size > 64 {
+ 				info.Kind = AttrPointer
+ 				info.Type1 = llvm.PointerType(typ, 0)
++				info.ByValAlign = max(4, info.Align)
+ 			} else {
+ 				if types == nil {
+ 					types = elementTypes(p.td, typ)
+diff --git a/internal/cabi/cabi.go b/internal/cabi/cabi.go
+index 7936902..7113bb0 100644
+--- a/internal/cabi/cabi.go
++++ b/internal/cabi/cabi.go
+@@ -305,6 +305,9 @@ func funcNoUnwind(ctx llvm.Context) llvm.Attribute {
+ 
+ func (p *Transformer) IsWrapType(ctx llvm.Context, ftyp llvm.Type, typ llvm.Type, index int) bool {
+ 	if p.sys != nil {
++		if p.prog != nil && p.prog.ContainsUnionStorage(typ) {
++			return true
++		}
+ 		bret := index == 0
+ 		if p.sys.SkipEmptyParams() && p.isWrapEmptyType(ctx, typ, bret) {
+ 			return true
+@@ -341,6 +344,11 @@ func (p *Transformer) GetTypeInfo(ctx llvm.Context, ftyp llvm.Type, typ llvm.Typ
+ 				return info
+ 			}
+ 		}
++		if p.prog != nil && p.prog.ContainsUnionStorage(typ) {
++			if info := p.unionTypeInfo(ctx, typ, bret); info != nil {
++				return info
++			}
++		}
+ 		return p.sys.GetTypeInfo(ctx, ftyp, typ, index)
+ 	}
+ 	panic("not implment: " + p.arch)
+@@ -354,6 +362,16 @@ func (p *Transformer) Alignof(typ llvm.Type) int {
+ 	return int(p.td.ABITypeAlignment(typ))
+ }
+ 
++func (p *Transformer) coercionSlot(alloc func(llvm.Type) llvm.Value, native, registers llvm.Type) llvm.Value {
++	storage := native
++	if p.Sizeof(registers) > p.Sizeof(native) {
++		storage = registers
++	}
++	slot := alloc(storage)
++	slot.SetAlignment(max(p.Alignof(native), p.Alignof(registers)))
++	return slot
++}
++
+ func (p *Transformer) GetFuncInfo(ctx llvm.Context, typ llvm.Type) (info FuncInfo) {
+ 	return p.getFuncInfo(ctx, typ, nil)
+ }
+@@ -737,7 +755,8 @@ func (p *Transformer) transformFuncBody(m llvm.Module, ctx llvm.Context, info *F
+ 				b.CreateStore(nativeRet, params[0])
+ 				rv = b.CreateRetVoid()
+ 			case AttrWidthType, AttrWidthType2:
+-				if info.Return.Kind == AttrWidthType && p.optimize && !info.Return.hasNativeLayoutConversion() {
++				if info.Return.Kind == AttrWidthType && p.optimize && !info.Return.hasNativeLayoutConversion() &&
++					p.td.TypeStoreSize(nft.ReturnType()) <= p.td.TypeAllocSize(info.Return.Type) {
+ 					if load := ret.IsALoadInst(); !load.IsNil() && !load.IsVolatile() && llvm.NextInstruction(load) == instr {
+ 						iptr := b.CreateBitCast(ret.Operand(0), llvm.PointerType(nft.ReturnType(), 0), "")
+ 						value := b.CreateLoad(nft.ReturnType(), iptr, "")
+@@ -752,7 +771,7 @@ func (p *Transformer) transformFuncBody(m llvm.Module, ctx llvm.Context, info *F
+ 				// the return. The slot never escapes and return paths are disjoint.
+ 				if returnSlot.IsNil() {
+ 					b.SetInsertPointBefore(nfn.EntryBasicBlock().FirstInstruction())
+-					returnSlot = llvm.CreateAlloca(b, info.Return.nativeType())
++					returnSlot = p.coercionSlot(func(typ llvm.Type) llvm.Value { return llvm.CreateAlloca(b, typ) }, info.Return.nativeType(), nft.ReturnType())
+ 					b.SetInsertPointBefore(instr)
+ 				}
+ 				b.CreateStore(nativeRet, returnSlot)
+@@ -811,19 +830,22 @@ func (p *Transformer) transformCallInstr(m llvm.Module, ctx llvm.Context, call l
+ 			// be modified between the load and this call; pass the loaded value.
+ 			param = aggregateToNative(b, ti, param)
+ 			ptr := createAlloca(ti.nativeType())
++			if ti.ByValAlign > ti.Align {
++				ptr.SetAlignment(ti.ByValAlign)
++			}
+ 			b.CreateStore(param, ptr)
+ 			nparams = append(nparams, ptr)
+ 		case AttrWidthType:
+ 			param = aggregateToNative(b, ti, param)
+-			ptr := createAlloca(ti.nativeType())
++			ptr := p.coercionSlot(createAlloca, ti.nativeType(), ti.Type1)
+ 			b.CreateStore(param, ptr)
+ 			iptr := b.CreateBitCast(ptr, llvm.PointerType(ti.Type1, 0), "")
+ 			nparams = append(nparams, b.CreateLoad(ti.Type1, iptr, ""))
+ 		case AttrWidthType2:
+ 			param = aggregateToNative(b, ti, param)
+-			ptr := createAlloca(ti.nativeType())
+-			b.CreateStore(param, ptr)
+ 			typ := ctx.StructType([]llvm.Type{ti.Type1, ti.Type2}, false) // {i8,i64}
++			ptr := p.coercionSlot(createAlloca, ti.nativeType(), typ)
++			b.CreateStore(param, ptr)
+ 			iptr := b.CreateBitCast(ptr, llvm.PointerType(typ, 0), "")
+ 			nparams = append(nparams, b.CreateLoad(ti.Type1, b.CreateStructGEP(typ, iptr, 0, ""), ""))
+ 			nparams = append(nparams, b.CreateLoad(ti.Type2, b.CreateStructGEP(typ, iptr, 1, ""), ""))
+diff --git a/internal/cabi/union.go b/internal/cabi/union.go
+new file mode 100644
+index 0000000..ae1886c
+--- /dev/null
++++ b/internal/cabi/union.go
+@@ -0,0 +1,177 @@
++package cabi
++
++import (
++	"strings"
++
++	"github.com/xgo-dev/llvm"
++)
++
++func (p *Transformer) unionTypeInfo(ctx llvm.Context, typ llvm.Type, result bool) *TypeInfo {
++	size := p.Sizeof(typ)
++	if size == 0 {
++		return nil
++	}
++	info := &TypeInfo{Type: typ, Size: size, Align: p.Alignof(typ), Kind: AttrWidthType}
++	indirect := func() *TypeInfo {
++		info.Kind = AttrPointer
++		info.Type1 = llvm.PointerType(typ, 0)
++		return info
++	}
++	var word int
++	switch target := p.sys.(type) {
++	case *TypeInfoAmd64:
++		return p.sysVUnionInfo(ctx, info, result)
++	case *TypeInfoWasm:
++		base, count := p.homogeneousElements(typ, false)
++		if count != 1 || p.Sizeof(base) != size {
++			return indirect()
++		}
++		info.Type1 = base
++		return info
++	case *TypeInfoRiscv32, *TypeInfoRiscv64:
++		word = p.td.PointerSize()
++		if size == 2*word && info.Align == size {
++			info.Type1 = ctx.IntType(size * 8)
++			return info
++		}
++	case *TypeInfoArm, *TypeInfoArm64, *TypeInfoWindowsArm64:
++		word = p.td.PointerSize()
++		hardFloat := word == 8 || strings.Contains(p.prog.Target().Spec().Triple, "eabihf")
++		if hardFloat {
++			base, count := p.homogeneousElements(typ, true)
++			if count > 0 && count <= 4 && (base == ctx.FloatType() || base == ctx.DoubleType()) && count*p.Sizeof(base) == size {
++				info.Type1 = llvm.ArrayType(base, count)
++				if arm, ok := target.(*TypeInfoArm64); ok && arm.hfaStackAlign && !result {
++					info.StackAlign = max(8, info.Align)
++				}
++				return info
++			}
++		}
++		if word == 4 {
++			if result && size > word || !result && size > 64 {
++				if !result {
++					info.ByValAlign = max(word, info.Align)
++				}
++				return indirect()
++			}
++			if !result {
++				word = max(word, info.Align)
++				info.Type1 = llvm.ArrayType(ctx.IntType(word*8), (size+word-1)/word)
++				return info
++			}
++		}
++	default:
++		return nil
++	}
++	switch {
++	case size > 2*word:
++		return indirect()
++	case size > word:
++		info.Type1 = llvm.ArrayType(ctx.IntType(word*8), 2)
++	case result && p.arch != "riscv32" && p.arch != "riscv64":
++		info.Type1 = ctx.IntType(size * 8)
++	default:
++		info.Type1 = ctx.IntType(word * 8)
++	}
++	return info
++}
++
++func (p *Transformer) homogeneousElements(typ llvm.Type, overlap bool) (llvm.Type, int) {
++	if p.Sizeof(typ) == 0 {
++		return llvm.Type{}, 0
++	}
++	switch typ.TypeKind() {
++	case llvm.ArrayTypeKind:
++		base, count := p.homogeneousElements(typ.ElementType(), overlap)
++		return base, count * typ.ArrayLength()
++	case llvm.StructTypeKind:
++		fields, union := p.prog.UnionMembers(typ)
++		if !union {
++			fields = typ.StructElementTypes()
++		}
++		var base llvm.Type
++		var count int
++		for _, field := range fields {
++			next, n := p.homogeneousElements(field, overlap)
++			if n == 0 {
++				continue
++			}
++			if n < 0 || count != 0 && next != base {
++				return llvm.Type{}, -1
++			}
++			base = next
++			if overlap && union {
++				count = max(count, n)
++			} else {
++				count += n
++			}
++		}
++		return base, count
++	}
++	return typ, 1
++}
++
++func (p *Transformer) sysVUnionInfo(ctx llvm.Context, info *TypeInfo, result bool) *TypeInfo {
++	type eightbyte struct{ integer, double bool }
++	var parts [2]eightbyte
++	var classify func(llvm.Type, int) bool
++	classify = func(typ llvm.Type, offset int) bool {
++		if offset%p.Alignof(typ) != 0 {
++			return false
++		}
++		if p.Sizeof(typ) == 0 {
++			return true
++		}
++		switch typ.TypeKind() {
++		case llvm.StructTypeKind:
++			if members, ok := p.prog.UnionMembers(typ); ok {
++				for _, member := range members {
++					if !classify(member, offset) {
++						return false
++					}
++				}
++			} else {
++				for index, field := range typ.StructElementTypes() {
++					if !classify(field, offset+int(p.td.ElementOffset(typ, index))) {
++						return false
++					}
++				}
++			}
++		case llvm.ArrayTypeKind:
++			elem := typ.ElementType()
++			for i := range typ.ArrayLength() {
++				if !classify(elem, offset+i*p.Sizeof(elem)) {
++					return false
++				}
++			}
++		case llvm.FloatTypeKind:
++		case llvm.DoubleTypeKind:
++			parts[offset/8].double = true
++		default:
++			parts[offset/8].integer = true
++		}
++		return true
++	}
++	if info.Size > 16 || !classify(info.Type, 0) {
++		setSysVMemory(info, !result)
++		return info
++	}
++	register := func(part eightbyte, size int) llvm.Type {
++		switch {
++		case part.integer:
++			return ctx.IntType(size * 8)
++		case size <= 4:
++			return ctx.FloatType()
++		case part.double:
++			return ctx.DoubleType()
++		default:
++			return llvm.VectorType(ctx.FloatType(), 2)
++		}
++	}
++	info.Type1 = register(parts[0], min(info.Size, 8))
++	if info.Size > 8 {
++		info.Kind = AttrWidthType2
++		info.Type2 = register(parts[1], info.Size-8)
++	}
++	return info
++}
+diff --git a/runtime/internal/lib/reflect/type.go b/runtime/internal/lib/reflect/type.go
+index 29e1f54..aed4f0a 100644
+--- a/runtime/internal/lib/reflect/type.go
++++ b/runtime/internal/lib/reflect/type.go
+@@ -1610,6 +1610,9 @@ func MapOf(key, elem Type) Type {
+ // isReflexive reports whether the == operation on the type is reflexive.
+ // That is, x == x for all values x of type t.
+ func isReflexive(t *abi.Type) bool {
++	if t.TFlag&abi.TFlagRegularMemory != 0 {
++		return true
++	}
+ 	switch Kind(t.Kind()) {
+ 	case Bool, Int, Int8, Int16, Int32, Int64, Uint, Uint8, Uint16, Uint32, Uint64, Uintptr, Chan, Pointer, String, UnsafePointer:
+ 		return true
+@@ -1634,6 +1637,9 @@ func isReflexive(t *abi.Type) bool {
+ 
+ // needKeyUpdate reports whether map overwrites require the key to be copied.
+ func needKeyUpdate(t *abi.Type) bool {
++	if t.TFlag&abi.TFlagRegularMemory != 0 {
++		return false
++	}
+ 	switch Kind(t.Kind()) {
+ 	case Bool, Int, Int8, Int16, Int32, Int64, Uint, Uint8, Uint16, Uint32, Uint64, Uintptr, Chan, Pointer, UnsafePointer:
+ 		return false
+diff --git a/runtime/internal/lib/reflect/value.go b/runtime/internal/lib/reflect/value.go
+index 53a796a..210e33e 100644
+--- a/runtime/internal/lib/reflect/value.go
++++ b/runtime/internal/lib/reflect/value.go
+@@ -489,6 +489,9 @@ func (v Value) Equal(u Value) bool {
+ 		}
+ 		return true
+ 	case Struct:
++		if typ := v.typ(); typ.TFlag&abi.TFlagRegularMemory != 0 && v.flag&u.flag&flagIndir != 0 {
++			return typ.Size() == 0 || c.Memcmp(v.ptr, u.ptr, typ.Size()) == 0
++		}
+ 		// u and v have the same type so they have the same fields
+ 		nf := v.NumField()
+ 		for i := 0; i < nf; i++ {
+diff --git a/runtime/internal/runtime/alg.go b/runtime/internal/runtime/alg.go
+index d841bab..345534e 100644
+--- a/runtime/internal/runtime/alg.go
++++ b/runtime/internal/runtime/alg.go
+@@ -315,6 +315,9 @@ func typeHasCheapMismatch(t *_type, p, q unsafe.Pointer) bool {
+ 	case abi.String:
+ 		return len(*(*string)(p)) != len(*(*string)(q))
+ 	case abi.Struct:
++		if t.TFlag&abi.TFlagRegularMemory != 0 {
++			return !memequal(p, q, t.Size_)
++		}
+ 		return structFieldsHaveCheapMismatch((*structtype)(unsafe.Pointer(t)).Fields, p, q)
+ 	case abi.Array:
+ 		x := (*arraytype)(unsafe.Pointer(t))
+diff --git a/ssa/abi/abi.go b/ssa/abi/abi.go
+index f39fe6e..b6421a2 100644
+--- a/ssa/abi/abi.go
++++ b/ssa/abi/abi.go
+@@ -137,6 +137,12 @@ type Builder struct {
+ 	Sizes   types.Sizes
+ 	// NativeFuncAliasABI reports the storage ABI of an alias to an unnamed function.
+ 	NativeFuncAliasABI func(*types.Alias) string
++	Unions             UnionLayout
++}
++
++type UnionLayout interface {
++	IsUnion(types.Type) bool
++	UnionStoragePtrBytes(*types.Struct) (uintptr, bool)
+ }
+ 
+ // New creates a new ABI type Builder.
+diff --git a/ssa/abi/map.go b/ssa/abi/map.go
+index d7c49a5..1343e4c 100644
+--- a/ssa/abi/map.go
++++ b/ssa/abi/map.go
+@@ -139,16 +139,20 @@ func mapIndirectElem(elem types.Type, sizes types.Sizes) bool {
+ }
+ 
+ func MapTypeFlags(t *types.Map, sizes types.Sizes) (flags int) {
++	return mapTypeFlags(t, sizes, nil)
++}
++
++func mapTypeFlags(t *types.Map, sizes types.Sizes, unions UnionLayout) (flags int) {
+ 	if sizes.Sizeof(t.Key()) > MAXKEYSIZE {
+ 		flags |= 1 // indirect key
+ 	}
+ 	if mapIndirectElem(t.Elem(), sizes) {
+ 		flags |= 2 // indirect value
+ 	}
+-	if IsReflexive(t.Key()) {
++	if isReflexiveKey(t.Key(), unions) {
+ 		flags |= 4 // reflexive key
+ 	}
+-	if needkeyupdate(t.Key()) {
++	if needsKeyUpdate(t.Key(), unions) {
+ 		flags |= 8 // need key update
+ 	}
+ 	if hashMightPanic(t.Key()) {
+@@ -377,6 +381,10 @@ func HasPtrData(t types.Type) bool {
+ // IsReflexive reports whether t has a reflexive equality operator.
+ // That is, if x==x for all x of type t.
+ func IsReflexive(t types.Type) bool {
++	return isReflexiveKey(t, nil)
++}
++
++func isReflexiveKey(t types.Type, unions UnionLayout) bool {
+ 	switch t := t.Underlying().(type) {
+ 	case *types.Basic:
+ 		switch t.Kind() {
+@@ -390,10 +398,13 @@ func IsReflexive(t types.Type) bool {
+ 	case *types.Interface:
+ 		return false
+ 	case *types.Array:
+-		return IsReflexive(t.Elem())
++		return isReflexiveKey(t.Elem(), unions)
+ 	case *types.Struct:
++		if unions != nil && unions.IsUnion(t) {
++			return true
++		}
+ 		for i, n := 0, t.NumFields(); i < n; i++ {
+-			if !IsReflexive(t.Field(i).Type()) {
++			if !isReflexiveKey(t.Field(i).Type(), unions) {
+ 				return false
+ 			}
+ 		}
+@@ -450,9 +461,9 @@ func IsReflexive(t types.Type) bool {
+ // }
+ 
+ // $GOROOT/src/cmd/compile/internal/types/type.go
+-// needkeyupdate reports whether map updates with t as a key
++// needsKeyUpdate reports whether map updates with t as a key
+ // need the key to be updated.
+-func needkeyupdate(t types.Type) bool {
++func needsKeyUpdate(t types.Type, unions UnionLayout) bool {
+ 	switch t := t.Underlying().(type) {
+ 	case *types.Basic:
+ 		switch t.Kind() {
+@@ -468,10 +479,13 @@ func needkeyupdate(t types.Type) bool {
+ 	case *types.Pointer, *types.Chan:
+ 		return false
+ 	case *types.Array:
+-		return needkeyupdate(t.Elem())
++		return needsKeyUpdate(t.Elem(), unions)
+ 	case *types.Struct:
++		if unions != nil && unions.IsUnion(t) {
++			return false
++		}
+ 		for i, n := 0, t.NumFields(); i < n; i++ {
+-			if needkeyupdate(t.Field(i).Type()) {
++			if needsKeyUpdate(t.Field(i).Type(), unions) {
+ 				return true
+ 			}
+ 		}
+diff --git a/ssa/abi/type.go b/ssa/abi/type.go
+index 986193e..7d618ae 100644
+--- a/ssa/abi/type.go
++++ b/ssa/abi/type.go
+@@ -22,7 +22,7 @@ func (b *Builder) MapBucket(t *types.Map) types.Type {
+ }
+ 
+ func (b *Builder) MapFlags(t *types.Map) (flags int) {
+-	return MapTypeFlags(t, b.Sizes)
++	return mapTypeFlags(t, b.Sizes, b.Unions)
+ }
+ 
+ func (b *Builder) realStr(t types.Type) string {
+@@ -284,6 +284,9 @@ func (b *Builder) IsRegularMemory(t types.Type) bool {
+ 	case *types.Interface:
+ 		return false
+ 	case *types.Struct:
++		if b.Unions != nil && b.Unions.IsUnion(t) {
++			return true
++		}
+ 		switch n := t.NumFields(); n {
+ 		case 0:
+ 			return true
+@@ -406,6 +409,11 @@ func (b *Builder) PtrBytes(t types.Type) uintptr {
+ 	case *types.Interface:
+ 		return 2 * b.PtrSize
+ 	case *types.Struct:
++		if b.Unions != nil {
++			if prefix, ok := b.Unions.UnionStoragePtrBytes(t); ok {
++				return prefix
++			}
++		}
+ 		var field int = -1
+ 		var bytes uintptr
+ 		n := t.NumFields()
+diff --git a/ssa/abitype.go b/ssa/abitype.go
+index 410de68..8cc63c6 100644
+--- a/ssa/abitype.go
++++ b/ssa/abitype.go
+@@ -149,10 +149,15 @@ func (b Builder) abiCommonFieldsFor(t, closure types.Type, name string, hasUncom
+ 	case "":
+ 		equal = prog.Nil(prog.Type(equalFunc, GoDecl))
+ 	case "structequal", "arrayequal":
+-		if prog.target.effectiveGOARCH() == "wasm" && ab.IsRegularMemory(t) {
++		if prog.IsUnion(t) || prog.target.effectiveGOARCH() == "wasm" && ab.IsRegularMemory(t) {
+ 			// Regular-memory values have no padding or special equality rules.
+ 			// A fixed-size helper avoids retaining field metadata for comparison.
+-			equal = b.Pkg.regularMemoryEqual(uint64(ab.Size(t)))
++			size := uint64(ab.Size(t))
++			if prog.IsUnion(t) && uint64(ab.Align(t)) < min(size, 8) {
++				equal = b.Pkg.bytewiseMemoryEqual(size)
++			} else {
++				equal = b.Pkg.regularMemoryEqual(size)
++			}
+ 			b.Pkg.recordAbiTypeFakeUse(global, equal.impl)
+ 			typ := prog.Type(equal.raw.Type, GoDecl)
+ 			equal = checkExpr(equal, typ.raw.Type, b)
+@@ -198,6 +203,10 @@ func (p Package) regularMemoryEqual(size uint64) Expr {
+ 		return p.rtFunc(RuntimeSymbol("memequal"+strconv.FormatUint(size*8, 10),
+ 			"memequal0", "memequal8", "memequal16", "memequal32", "memequal64", "memequal128"))
+ 	}
++	return p.bytewiseMemoryEqual(size)
++}
++
++func (p Package) bytewiseMemoryEqual(size uint64) Expr {
+ 	name := "_llgo_memequal." + strconv.FormatUint(size, 10)
+ 	fn := p.FuncOf(name)
+ 	if fn == nil {
+diff --git a/ssa/datastruct.go b/ssa/datastruct.go
+index b40002d..0d96f17 100644
+--- a/ssa/datastruct.go
++++ b/ssa/datastruct.go
+@@ -51,6 +51,9 @@ func (b Builder) FieldAddr(x Expr, idx int) Expr {
+ 	tstruc := prog.Elem(x.Type)
+ 	telem := prog.Field(tstruc, idx)
+ 	pt := prog.Pointer(telem)
++	if tstruc.kind == vkUnion {
++		return Expr{x.impl, pt}
++	}
+ 	return Expr{llvm.CreateStructGEP(b.impl, prog.storageType(tstruc), x.impl, idx), pt}
+ }
+ 
+@@ -66,8 +69,15 @@ func (b Builder) getField(x Expr, idx int) Expr {
+ 		return b.getField(Expr{b.simdToStorage(x.impl, x.Type), storage}, idx)
+ 	}
+ 	tfld := b.Prog.Field(x.Type, idx)
++	if x.kind == vkUnion {
++		ptr := b.unionSnapshot(x)
++		return b.Load(Expr{ptr, b.Prog.Pointer(tfld)})
++	}
+ 	fld := llvm.CreateExtractValue(b.impl, x.impl, idx)
+ 	fld = b.unwrapStructField(x.Type, idx, fld)
++	if b.Prog.unionViews.logical[x.Type] != nil || x.kind == vkStruct && b.Prog.hasUnionRecordLayout(x.Type) {
++		tfld = b.Prog.withoutNativeStorage(tfld)
++	}
+ 	return Expr{fld, tfld}
+ }
+ 
+diff --git a/ssa/di.go b/ssa/di.go
+index ac9cc5c..b6fa52d 100644
+--- a/ssa/di.go
++++ b/ssa/di.go
+@@ -251,6 +251,9 @@ func (b diBuilder) createType(name string, ty Type, pos token.Position) DIType {
+ 	case *types.Pointer:
+ 		return b.createPointerType(name, b.prog.rawType(t.Elem()), pos)
+ 	case *types.Named:
++		if ty.kind == vkUnion {
++			return b.createStructType(name, ty, b.typeDeclarationPosition(t, pos))
++		}
+ 		return b.createTypedefType(name, ty, b.typeDeclarationPosition(t, pos))
+ 	case *types.Interface:
+ 		ty := b.prog.rtType("Iface")
+@@ -738,7 +741,7 @@ func (b diBuilder) doCreateStructType(name string, ty Type, pos token.Position,
+ }
+ 
+ func (b diBuilder) createStructType(name string, ty Type, pos token.Position) (ret DIType) {
+-	structType := ty.RawType().(*types.Struct)
++	structType := ty.RawType().Underlying().(*types.Struct)
+ 	return b.doCreateStructType(name, ty, pos, func(ditStruct DIType) []llvm.Metadata {
+ 		fields := make([]llvm.Metadata, structType.NumFields())
+ 		for i := 0; i < structType.NumFields(); i++ {
+diff --git a/ssa/expr.go b/ssa/expr.go
+index 5efa41a..065a8b2 100644
+--- a/ssa/expr.go
++++ b/ssa/expr.go
+@@ -175,7 +175,7 @@ func pyVarExpr(mod Expr, name string) Expr {
+ 
+ // Zero returns a zero constant expression.
+ func (p Program) Zero(t Type) Expr {
+-	if t.kind == vkSIMD {
++	if t.kind == vkSIMD || t.kind == vkUnion || t.kind == vkStruct && (p.unionViews.logical[t] != nil || p.hasUnionRecordLayout(t)) {
+ 		return Expr{llvm.ConstNull(t.ll), t}
+ 	}
+ 	var ret llvm.Value
+@@ -821,7 +821,7 @@ func (b Builder) BinOpEx(op token.Token, x, y Expr, heap bool) Expr {
+ 			}
+ 		case vkArray:
+ 			return b.arrayBinOp(op, x, y, Nil, Nil)
+-		case vkStruct:
++		case vkStruct, vkUnion:
+ 			return b.StructBinOp(op, x, y, Nil, Nil)
+ 		case vkSlice:
+ 			dx := b.getField(x, 0).impl
+@@ -875,7 +875,14 @@ func CanInlineStructEqual(t *types.Struct, size uint64, pointerSize int) bool {
+ // the established ordering and panic behavior; source addresses are used only
+ // for regular-memory structs.
+ func (b Builder) StructBinOp(op token.Token, x, y, xaddr, yaddr Expr) Expr {
+-	if x.kind != vkStruct || y.kind != vkStruct {
++	if x.kind == vkUnion && y.kind == vkStruct {
++		y = b.ChangeType(x.Type, y)
++		yaddr = Nil
++	} else if x.kind == vkStruct && y.kind == vkUnion {
++		x = b.ChangeType(y.Type, x)
++		xaddr = Nil
++	}
++	if x.kind != vkStruct && x.kind != vkUnion || x.kind != y.kind {
+ 		panic("StructBinOp requires struct operands")
+ 	}
+ 	if op != token.EQL && op != token.NEQ {
+@@ -886,7 +893,7 @@ func (b Builder) StructBinOp(op token.Token, x, y, xaddr, yaddr Expr) Expr {
+ 	typ := x.raw.Type.Underlying().(*types.Struct)
+ 	size := uint64(prog.abi.Size(typ))
+ 	regular := prog.abi.IsRegularMemory(typ)
+-	if !regular || CanInlineStructEqual(typ, size, prog.GoWordSize()) {
++	if x.kind != vkUnion && (!regular || CanInlineStructEqual(typ, size, prog.GoWordSize())) {
+ 		ret := prog.BoolVal(true)
+ 		for i, n := 0, typ.NumFields(); i < n; i++ {
+ 			if typ.Field(i).Name() == "_" {
+@@ -1166,7 +1173,12 @@ func (b Builder) ChangeType(t Type, x Expr) (ret Expr) {
+ 			part = b.fitLLVMValue(value.impl, targetElem, t.ll.ElementType())
+ 			ret.impl = b.impl.CreateInsertValue(ret.impl, part, i, "")
+ 		}
+-	} else if t.kind == vkStruct {
++	} else if t.kind == vkUnion && x.kind == vkUnion {
++		ret.impl = x.impl
++		if t.ll != x.ll {
++			ret.impl = llvm.CreateLoad(b.impl, t.ll, b.unionSnapshot(x))
++		}
++	} else if t.kind == vkStruct || t.kind == vkUnion {
+ 		xt := types.Unalias(x.RawType()).Underlying().(*types.Struct)
+ 		fields := make([]llvm.Value, xt.NumFields())
+ 		for i := 0; i < xt.NumFields(); i++ {
+diff --git a/ssa/gcroot.go b/ssa/gcroot.go
+index d9f5477..e207f8d 100644
+--- a/ssa/gcroot.go
++++ b/ssa/gcroot.go
+@@ -262,6 +262,8 @@ func (p Function) endGCRoots(b Builder) {
+ // GCRootCount reports how many heap pointers typ contributes to a root frame.
+ func (p Program) GCRootCount(typ Type) int {
+ 	switch typ.kind {
++	case vkUnion:
++		return len(p.unionRoots(typ))
+ 	case vkPtr, vkString, vkSlice, vkMap, vkEface, vkIface, vkClosure, vkChan:
+ 		return 1
+ 	case vkStruct:
+@@ -295,6 +297,16 @@ func (b Builder) GCRootPointers(value Expr) []Expr {
+ 
+ func (b Builder) appendGCRootPointers(roots *[]Expr, value Expr) {
+ 	switch value.Type.kind {
++	case vkUnion:
++		offsets := b.Prog.unionRoots(value.Type)
++		if len(offsets) != 0 {
++			slot := b.unionSnapshot(value)
++			for _, offset := range offsets {
++				addr := llvm.CreateInBoundsGEP(b.impl, b.Prog.tyInt8(), slot, []llvm.Value{llvm.ConstInt(b.Prog.tyInt(), offset, false)})
++				ptr := b.Prog.VoidPtr()
++				*roots = append(*roots, Expr{llvm.CreateLoad(b.impl, ptr.ll, addr), ptr})
++			}
++		}
+ 	case vkPtr, vkMap, vkChan:
+ 		*roots = append(*roots, b.Convert(b.Prog.VoidPtr(), value))
+ 	case vkString:
+diff --git a/ssa/gcroot_stack.go b/ssa/gcroot_stack.go
+index 839f149..27a368b 100644
+--- a/ssa/gcroot_stack.go
++++ b/ssa/gcroot_stack.go
+@@ -78,7 +78,7 @@ func (p Function) initializeStackRoots(b Builder, roots []Expr) {
+ 			move.Insert(object.address)
+ 		}
+ 		b.zeroinit(Expr{object.address, p.Prog.VoidPtr()}, p.Prog.IntVal(p.Prog.SizeOf(object.typ), p.Prog.Uintptr()))
+-		p.stackRootOffsets(object.typ, 0, func(offset uint64) {
++		p.Prog.stackRootOffsets(object.typ, 0, func(offset uint64) {
+ 			address := object.address
+ 			if offset != 0 {
+ 				address = llvm.CreateInBoundsGEP(b.impl, p.Prog.ctx.Int8Type(), address, []llvm.Value{llvm.ConstInt(p.Prog.ctx.Int64Type(), offset, false)})
+@@ -91,12 +91,16 @@ func (p Function) initializeStackRoots(b Builder, roots []Expr) {
+ 
+ // Offsets use backend storage layouts, including native C fields, logical
+ // 64-bit Go words in Wasm32, interface data and closure environment words.
+-func (p Function) stackRootOffsets(typ Type, offset uint64, emit func(uint64)) {
++func (p Program) stackRootOffsets(typ Type, offset uint64, emit func(uint64)) {
+ 	switch typ.kind {
+ 	case vkPtr, vkMap, vkChan, vkString, vkSlice:
+ 		emit(offset)
+ 	case vkEface, vkIface, vkClosure:
+-		emit(offset + p.Prog.td.ElementOffset(p.Prog.storageType(typ), 1))
++		emit(offset + p.td.ElementOffset(p.storageType(typ), 1))
++	case vkUnion:
++		for _, root := range p.unionRoots(typ) {
++			emit(offset + root)
++		}
+ 	case vkStruct, vkTuple:
+ 		count := 0
+ 		switch raw := typ.raw.Type.Underlying().(type) {
+@@ -106,16 +110,16 @@ func (p Function) stackRootOffsets(typ Type, offset uint64, emit func(uint64)) {
+ 			count = raw.Len()
+ 		}
+ 		for i := 0; i < count; i++ {
+-			p.stackRootOffsets(p.Prog.Field(typ, i), offset+p.Prog.OffsetOf(typ, i), emit)
++			p.stackRootOffsets(p.Field(typ, i), offset+p.OffsetOf(typ, i), emit)
+ 		}
+ 	case vkArray:
+ 		raw := typ.raw.Type.Underlying().(*types.Array)
+-		elem := p.Prog.Index(typ)
+-		if p.Prog.GCRootCount(elem) == 0 {
++		elem := p.Index(typ)
++		if p.GCRootCount(elem) == 0 {
+ 			return
+ 		}
+ 		for i := int64(0); i < raw.Len(); i++ {
+-			p.stackRootOffsets(elem, offset+uint64(i)*p.Prog.SizeOf(elem), emit)
++			p.stackRootOffsets(elem, offset+uint64(i)*p.SizeOf(elem), emit)
+ 		}
+ 	}
+ }
+diff --git a/ssa/gcroot_stack_test.go b/ssa/gcroot_stack_test.go
+index 43150e7..1a3995e 100644
+--- a/ssa/gcroot_stack_test.go
++++ b/ssa/gcroot_stack_test.go
+@@ -43,7 +43,7 @@ func TestTypedStackRootStorageLayouts(t *testing.T) {
+ 			b := fn.MakeBody(1)
+ 			typ := p.Struct(p.Uintptr(), p.VoidPtr(), p.Type(types.NewSlice(types.Typ[types.Int]), GoDecl), p.Type(types.NewInterfaceType(nil, nil).Complete(), GoDecl))
+ 			var offsets []uint64
+-			fn.stackRootOffsets(typ, 0, func(offset uint64) { offsets = append(offsets, offset) })
++			fn.Prog.stackRootOffsets(typ, 0, func(offset uint64) { offsets = append(offsets, offset) })
+ 			if want := []uint64{tc.word, 2 * tc.word, 6 * tc.word}; !reflect.DeepEqual(offsets, want) {
+ 				t.Fatalf("offsets=%v want %v", offsets, want)
+ 			}
+diff --git a/ssa/memory.go b/ssa/memory.go
+index 703c54a..2410bfa 100644
+--- a/ssa/memory.go
++++ b/ssa/memory.go
+@@ -63,6 +63,14 @@ func (b Builder) Aggregate(t Type, flds ...Expr) Expr {
+ 
+ // aggregateValue yields the value of the aggregate X with the fields
+ func (b Builder) aggregateValue(t Type, flds ...llvm.Value) Expr {
++	if t.kind == vkUnion {
++		slot := b.unionSnapshot(b.Prog.Zero(t))
++		for index, field := range flds {
++			member := b.Prog.Field(t, index)
++			b.impl.CreateStore(b.toStorageValue(member, field), slot)
++		}
++		return Expr{llvm.CreateLoad(b.impl, t.ll, slot), t}
++	}
+ 	if t.kind == vkSIMD {
+ 		stored := b.aggregateValue(b.Prog.rawType(t.RawType().Underlying()), flds...)
+ 		return Expr{b.simdFromStorage(stored.impl, t), t}
+diff --git a/ssa/native_wasm_layout.go b/ssa/native_wasm_layout.go
+index 7de3f6a..d71fb04 100644
+--- a/ssa/native_wasm_layout.go
++++ b/ssa/native_wasm_layout.go
+@@ -2,34 +2,42 @@ package ssa
+ 
+ import "go/types"
+ 
+-// wasmNativeLayout keeps unsafe/reflect sizes consistent with the explicit C
+-// storage view on Memory32. Compute from source metadata: the checker can query
++// specialAggregateLayout keeps unsafe/reflect sizes consistent with unions and
++// explicit C storage on Memory32. Compute from source metadata: the checker can query
+ // an incomplete named type before it is safe to materialize its LLVM type.
+-func (p *goProgram) wasmNativeLayout(t types.Type) (sourceLayout, bool) {
++func (p *goProgram) specialAggregateLayout(t types.Type) (sourceLayout, bool) {
+ 	prog := Program(p)
+-	if !prog.usesWideGoStorage() || !prog.packageSyntax.hasNativeTypeMetadata.Load() {
++	wasmNative := prog.usesWideGoStorage() && prog.packageSyntax.hasNativeTypeMetadata.Load()
++	if !wasmNative && !prog.packageSyntax.hasUnions.Load() {
+ 		return sourceLayout{}, false
+ 	}
+ 	switch u := t.Underlying().(type) {
+ 	case *types.Array:
+ 		// An array's own directive selects C slots. An ordinary Go array of
+ 		// native callbacks must retain the callbacks' Go storage width.
+-		if _, named := types.Unalias(t).(*types.Named); named && prog.hasLegacyNativeTypeLayout(t) {
++		if _, named := types.Unalias(t).(*types.Named); wasmNative && named && prog.hasLegacyNativeTypeLayout(t) {
+ 			return arraySourceLayout(p.wasmNativeFieldLayout(u.Elem()), u.Len()), true
+ 		}
+-		if elem, ok := p.wasmNativeLayout(u.Elem()); ok {
++		if elem, ok := p.specialAggregateLayout(u.Elem()); ok {
+ 			return arraySourceLayout(elem, u.Len()), true
+ 		}
+ 	case *types.Struct:
+-		native := prog.hasLegacyNativeTypeLayout(t)
+-		if !native && u.NumFields() > 0 {
++		if prog.IsUnion(t) {
++			return p.unionLayout(u), true
++		}
++		if prog.unionRecord(u.NumFields(), u.Field) {
++			layout, _ := p.unionRecordLayout(u.NumFields(), u.Field)
++			return layout, true
++		}
++		native := wasmNative && prog.hasLegacyNativeTypeLayout(t)
++		if wasmNative && !native && u.NumFields() > 0 {
+ 			native = prog.nativeFields([]*types.Var{u.Field(0)})
+ 		}
+ 		if native {
+ 			layout, _ := p.wasmNativeFieldsLayout(u.NumFields(), u.Field)
+ 			return layout, true
+ 		}
+-		layout, _, ok := p.wasmGoFieldsLayout(u.NumFields(), u.Field)
++		layout, _, ok := p.specialFieldsLayout(u.NumFields(), u.Field)
+ 		return layout, ok
+ 	}
+ 	return sourceLayout{}, false
+@@ -44,7 +52,7 @@ func (p *goProgram) wasmNativeFieldsLayout(n int, field func(int) *types.Var) (s
+ // Query a subtree once and retain the size/alignment pair. Do not memoize
+ // across checker calls, since a named type can still be incomplete.
+ func (p *goProgram) wasmGoFieldLayout(t types.Type) sourceLayout {
+-	if layout, ok := p.wasmNativeLayout(t); ok {
++	if layout, ok := p.specialAggregateLayout(t); ok {
+ 		return layout
+ 	}
+ 	return sourceLayout{p.goSizeof(t), p.goAlignof(t)}
+@@ -67,11 +75,21 @@ func (p *goProgram) wasmNativeFieldLayout(t types.Type) sourceLayout {
+ 	return p.wasmGoFieldLayout(t)
+ }
+ 
+-// wasmGoFieldsLayout handles ordinary Go records containing native storage.
++// specialFieldsLayout handles ordinary Go records containing native storage.
+ // Retain the first native subtree's query result while laying out its siblings.
+-func (p *goProgram) wasmGoFieldsLayout(n int, field func(int) *types.Var) (sourceLayout, []int64, bool) {
++func (p *goProgram) specialFieldsLayout(n int, field func(int) *types.Var) (sourceLayout, []int64, bool) {
+ 	for i := 0; i < n; i++ {
+-		if known, ok := p.wasmNativeLayout(field(i).Type()); ok {
++		if known, ok := p.specialAggregateLayout(field(i).Type()); ok {
++			if p.packageSyntax.hasUnions.Load() {
++				for j := 0; j < n; j++ {
++					if isHostLayoutMarker(field(j).Type()) {
++						layout, offsets := aggregateSourceLayout(n, func(k int) sourceLayout {
++							return p.hostFieldLayout(field(k).Type(), false)
++						}, true)
++						return layout, offsets, true
++					}
++				}
++			}
+ 			layout, offsets := aggregateSourceLayout(n, func(j int) sourceLayout {
+ 				if j == i {
+ 					return known
+diff --git a/ssa/package.go b/ssa/package.go
+index 54fbb8d..0a11f6f 100644
+--- a/ssa/package.go
++++ b/ssa/package.go
+@@ -145,6 +145,9 @@ type aProgram struct {
+ 	// LLVM type is not a safe identity for this metadata.
+ 	structLayouts    typeutil.Map
+ 	hasStructLayouts bool
++	unions           map[llvm.Type][]llvm.Type
++	unionRootOffsets map[llvm.Type][]uint64
++	unionViews       unionStorageViews
+ 	// Canonical types and their native slot-width views map to the same view.
+ 	nativeStorage map[Type]Type
+ 	goWordSize    int
+@@ -378,6 +381,7 @@ func NewProgram(target *Target) Program {
+ 	prog.is32Bits = prog.GoWordSize() == 4
+ 	prog.abi.Init(uintptr(prog.GoWordSize()), (*goProgram)(unsafe.Pointer(prog)))
+ 	prog.abi.NativeFuncAliasABI = prog.nativeFuncAliasABI
++	prog.abi.Unions = prog
+ 	return prog
+ }
+ 
+diff --git a/ssa/package_syntax.go b/ssa/package_syntax.go
+index 9ffd846..d8542aa 100644
+--- a/ssa/package_syntax.go
++++ b/ssa/package_syntax.go
+@@ -30,6 +30,9 @@ import (
+ type packageSyntaxData struct {
+ 	mu                    sync.RWMutex
+ 	hasNativeTypeMetadata atomic.Bool
++	hasUnions             atomic.Bool
++	unionDecls            map[unionPosition]string
++	unionFields           map[unionPosition]bool
+ 	linknames             map[string]string
+ 	wasmImports           map[string]wasmImport
+ 	exports               map[string]string
+diff --git a/ssa/storage.go b/ssa/storage.go
+index c31f4df..105ebcf 100644
+--- a/ssa/storage.go
++++ b/ssa/storage.go
+@@ -161,6 +161,23 @@ func (b Builder) fitLLVMValue(value llvm.Value, source Type, target llvm.Type) l
+ 	if value.Type() == target {
+ 		return value
+ 	}
++	if source.kind == vkBool {
++		if target.IntTypeWidth() == 1 {
++			return llvm.CreateTrunc(b.impl, value, target)
++		}
++		return llvm.CreateZExt(b.impl, value, target)
++	}
++	if source.kind == vkStruct {
++		logical := b.Prog.withoutNativeStorage(source)
++		if view := b.Prog.unionViews.members[logical]; view != nil && view != logical {
++			if value.Type() == view.ll && target == logical.ll {
++				return b.fitUnionRecord(value, view, logical)
++			}
++			if value.Type() == logical.ll && target == view.ll {
++				return b.fitUnionRecord(value, logical, view)
++			}
++		}
++	}
+ 	if source.kind == vkArray && value.Type().TypeKind() == llvm.ArrayTypeKind && target.TypeKind() == llvm.ArrayTypeKind && value.Type().ArrayLength() == target.ArrayLength() {
+ 		elem := b.Prog.Index(source)
+ 		result := llvm.Undef(target)
+@@ -238,6 +255,9 @@ func (b Builder) fitLLVMResult(value llvm.Value, logical Type) llvm.Value {
+ }
+ 
+ func (p Program) withoutNativeStorage(t Type) Type {
++	if logical := p.unionViews.logical[t]; logical != nil {
++		return logical
++	}
+ 	if p.isNativeStorage(t) {
+ 		return p.rawType(t.raw.Type)
+ 	}
+@@ -246,6 +266,12 @@ func (p Program) withoutNativeStorage(t Type) Type {
+ 
+ func (p Program) childStorageType(parent Type, child types.Type) Type {
+ 	t := p.rawType(child)
++	if parent.kind == vkUnion || p.unionViews.logical[parent] != nil {
++		return p.unionMemberType(t)
++	}
++	if parent.kind == vkStruct && p.hasUnionRecordLayout(parent) {
++		return p.unionMemberType(t)
++	}
+ 	if !p.usesWideGoStorage() {
+ 		return t
+ 	}
+diff --git a/ssa/type.go b/ssa/type.go
+index 5500e30..9ee63c4 100644
+--- a/ssa/type.go
++++ b/ssa/type.go
+@@ -59,6 +59,7 @@ const (
+ 	vkEface
+ 	vkIface
+ 	vkStruct
++	vkUnion
+ 	vkSIMD
+ 	vkChan
+ )
+@@ -93,7 +94,7 @@ type goProgram aProgram
+ // Alignof must implement the alignment guarantees required by the spec.
+ // The result must be >= 1.
+ func (p *goProgram) Alignof(T types.Type) int64 {
+-	if layout, ok := p.wasmNativeLayout(T); ok {
++	if layout, ok := p.specialAggregateLayout(T); ok {
+ 		return layout.align
+ 	}
+ 	return p.goAlignof(T)
+@@ -114,13 +115,21 @@ func (p *goProgram) goAlignof(T types.Type) int64 {
+ // A negative entry in the result indicates that the struct is too large.
+ func (p *goProgram) Offsetsof(fields []*types.Var) (ret []int64) {
+ 	prog := Program(p)
++	if len(fields) != 0 && prog.unionField(fields[0]) {
++		return make([]int64, len(fields))
++	}
++	field := func(i int) *types.Var { return fields[i] }
++	if prog.unionRecord(len(fields), field) {
++		_, offsets := p.unionRecordLayout(len(fields), field)
++		return offsets
++	}
+ 	native := prog.nativeFields(fields)
+-	if prog.usesWideGoStorage() {
+-		if native {
+-			_, offsets := p.wasmNativeFieldsLayout(len(fields), func(i int) *types.Var { return fields[i] })
+-			return offsets
+-		}
+-		if _, offsets, ok := p.wasmGoFieldsLayout(len(fields), func(i int) *types.Var { return fields[i] }); ok {
++	if prog.usesWideGoStorage() && native {
++		_, offsets := p.wasmNativeFieldsLayout(len(fields), field)
++		return offsets
++	}
++	if prog.usesWideGoStorage() || p.packageSyntax.hasUnions.Load() {
++		if _, offsets, ok := p.specialFieldsLayout(len(fields), field); ok {
+ 			return offsets
+ 		}
+ 	}
+@@ -152,7 +161,7 @@ func (p *goProgram) Offsetsof(fields []*types.Var) (ret []int64) {
+ // Sizeof must implement the size guarantees required by the spec.
+ // A negative result indicates that T is too large.
+ func (p *goProgram) Sizeof(T types.Type) int64 {
+-	if layout, ok := p.wasmNativeLayout(T); ok {
++	if layout, ok := p.specialAggregateLayout(T); ok {
+ 		return layout.size
+ 	}
+ 	return p.goSizeof(T)
+@@ -264,6 +273,9 @@ func (p Program) AlignOf(typ Type) uint64 {
+ 
+ // OffsetOf returns the offset of a field in a struct.
+ func (p Program) OffsetOf(typ Type, i int) uint64 {
++	if typ.kind == vkUnion {
++		return 0
++	}
+ 	return p.td.ElementOffset(p.storageType(typ), i)
+ }
+ 
+@@ -295,6 +307,9 @@ func (p Program) Slice(typ Type) Type {
+ 
+ func (p Program) Pointer(typ Type) Type {
+ 	ret := p.rawType(types.NewPointer(typ.raw.Type))
++	if p.unionViews.logical[typ] != nil {
++		return p.unionMemberPointer(ret)
++	}
+ 	if p.isNativeStorage(typ) {
+ 		return p.withNativeStorage(ret)
+ 	}
+@@ -309,7 +324,7 @@ func (p Program) Elem(typ Type) Type {
+ }
+ 
+ func (p Program) Index(typ Type) Type {
+-	if typ.kind == vkPtr && p.usesWideGoStorage() {
++	if typ.kind == vkPtr && (p.usesWideGoStorage() || p.unionViews.logical[typ] != nil) {
+ 		typ = p.Elem(typ)
+ 	}
+ 	return p.childStorageType(typ, indexType(typ.raw.Type))
+@@ -551,6 +566,11 @@ func (p Program) toLLVMNamedStruct(name string, raw *types.Named, st *types.Stru
+ 	typ := &aType{t, rawType{raw}, kind}
+ 	p.named[name] = typ
+ 	p.typs.Set(raw, typ)
++	if p.IsUnion(raw) {
++		typ.kind = vkUnion
++		p.setUnionBody(t, st)
++		return typ
++	}
+ 	fields, layout := p.toLLVMStructBody(st, p.hasLegacyNativeTypeLayout(raw))
+ 	t.StructSetBody(fields, false)
+ 	p.setStructLayout(raw, layout)
+diff --git a/ssa/type_layout.go b/ssa/type_layout.go
+index 8d7b8f3..76938ef 100644
+--- a/ssa/type_layout.go
++++ b/ssa/type_layout.go
+@@ -24,11 +24,12 @@ import (
+ )
+ 
+ type structLayout struct {
+-	wrapped []bool
++	wrapped     []bool
++	unionRecord bool
+ }
+ 
+ func (p Program) hasNativeStructLayout(raw *types.Named) bool {
+-	return hasHostLayout(raw) || p.hasLegacyNativeTypeLayout(raw)
++	return hasHostLayout(raw) || p.hasLegacyNativeTypeLayout(raw) || p.IsUnion(raw)
+ }
+ 
+ // Legacy C type directives also select native storage views for surrounding
+@@ -56,7 +57,7 @@ func (p Program) setStructLayout(typ types.Type, layout *structLayout) {
+ }
+ 
+ func (p Program) structLayout(typ Type) (structLayout, bool) {
+-	if !p.hasStructLayouts {
++	if !p.hasStructLayouts || p.unionViews.logical[typ] != nil {
+ 		return structLayout{}, false
+ 	}
+ 	layout := p.structLayouts.At(typ.raw.Type)
+@@ -66,11 +67,22 @@ func (p Program) structLayout(typ Type) (structLayout, bool) {
+ 	return layout.(structLayout), true
+ }
+ 
++func (p Program) hasUnionRecordLayout(typ Type) bool {
++	if len(p.unions) == 0 {
++		return false
++	}
++	layout, ok := p.structLayout(typ)
++	return ok && layout.unionRecord
++}
++
+ // toLLVMStructBody preserves the native target layout for legacy C types.
+ // HostLayout selects field alignment without narrowing ordinary Go storage or
+ // removing zero-sized tail protection. When the desired layout differs from
+ // LLVM's natural layout, wrap only affected fields and preserve Go field indices.
+ func (p Program) toLLVMStructBody(raw *types.Struct, native bool) ([]llvm.Type, *structLayout) {
++	if p.unionRecord(raw.NumFields(), raw.Field) {
++		return p.unionFields(raw), &structLayout{unionRecord: true}
++	}
+ 	host := hasHostLayout(raw)
+ 	fields := p.toLLVMFields(raw, native)
+ 	goarch := p.target.effectiveGOARCH()
+@@ -79,7 +91,7 @@ func (p Program) toLLVMStructBody(raw *types.Struct, native bool) ([]llvm.Type,
+ 	}
+ 	// Only presence is needed here. Computing the source layout would query
+ 	// sizes before the standalone SSA API's fallback below is initialized.
+-	if !host && goarch != "386" && !(goarch == "wasm" && p.target.WasmProfile != "") && !p.containsVectorStorage(raw) && !(containsHostLayout(raw) && !p.hostUsesNativeGoLayout()) {
++	if !host && goarch != "386" && !(goarch == "wasm" && p.target.WasmProfile != "") && !p.containsVectorStorage(raw) && !(containsHostLayout(raw) && !p.hostUsesNativeGoLayout()) && !p.ContainsUnion(raw) {
+ 		return fields, nil
+ 	}
+ 
+diff --git a/ssa/union.go b/ssa/union.go
+new file mode 100644
+index 0000000..dbeb35e
+--- /dev/null
++++ b/ssa/union.go
+@@ -0,0 +1,306 @@
++package ssa
++
++import (
++	"fmt"
++	"go/token"
++	"go/types"
++	"slices"
++
++	"github.com/xgo-dev/llvm"
++)
++
++type unionPosition struct {
++	path string
++	pos  token.Pos
++}
++
++func (p Program) SetUnionDecl(pkg *types.Package, name string, pos, firstField token.Pos) {
++	syntax := p.packageSyntax
++	syntax.mu.Lock()
++	defer syntax.mu.Unlock()
++	if syntax.unionDecls == nil {
++		syntax.unionDecls = make(map[unionPosition]string)
++		syntax.unionFields = make(map[unionPosition]bool)
++	}
++	syntax.unionDecls[unionPosition{pkg.Path(), pos}] = name
++	if firstField.IsValid() {
++		syntax.unionFields[unionPosition{pkg.Path(), firstField}] = true
++	}
++	syntax.hasUnions.Store(true)
++}
++
++func (p Program) unionField(field *types.Var) bool {
++	if !p.packageSyntax.hasUnions.Load() || field.Pkg() == nil {
++		return false
++	}
++	syntax := p.packageSyntax
++	syntax.mu.RLock()
++	defer syntax.mu.RUnlock()
++	return syntax.unionFields[unionPosition{field.Pkg().Path(), field.Pos()}]
++}
++
++func (p Program) IsUnion(typ types.Type) bool {
++	if !p.packageSyntax.hasUnions.Load() {
++		return false
++	}
++	body, ok := typ.Underlying().(*types.Struct)
++	if !ok {
++		return false
++	}
++	if body.NumFields() != 0 {
++		return p.unionField(body.Field(0))
++	}
++	if named, ok := types.Unalias(typ).(*types.Named); ok && named.Obj().Pkg() != nil {
++		obj := named.Obj()
++		p.packageSyntax.mu.RLock()
++		defer p.packageSyntax.mu.RUnlock()
++		return p.packageSyntax.unionDecls[unionPosition{obj.Pkg().Path(), obj.Pos()}] == obj.Name()
++	}
++	return false
++}
++
++func (p Program) ValidateUnions(pkg *types.Package, fset *token.FileSet) error {
++	if !p.packageSyntax.hasUnions.Load() {
++		return nil
++	}
++	p.packageSyntax.mu.RLock()
++	defer p.packageSyntax.mu.RUnlock()
++	for decl, name := range p.packageSyntax.unionDecls {
++		if decl.path != pkg.Path() {
++			continue
++		}
++		scope := pkg.Scope().Innermost(decl.pos)
++		if scope == nil {
++			scope = pkg.Scope()
++		}
++		_, obj := scope.LookupParent(name, token.NoPos)
++		if obj == nil || obj.Pos() != decl.pos {
++			continue
++		}
++		body := obj.Type().Underlying().(*types.Struct)
++		for member := range body.Fields() {
++			if !validUnionMember(member.Type()) {
++				return fmt.Errorf("%s: //llgo:union member %s has unsupported type %s", fset.Position(member.Pos()), member.Name(), member.Type())
++			}
++		}
++	}
++	return nil
++}
++
++func validUnionMember(typ types.Type) bool {
++	if _, param := typ.(*types.TypeParam); param {
++		return true
++	}
++	switch raw := typ.Underlying().(type) {
++	case *types.Pointer:
++		return true
++	case *types.Basic:
++		return raw.Info()&(types.IsInteger|types.IsFloat|types.IsBoolean) != 0 || raw.Kind() == types.UnsafePointer
++	case *types.Array:
++		return validUnionMember(raw.Elem())
++	case *types.Struct:
++		for field := range raw.Fields() {
++			if !validUnionMember(field.Type()) {
++				return false
++			}
++		}
++		return true
++	}
++	return false
++}
++
++func (p *goProgram) unionMemberLayout(typ types.Type) sourceLayout {
++	switch raw := typ.Underlying().(type) {
++	case *types.Basic:
++		if raw.Kind() <= types.UnsafePointer && raw.Kind() != types.String {
++			return p.hostBasicLayouts[raw.Kind()]
++		}
++	case *types.Pointer:
++		return p.hostBasicLayouts[types.UnsafePointer]
++	case *types.Array:
++		return arraySourceLayout(p.unionMemberLayout(raw.Elem()), raw.Len())
++	case *types.Struct:
++		if Program(p).IsUnion(typ) {
++			return p.unionLayout(raw)
++		}
++		layout, _ := p.unionRecordLayout(raw.NumFields(), raw.Field)
++		return layout
++	}
++	return sourceLayout{p.Sizeof(typ), p.Alignof(typ)}
++}
++
++func (p *goProgram) unionRecordLayout(count int, field func(int) *types.Var) (sourceLayout, []int64) {
++	return aggregateSourceLayout(count, func(index int) sourceLayout {
++		return p.unionMemberLayout(field(index).Type())
++	}, false)
++}
++
++func (p Program) containsUnion(typ types.Type) bool {
++	switch raw := typ.Underlying().(type) {
++	case *types.Array:
++		return p.containsUnion(raw.Elem())
++	case *types.Struct:
++		if p.IsUnion(typ) {
++			return true
++		}
++		for field := range raw.Fields() {
++			if p.containsUnion(field.Type()) {
++				return true
++			}
++		}
++	}
++	return false
++}
++
++func (p Program) ContainsUnion(typ types.Type) bool {
++	return p.packageSyntax.hasUnions.Load() && p.containsUnion(typ)
++}
++
++func (p Program) unionRecord(count int, field func(int) *types.Var) bool {
++	if p.packageSyntax.hasUnions.Load() && count > 0 && field(0).Pos().IsValid() {
++		for index := range count {
++			if p.containsUnion(field(index).Type()) {
++				for other := range count {
++					if !validUnionMember(field(other).Type()) {
++						return false
++					}
++				}
++				return true
++			}
++		}
++	}
++	return false
++}
++
++func (p *goProgram) unionLayout(body *types.Struct) sourceLayout {
++	layout := sourceLayout{align: 1}
++	for field := range body.Fields() {
++		member := p.unionMemberLayout(field.Type())
++		if member.size < 0 {
++			return member
++		}
++		layout.size = max(layout.size, member.size)
++		layout.align = max(layout.align, member.align)
++	}
++	layout.size = sourceLayoutAlign(layout.size, layout.align)
++	return layout
++}
++
++func (p Program) setUnionBody(storage llvm.Type, body *types.Struct) {
++	members := make([]llvm.Type, body.NumFields())
++	aligner := p.tyInt8()
++	var size uint64
++	for index := range body.NumFields() {
++		field := body.Field(index)
++		if !validUnionMember(field.Type()) {
++			panic(fmt.Sprintf("//llgo:union member %s has unsupported type %s", field.Name(), field.Type()))
++		}
++		member := p.unionMemberType(p.rawType(p.patch(field.Type()))).ll
++		size = max(size, p.td.TypeAllocSize(member))
++		if p.td.ABITypeAlignment(member) > p.td.ABITypeAlignment(aligner) {
++			aligner = member
++		}
++		members[index] = member
++	}
++	size = uint64(align(int64(size), int64(p.td.ABITypeAlignment(aligner))))
++	storage.StructSetBody([]llvm.Type{llvm.ArrayType(p.tyInt8(), int(size)), llvm.ArrayType(aligner, 0)}, false)
++	if p.unions == nil {
++		p.unions = make(map[llvm.Type][]llvm.Type)
++	}
++	p.unions[storage] = members
++}
++
++func (p Program) UnionMembers(storage llvm.Type) ([]llvm.Type, bool) {
++	members, ok := p.unions[storage]
++	return members, ok
++}
++
++func (p Program) ContainsUnionStorage(storage llvm.Type) bool {
++	if len(p.unions) != 0 {
++		switch storage.TypeKind() {
++		case llvm.ArrayTypeKind:
++			return p.ContainsUnionStorage(storage.ElementType())
++		case llvm.StructTypeKind:
++			if _, ok := p.UnionMembers(storage); ok {
++				return true
++			}
++			for _, field := range storage.StructElementTypes() {
++				if p.ContainsUnionStorage(field) {
++					return true
++				}
++			}
++		}
++	}
++	return false
++}
++
++func (b Builder) unionSnapshot(value Expr) llvm.Value {
++	slot := llvm.CreateAlloca(b.Func.entryAllocaBuilder(), value.ll)
++	b.impl.CreateStore(value.impl, slot)
++	return slot
++}
++
++func (p Program) UnionStoragePtrBytes(body *types.Struct) (uintptr, bool) {
++	if p.IsUnion(body) || p.unionRecord(body.NumFields(), body.Field) {
++		return p.unionMemberPtrBytes(body), true
++	}
++	return 0, false
++}
++
++func (p Program) unionPtrBytes(body *types.Struct) uintptr {
++	var prefix uintptr
++	for field := range body.Fields() {
++		prefix = max(prefix, p.unionMemberPtrBytes(field.Type()))
++	}
++	return prefix
++}
++
++func (p Program) unionMemberPtrBytes(typ types.Type) uintptr {
++	switch raw := typ.Underlying().(type) {
++	case *types.Pointer:
++		return uintptr(p.PointerSize())
++	case *types.Basic:
++		if raw.Kind() == types.UnsafePointer {
++			return uintptr(p.PointerSize())
++		}
++	case *types.Array:
++		if raw.Len() != 0 {
++			if prefix := p.unionMemberPtrBytes(raw.Elem()); prefix != 0 {
++				stride := (*goProgram)(p).unionMemberLayout(raw.Elem()).size
++				return uintptr((raw.Len()-1)*stride) + prefix
++			}
++		}
++	case *types.Struct:
++		if p.IsUnion(typ) {
++			return p.unionPtrBytes(raw)
++		}
++		_, offsets := (*goProgram)(p).unionRecordLayout(raw.NumFields(), raw.Field)
++		var prefix uintptr
++		for index, offset := range offsets {
++			if bytes := p.unionMemberPtrBytes(raw.Field(index).Type()); bytes != 0 {
++				prefix = max(prefix, uintptr(offset)+bytes)
++			}
++		}
++		return prefix
++	}
++	return 0
++}
++
++func (p Program) unionRoots(typ Type) []uint64 {
++	if offsets, ok := p.unionRootOffsets[typ.ll]; ok {
++		return offsets
++	}
++	var offsets []uint64
++	for index := range p.unions[typ.ll] {
++		p.stackRootOffsets(p.Field(typ, index), 0, func(offset uint64) {
++			offsets = append(offsets, offset)
++		})
++	}
++	slices.Sort(offsets)
++	offsets = slices.Compact(offsets)
++	if p.unionRootOffsets == nil {
++		p.unionRootOffsets = make(map[llvm.Type][]uint64)
++	}
++	p.unionRootOffsets[typ.ll] = offsets
++	return offsets
++}
+diff --git a/ssa/union_storage.go b/ssa/union_storage.go
+new file mode 100644
+index 0000000..e8f4c38
+--- /dev/null
++++ b/ssa/union_storage.go
+@@ -0,0 +1,76 @@
++package ssa
++
++import (
++	"go/types"
++	"slices"
++
++	"github.com/xgo-dev/llvm"
++)
++
++type unionStorageViews struct {
++	members  map[Type]Type
++	logical  map[Type]Type
++	pointers map[Type]Type
++}
++
++func (p Program) unionFields(body *types.Struct) []llvm.Type {
++	fields := make([]llvm.Type, body.NumFields())
++	for index := range fields {
++		fields[index] = p.unionMemberType(p.rawType(p.patch(body.Field(index).Type()))).ll
++	}
++	return fields
++}
++
++func (p Program) unionMemberType(typ Type) Type {
++	if view := p.unionViews.members[typ]; view != nil {
++		return view
++	}
++	var storage llvm.Type
++	switch typ.kind {
++	case vkBool:
++		storage = p.tyInt8()
++	case vkArray:
++		array := typ.raw.Type.Underlying().(*types.Array)
++		elem := p.unionMemberType(p.rawType(array.Elem()))
++		storage = llvm.ArrayType(elem.ll, int(array.Len()))
++	case vkStruct:
++		fields := p.unionFields(typ.raw.Type.Underlying().(*types.Struct))
++		if slices.Equal(fields, typ.ll.StructElementTypes()) {
++			storage = typ.ll
++		} else {
++			storage = p.ctx.StructType(fields, false)
++		}
++	default:
++		return p.withNativeStorage(typ)
++	}
++	if p.unionViews.members == nil {
++		p.unionViews = unionStorageViews{make(map[Type]Type), make(map[Type]Type), make(map[Type]Type)}
++	}
++	view := typ
++	if storage != typ.ll {
++		view = &aType{storage, typ.raw, typ.kind}
++		p.unionViews.logical[view] = typ
++	}
++	p.unionViews.members[typ] = view
++	return view
++}
++
++func (p Program) unionMemberPointer(ptr Type) Type {
++	if view := p.unionViews.pointers[ptr]; view != nil {
++		return view
++	}
++	view := *ptr
++	p.unionViews.logical[&view] = ptr
++	p.unionViews.pointers[ptr] = &view
++	return &view
++}
++
++func (b Builder) fitUnionRecord(value llvm.Value, from, to Type) llvm.Value {
++	result := llvm.ConstNull(to.ll)
++	for index := range from.raw.Type.Underlying().(*types.Struct).NumFields() {
++		part := b.impl.CreateExtractValue(value, index, "")
++		part = b.unwrapStructField(from, index, part)
++		result = b.impl.CreateInsertValue(result, b.wrapStructField(to, index, part), index, "")
++	}
++	return result
++}
+diff --git a/ssa/wasm_abi_shape.go b/ssa/wasm_abi_shape.go
+index b8633a7..4148cad 100644
+--- a/ssa/wasm_abi_shape.go
++++ b/ssa/wasm_abi_shape.go
+@@ -118,6 +118,12 @@ func (p Program) appendWasmTupleRootShape(shape *strings.Builder, tuple *types.T
+ 
+ func (p Program) appendWasmRootShape(shape *strings.Builder, typ Type) {
+ 	switch typ.kind {
++	case vkUnion:
++		shape.WriteByte('u')
++		for _, offset := range p.unionRoots(typ) {
++			shape.WriteString(strconv.FormatUint(offset, 10))
++			shape.WriteByte('r')
++		}
+ 	case vkPtr, vkMap, vkChan:
+ 		shape.WriteByte('r')
+ 	case vkString:
+diff --git a/test/llgoext/_wrap/union.c b/test/llgoext/_wrap/union.c
+new file mode 100644
+index 0000000..f089bc4
+--- /dev/null
++++ b/test/llgoext/_wrap/union.c
+@@ -0,0 +1,45 @@
++#include <stddef.h>
++#include <stdint.h>
++
++typedef union { int32_t i; double d; char *p; } Value;
++typedef union { float pair[2]; double d; } Floats;
++typedef union { Value v; unsigned char bytes[13]; } Block;
++typedef struct { unsigned char tag; Block block; uint16_t end; } Envelope;
++typedef struct { double f; uint32_t i; } Pair;
++typedef union { Pair pair; double doubles[2]; } Mixed;
++typedef union { _Bool flags[2]; uint8_t bytes[2]; } Flags;
++
++uint32_t llgo_union_layout(uint32_t index) {
++    const uint32_t layout[] = {
++        sizeof(Value), _Alignof(Value), sizeof(Block), _Alignof(Block),
++        sizeof(Envelope), offsetof(Envelope, block), offsetof(Envelope, end)
++    };
++    return layout[index];
++}
++
++Value llgo_union_value(Value v) {
++    v.d *= -2;
++    return v;
++}
++
++Floats llgo_union_floats(Floats v) {
++    v.pair[1] += v.pair[0];
++    return v;
++}
++
++Mixed llgo_union_mixed(Mixed v) {
++    v.pair.f += v.pair.i;
++    v.pair.i += 3;
++    return v;
++}
++
++Flags llgo_union_flags(Flags v) {
++    v.flags[1] = !v.flags[0];
++    return v;
++}
++
++Envelope llgo_union_envelope(Envelope v) {
++    v.block.v.i += v.tag + v.end;
++    v.block.bytes[12] ^= 0xff;
++    return v;
++}
+diff --git a/test/llgoext/union_test.go b/test/llgoext/union_test.go
+new file mode 100644
+index 0000000..53e1e93
+--- /dev/null
++++ b/test/llgoext/union_test.go
+@@ -0,0 +1,179 @@
++//go:build llgo
++
++package llgoext
++
++import (
++	"math"
++	"reflect"
++	"runtime"
++	"testing"
++	"unsafe"
++
++	"github.com/xgo-dev/llgo/test/llgoext/uniontype"
++)
++
++type unionValue = uniontype.Value
++
++type (
++	//llgo:union
++	unionFloats struct {
++		Pair [2]float32
++		D    float64
++	}
++	//llgo:union
++	unionBlock struct {
++		V     unionValue
++		Bytes [13]byte
++	}
++	unionEnvelope struct {
++		Tag   byte
++		Block unionBlock
++		End   uint16
++	}
++)
++
++type unionPair struct {
++	F float64
++	I uint32
++}
++
++//llgo:union
++type unionMixed struct {
++	Pair    unionPair
++	Doubles [2]float64
++}
++
++//llgo:union
++type unionFlags struct {
++	Flags [2]bool
++	Bytes [2]byte
++}
++
++//go:linkname unionLayout C.llgo_union_layout
++func unionLayout(index uint32) uint32
++
++//go:linkname unionCall C.llgo_union_value
++func unionCall(unionValue) unionValue
++
++//go:linkname unionFloatsCall C.llgo_union_floats
++func unionFloatsCall(unionFloats) unionFloats
++
++//go:linkname unionMixedCall C.llgo_union_mixed
++func unionMixedCall(unionMixed) unionMixed
++
++//go:linkname unionFlagsCall C.llgo_union_flags
++func unionFlagsCall(unionFlags) unionFlags
++
++//go:linkname unionEnvelopeCall C.llgo_union_envelope
++func unionEnvelopeCall(unionEnvelope) unionEnvelope
++
++var unionInitial = unionValue{D: 1.25}
++
++func TestUnionCLayoutAndCalls(t *testing.T) {
++	var envelope unionEnvelope
++	for i, got := range [...]uintptr{
++		unsafe.Sizeof(unionValue{}), unsafe.Alignof(unionValue{}), unsafe.Sizeof(unionBlock{}), unsafe.Alignof(unionBlock{}),
++		unsafe.Sizeof(envelope), unsafe.Offsetof(envelope.Block), unsafe.Offsetof(envelope.End),
++	} {
++		if want := unionLayout(uint32(i)); got != uintptr(want) {
++			t.Fatalf("layout[%d] = %d, Clang = %d", i, got, want)
++		}
++	}
++	if unsafe.Offsetof(unionInitial.P) != 0 || unsafe.Pointer(&unionInitial.D) != unsafe.Pointer(&unionInitial.I) {
++		t.Fatal("union members have distinct offsets")
++	}
++	if got := unionCall(uniontype.Identity(unionInitial)).D; got != -2.5 {
++		t.Fatalf("C returned %g", got)
++	}
++	if got := unionFloatsCall(unionFloats{Pair: [2]float32{2, 3}}).Pair; got != [2]float32{2, 5} {
++		t.Fatalf("C float union: %v", got)
++	}
++	if got := unionMixedCall(unionMixed{Pair: unionPair{1.25, 3}}).Pair; got != (unionPair{4.25, 6}) {
++		t.Fatalf("C mixed union: %v", got)
++	}
++	flags := unionFlags{Bytes: [2]byte{255, 255}}
++	for _, flag := range []bool{false, true} {
++		flags.Flags[0] = flag
++		got := unionFlagsCall(flags)
++		if got.Flags != [2]bool{flag, !flag} || got.Bytes[0]+got.Bytes[1] != 1 {
++			t.Fatalf("C boolean union bytes: %v", got.Bytes)
++		}
++	}
++	envelope.Tag, envelope.End = 3, 100
++	envelope.Block.V.I = 9
++	envelope.Block.Bytes[12] = 15
++	got := unionEnvelopeCall(envelope)
++	if got.Block.V.I != 112 || got.Block.Bytes[12] != 240 || envelope.Block.V.I != 9 {
++		t.Fatal("C nested union did not preserve the by-value argument/result")
++	}
++}
++
++func unionCopy[T any](value T) T { return value }
++
++func TestUnionObjectRepresentation(t *testing.T) {
++	first := unionBlock{V: unionValue{D: math.Float64frombits(0x7ff8000000000001)}}
++	second := unionCopy(first)
++	if first != second || any(first) != any(second) || map[unionBlock]int{first: 42}[second] != 42 {
++		t.Fatal("a copied NaN payload was not equal to itself")
++	}
++	wrapped := unionEnvelope{Block: first}
++	if any(wrapped) != any(unionCopy(wrapped)) || !reflect.ValueOf(first).Equal(reflect.ValueOf(second)) {
++		t.Fatal("aggregate or reflected equality compared overlapping fields")
++	}
++	second.Bytes[12] = 1
++	if first == second || map[unionBlock]bool{first: true}[second] {
++		t.Fatal("inactive bytes were ignored")
++	}
++	padded := first
++	last := unsafe.Sizeof(padded) - 1
++	*(*byte)(unsafe.Add(unsafe.Pointer(&padded), last)) = 97
++	copied := unionCopy(padded)
++	if padded == first || copied != padded || map[unionBlock]int{copied: 1}[padded] != 1 || map[unionBlock]bool{copied: true}[first] {
++		t.Fatal("assignment, comparison or hashing lost union tail padding")
++	}
++	plus, minus := unionValue{}, unionValue{D: math.Copysign(0, -1)}
++	if plus == minus || map[any]bool{plus: true}[minus] {
++		t.Fatal("signed zeros have different object representations")
++	}
++	before := second.Bytes
++	second.V.I = -1
++	if second.Bytes[0] != 255 || second.Bytes[3] != 255 || second.Bytes[4] != before[4] || second.Bytes[12] != 1 {
++		t.Fatal("a narrow store changed unrelated bytes")
++	}
++	rtype := reflect.TypeOf(unionValue{})
++	if rtype.Size() != unsafe.Sizeof(unionValue{}) || rtype.Field(2).Offset != 0 {
++		t.Fatal("reflection and unsafe disagree about union layout")
++	}
++}
++
++func TestUnionAnonymousComparison(t *testing.T) {
++	type plain = struct {
++		V     unionValue
++		Bytes [13]byte
++	}
++	raw := plain{Bytes: [13]byte{12: 7}}
++	value := unionBlock(raw)
++	if value != raw || raw != value || value == (plain{}) {
++		t.Fatal("comparison with an assignable struct disagrees with conversion")
++	}
++}
++
++//llgo:union
++type unionPointers struct {
++	Both [2]*byte
++	One  *byte
++}
++
++//go:noinline
++func makeUnionPointers() unionPointers {
++	left, right := byte(71), byte(93)
++	return unionPointers{Both: [2]*byte{&left, &right}}
++}
++
++func TestUnionPointerLifetime(t *testing.T) {
++	values := []unionPointers{makeUnionPointers()}
++	runtime.GC()
++	if *values[0].One != 71 || *values[0].Both[1] != 93 {
++		t.Fatal("lost a pointer stored in a union")
++	}
++}
+diff --git a/test/llgoext/uniontype/value.go b/test/llgoext/uniontype/value.go
+new file mode 100644
+index 0000000..93729a4
+--- /dev/null
++++ b/test/llgoext/uniontype/value.go
+@@ -0,0 +1,10 @@
++package uniontype
++
++//llgo:union
++type Value struct {
++	I int32
++	D float64
++	P *byte
++}
++
++func Identity(value Value) Value { return value }
+diff --git a/test/llgoext/variadic.go b/test/llgoext/variadic.go
+index 6ee89c2..28b3dc9 100644
+--- a/test/llgoext/variadic.go
++++ b/test/llgoext/variadic.go
+@@ -5,7 +5,7 @@ package llgoext
+ import _ "unsafe" // for go:linkname
+ 
+ // Use LLGoFiles instead of import "C" so the same C boundary runs on Wasm.
+-const LLGoFiles = "_wrap/variadic.c; _wrap/narrow.c"
++const LLGoFiles = "_wrap/variadic.c; _wrap/narrow.c; _wrap/union.c"
+ 
+ //llgo:cdecl
+ type Variadic func(marker int32, __llgo_va_list ...any) int32

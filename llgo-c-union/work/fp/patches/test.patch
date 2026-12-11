@@ -1,0 +1,3119 @@
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 000000000..126ffe633
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,171 @@
++#!/usr/bin/env bash
++# Usage: ./test.sh [--output_path <junit.xml>] <base|new>
++#
++#   base  the Go unit tests of the SSA builder, the C ABI lowering and the
++#         declaration directives.
++#   new   the C union tests, compiled and run with an llgo built from the
++#         current sources.
++set -uo pipefail
++
++# The report path is relative to the directory the script is called from.
++OUTPUT_PATH=""
++if [ "${1:-}" = "--output_path" ]; then
++  OUTPUT_PATH="$2"
++  case "$OUTPUT_PATH" in
++    /*) ;;
++    *) OUTPUT_PATH="$PWD/$OUTPUT_PATH" ;;
++  esac
++  shift 2
++fi
++
++MODE="${1:-new}"
++
++cd "$(dirname "$0")"
++export LLGO_ROOT="$PWD"
++
++# Every temporary file and directory of the run goes under one directory,
++# which is removed when the script exits.
++TMP_ROOT="$(mktemp -d)"
++trap 'rm -rf "$TMP_ROOT"' EXIT
++export TMPDIR="$TMP_ROOT"
++
++# The checkout may belong to another user. git then refuses to read it, and
++# go and llgo fail to stamp the VCS status into the binaries they build.
++export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$PWD"
++
++# Keep the Go build cache when it is writable. llgo keeps its own cache under
++# the user cache directory; start that one empty so every package is compiled
++# by the llgo built below.
++GOCACHE_DIR="$(go env GOCACHE)"
++if ! mkdir -p "$GOCACHE_DIR" 2>/dev/null || [ ! -w "$GOCACHE_DIR" ]; then
++  export GOCACHE="$TMP_ROOT/go-build"
++else
++  export GOCACHE="$GOCACHE_DIR"
++fi
++export XDG_CACHE_HOME="$TMP_ROOT/cache"
++mkdir -p "$XDG_CACHE_HOME"
++
++TEST_LOG="$(mktemp)"
++STATUS=0
++
++# Commands that failed without reporting a failed test, with the file holding
++# each one's output.
++SILENT_FAILURES=()
++# Test packages whose command failed, as "<import path> <dir> <output file>".
++FAILED_PACKAGES=()
++MODULE="$(sed -n 's/^module //p' go.mod)"
++
++run() {
++  local out
++  out="$(mktemp)"
++  "$@" 2>&1 | tee "$out" | tee -a "$TEST_LOG"
++  status=${PIPESTATUS[0]}
++  if [ "$status" -ne 0 ]; then
++    STATUS=$status
++    if ! grep -q -- '--- FAIL' "$out"; then
++      SILENT_FAILURES+=("$out")
++    fi
++  fi
++}
++
++# Run the tests of the package in the directory $2 with the test command $1
++# ("go" or "llgo"). If it fails, the tests that report no result, as when the
++# package fails to compile, are reported as failed with the end of its output.
++run_pkg() {
++  local out
++  out="$(mktemp)"
++  "$1" test -count=1 -v -timeout=15m "$2" 2>&1 | tee "$out" | tee -a "$TEST_LOG"
++  status=${PIPESTATUS[0]}
++  if [ "$status" -ne 0 ]; then
++    STATUS=$status
++    FAILED_PACKAGES+=("${MODULE}/${2#./} $2 $out")
++  fi
++}
++
++case "$MODE" in
++  base)
++    # The wasm cases download the WASI SDK, which needs the network.
++    wasm_tests='^(TestWasmSparseHeaderStorageCodegen|TestWasmStringBoundaryPadding|TestWasmSparseHeaderBoundary|TestWasmBoundaryHeader(RangeIRSize|Storage|Projections))$|^TestAggregateReturnStoragePromotes$/^wasip1$'
++    # The C ABI tests alone take about ten minutes, the default test timeout.
++    run go test -count=1 -v -timeout=60m -skip "$wasm_tests" ./ssa/... ./internal/cabi/... ./internal/directive/...
++    # The declaration directive tests of the compiler; the rest of ./cl
++    # compiles and runs many programs and isn't part of this quick check.
++    cl_tests='TestLinkDirectiveErrors|TestLinkedAliasReceiver.*|TestReceiverAliasesLeaveInvalidTypesForTypeChecker|TestCdeclStdcallEquivalentToLegacyType|TestLegacyTypeEmitsDeprecationWarning|TestTypeCallConvConflictsAndInvalidPlacement|TestCdeclOnStructTypeAccepted'
++    run go test -count=1 -v -timeout=60m -run "^(${cl_tests})\$" ./cl
++    ;;
++  new)
++    # Build llgo from the sources in this checkout for the tests below.
++    BIN_DIR="$TMP_ROOT/bin"
++    mkdir -p "$BIN_DIR"
++    run go build -o "$BIN_DIR/llgo" ./cmd/llgo
++    export PATH="$BIN_DIR:$PATH"
++    # Each package is compiled on its own, so a package that fails to build
++    # only fails its own tests. Without the llgo of this checkout, the tests
++    # would run with another one.
++    for pkg in ./test/cunion_4f7a ./test/cunion_4f7a/cabi ./test/cunion_4f7a/reflcall; do
++      if [ -x "$BIN_DIR/llgo" ]; then
++        run_pkg llgo "$pkg"
++      else
++        FAILED_PACKAGES+=("${MODULE}/${pkg#./} $pkg ${SILENT_FAILURES[-1]}")
++      fi
++    done
++    ;;
++  *)
++    echo "unknown mode: $MODE (expected base or new)" >&2
++    exit 2
++    ;;
++esac
++
++# The output in the file $1, as XML text.
++xml_text() {
++  iconv -f UTF-8 -t UTF-8 -c < "$1" | tr -d '\000-\010\013\014\016-\037' \
++    | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
++}
++
++if [ -n "$OUTPUT_PATH" ]; then
++  # The report must exist for the results to count, so failing to write it
++  # fails the run.
++  if ! go-junit-report < "$TEST_LOG" > "$OUTPUT_PATH"; then
++    echo "test.sh: can't write the JUnit report to $OUTPUT_PATH" >&2
++    exit 1
++  fi
++  suites=""
++  # Tests of a failed package without a result in the report.
++  for failed in "${FAILED_PACKAGES[@]}"; do
++    read -r pkg dir out <<< "$failed"
++    details="$(tail -n 200 "$out" > "$out.tail" && xml_text "$out.tail")"
++    cases=""
++    count=0
++    for name in $(grep -ho '^func Test[A-Za-z0-9_]*' "$dir"/*_test.go | cut -c6- | sort -u); do
++      if ! grep -q "<testcase name=\"${name}\" classname=\"${pkg}\"" "$OUTPUT_PATH" \
++        && ! grep -q "<testcase name=\"${name}\" classname=\"${pkg}\"" <<< "$suites"; then
++        count=$((count + 1))
++        cases="${cases}<testcase name=\"${name}\" classname=\"${pkg}\"><failure message=\"the package reported no result for this test\">${details}</failure></testcase>"
++      fi
++    done
++    if [ "$count" -gt 0 ]; then
++      suites="${suites}<testsuite name=\"${pkg}\" tests=\"${count}\" failures=\"${count}\" errors=\"0\">${cases}</testsuite>"
++    fi
++  done
++  # Other commands that failed without reporting a failed test.
++  cases=""
++  count=0
++  for out in "${SILENT_FAILURES[@]}"; do
++    count=$((count + 1))
++    cases="${cases}<testcase name=\"TestHarness_${MODE}_${count}\" classname=\"test.sh\"><failure message=\"a command failed without reporting a failed test\">$(xml_text "$out")</failure></testcase>"
++  done
++  if [ "$count" -gt 0 ]; then
++    suites="${suites}<testsuite name=\"test.sh\" tests=\"${count}\" failures=\"${count}\" errors=\"0\">${cases}</testsuite>"
++  fi
++  if [ -n "$suites" ]; then
++    if grep -q '<testcase' "$OUTPUT_PATH"; then
++      # The totals of the root element don't count the suites added here.
++      report="$(grep -v '</testsuites>' "$OUTPUT_PATH" | sed 's/^<testsuites [^>]*>$/<testsuites>/')"
++      printf '%s\n%s\n</testsuites>\n' "$report" "$suites" > "$OUTPUT_PATH" || exit 1
++    else
++      printf '<?xml version="1.0" encoding="UTF-8"?>\n<testsuites>\n%s\n</testsuites>\n' "$suites" > "$OUTPUT_PATH" || exit 1
++    fi
++  fi
++fi
++
++exit "$STATUS"
+diff --git a/test/cunion_4f7a/_wrap/ref.c b/test/cunion_4f7a/_wrap/ref.c
+new file mode 100644
+index 000000000..32c56ba7d
+--- /dev/null
++++ b/test/cunion_4f7a/_wrap/ref.c
+@@ -0,0 +1,434 @@
++// The C unions that the Go types of this package stand for, compiled by
++// clang. The ref_* functions give the reference layouts and the values read
++// through one member after writing another; the abi_* functions take and
++// return unions by value.
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++typedef union { int32_t i; double d; char *p; } Value;
++typedef union { uint8_t b; uint16_t h[3]; } Mixed;
++typedef union { float f; uint64_t bits; } FloatBits;
++typedef union { uint8_t c[5]; int16_t s; } Odd;
++typedef union { double d[2]; int64_t i; float f[3]; } Wide;
++typedef union { double d; float f[2]; } SSE8;
++typedef union { float f; int32_t i; } IntF;
++typedef union { double d[3]; int64_t l; } Big;
++typedef union { float f[3]; int32_t i; } Twelve;
++typedef struct { int8_t a; int32_t b; } NestedPair;
++typedef union { NestedPair s; IntF in; uint16_t q[3]; } Nested;
++typedef union { _Bool b; uint32_t n; } Flag;
++typedef union { IntF in; double d; } Emb;
++typedef struct { float x, y; } Pt;
++typedef union { Pt v; double d; } Vec;
++typedef struct { float a, b, c, d; } Quad;
++typedef union { Quad q; double d[2]; } Vec16;
++typedef struct { double d; int64_t i; } DI;
++typedef union { DI s; double f[2]; } SseInt;
++typedef union { SSE8 u; float f; } InnerU;
++typedef union { uint8_t b[3]; uint8_t c; } Tiny;
++typedef union { double d; char *p; } PtrD;
++typedef union { float f; _Bool b; } BoolF;
++typedef struct { int32_t k; Twelve t; } KTwelve;
++typedef union { Pt *p; uintptr_t n; } PtrEmb;
++typedef union { struct { int32_t a, b; } p; double d; } GenEmb;
++typedef union { Twelve t; Value v[2]; } Outer;
++
++typedef struct { int32_t kind; Value v; } Item;
++typedef struct { int8_t a; Mixed m; int8_t z; } Rec;
++typedef struct { int8_t x; Twelve t; int8_t y; } Pair;
++typedef struct { int32_t k; SSE8 u; } SSEBox;
++typedef struct { float f; IntF u; } MixBox;
++typedef struct { int8_t a; Outer o; int16_t z; } OuterBox;
++
++// Sizes, alignments and offsets, in the order of the got table of
++// TestUnionLayoutMatchesC. Writes at most cap values and returns how many
++// there are.
++int32_t ref_layouts(uint64_t *out, int32_t cap) {
++    int32_t n = 0;
++#define PUT(x) do { if (n < cap) out[n] = (x); n++; } while (0)
++#define L(T) PUT(sizeof(T)); PUT(_Alignof(T));
++#define O(T, f) PUT(offsetof(T, f));
++    L(Value) L(Mixed) L(FloatBits) L(Odd) L(Wide) L(SSE8) L(IntF) L(Big)
++    L(Twelve) L(Nested) L(Flag) L(Outer) L(Emb)
++    L(Vec) L(Vec16) L(SseInt) L(InnerU)
++    L(Tiny) L(PtrD) L(BoolF)
++    L(KTwelve) O(KTwelve, t)
++    L(PtrEmb) L(GenEmb)
++    L(Item) O(Item, v)
++    L(Rec) O(Rec, m) O(Rec, z)
++    L(Pair) O(Pair, t) O(Pair, y)
++    L(SSEBox) O(SSEBox, u)
++    L(MixBox) O(MixBox, u)
++    L(OuterBox) O(OuterBox, o) O(OuterBox, z)
++    L(Value[3]) L(Odd[3]) L(Twelve[2]) L(Mixed[4])
++#undef L
++#undef O
++#undef PUT
++    return n;
++}
++
++int32_t ref_value_i_from_d(double d) {
++    Value v;
++    memset(&v, 0, sizeof v);
++    v.d = d;
++    return v.i;
++}
++
++double ref_value_d_from_i(int32_t i, double before) {
++    Value v;
++    v.d = before;
++    v.i = i;
++    return v.d;
++}
++
++uint64_t ref_floatbits_from_f(float f) {
++    FloatBits u;
++    memset(&u, 0, sizeof u);
++    u.f = f;
++    return u.bits;
++}
++
++float ref_floatbits_f_from_bits(uint64_t bits) {
++    FloatBits u;
++    u.bits = bits;
++    return u.f;
++}
++
++uint16_t ref_mixed_h0_after_b(uint16_t h0, uint8_t b) {
++    Mixed m;
++    memset(&m, 0, sizeof m);
++    m.h[0] = h0;
++    m.b = b;
++    return m.h[0];
++}
++
++int16_t ref_odd_s_from_c(uint8_t c0, uint8_t c1, uint8_t c4) {
++    Odd o;
++    memset(&o, 0, sizeof o);
++    o.c[0] = c0;
++    o.c[1] = c1;
++    o.c[4] = c4;
++    return o.s;
++}
++
++// Writes in.i, then reads s.a and q[0], q[1].
++void ref_nested_from_in(int32_t i, int8_t *a, uint16_t q[2]) {
++    Nested n;
++    memset(&n, 0, sizeof n);
++    n.in.i = i;
++    *a = n.s.a;
++    q[0] = n.q[0];
++    q[1] = n.q[1];
++}
++
++// Writes q[0..2], then reads s.b.
++int32_t ref_nested_b_from_q(uint16_t q0, uint16_t q1, uint16_t q2) {
++    Nested n;
++    memset(&n, 0, sizeof n);
++    n.q[0] = q0;
++    n.q[1] = q1;
++    n.q[2] = q2;
++    return n.s.b;
++}
++
++// Writes d, then reads in.i.
++int32_t ref_emb_i_from_d(double d) {
++    Emb e;
++    memset(&e, 0, sizeof e);
++    e.d = d;
++    return e.in.i;
++}
++
++uint32_t ref_flag_n_from_b(_Bool b) {
++    Flag f;
++    memset(&f, 0, sizeof f);
++    f.b = b;
++    return f.n;
++}
++
++// Writes v[1].d, then reads t.f[2].
++float ref_outer_f2_from_d(double d) {
++    Outer o;
++    memset(&o, 0, sizeof o);
++    o.v[1].d = d;
++    return o.t.f[2];
++}
++
++// Writes f[0..2], then reads i and d[1] of a Wide.
++void ref_wide_from_f(float f0, float f1, float f2, int64_t *i, double *d1) {
++    Wide w;
++    memset(&w, 0, sizeof w);
++    w.f[0] = f0;
++    w.f[1] = f1;
++    w.f[2] = f2;
++    *i = w.i;
++    *d1 = w.d[1];
++}
++
++// Functions taking and returning unions by value.
++
++double abi_value_as_double(Value v) { return v.d; }
++
++Value abi_value_from_double(double d) {
++    Value v;
++    memset(&v, 0, sizeof v);
++    v.d = d;
++    return v;
++}
++
++char *abi_value_ptr(int32_t pad, Value v) { return v.p + pad; }
++
++Item abi_item_make(int32_t kind, double d) {
++    Item it;
++    memset(&it, 0, sizeof it);
++    it.kind = kind;
++    it.v.d = d;
++    return it;
++}
++
++double abi_item_sum(Item it) { return it.kind + it.v.d; }
++
++SSE8 abi_sse8_scale(SSE8 u, float k) {
++    u.f[0] *= k;
++    u.f[1] *= k;
++    return u;
++}
++
++double abi_sse8_d(int32_t a, SSE8 u, double b) { return a + u.d * b; }
++
++IntF abi_intf_add(IntF u, int32_t k) {
++    u.i += k;
++    return u;
++}
++
++float abi_intf_f(IntF u, float k) { return u.f * k; }
++
++double abi_wide_sum(Wide w) { return (double)w.i + w.d[1]; }
++
++Wide abi_wide_make(int64_t i, double hi) {
++    Wide w;
++    memset(&w, 0, sizeof w);
++    w.i = i;
++    w.d[1] = hi;
++    return w;
++}
++
++Big abi_big_make(double a, double b, double c) {
++    Big g;
++    g.d[0] = a;
++    g.d[1] = b;
++    g.d[2] = c;
++    return g;
++}
++
++double abi_big_sum(Big g, int64_t k) { return g.d[0] + g.d[1] + g.d[2] + k; }
++
++Twelve abi_twelve_make(int32_t i, float f1, float f2) {
++    Twelve t;
++    memset(&t, 0, sizeof t);
++    t.i = i;
++    t.f[1] = f1;
++    t.f[2] = f2;
++    return t;
++}
++
++float abi_twelve_sum(Twelve t) { return t.f[1] + t.f[2] + (float)t.i; }
++
++SSEBox abi_ssebox_make(int32_t k, float f0, float f1) {
++    SSEBox b;
++    memset(&b, 0, sizeof b);
++    b.k = k;
++    b.u.f[0] = f0;
++    b.u.f[1] = f1;
++    return b;
++}
++
++double abi_ssebox_sum(SSEBox b) { return b.k + b.u.d; }
++
++float abi_mixbox_sum(MixBox b) { return b.f + (float)b.u.i; }
++
++double abi_outer_sum(Outer o) { return (double)o.t.i + o.v[1].d; }
++
++double abi_many_sse8(SSE8 a, SSE8 b, SSE8 c, SSE8 d, SSE8 e, SSE8 f, SSE8 g, SSE8 h, SSE8 i) {
++    return a.d + 2 * b.d + 3 * c.d + 4 * d.d + 5 * e.d + 6 * f.d + 7 * g.d + 8 * h.d + 9 * i.d;
++}
++
++int64_t abi_many_intf(IntF a, IntF b, IntF c, IntF d, IntF e, IntF f, IntF g, IntF h) {
++    return a.i + 2 * b.i + 3 * c.i + 4 * d.i + 5 * e.i + 6 * f.i + 7 * g.i + 8 * h.i;
++}
++
++void abi_value_fill(Value *v, double d) { v->d = d; }
++
++void abi_twelve_fill(Twelve *t, int32_t i, float f2) {
++    t->i = i;
++    t->f[2] = f2;
++}
++
++// Unions whose struct or union members hold only floating-point fields.
++
++float abi_vec_sum(Vec u) { return u.v.x + u.v.y; }
++
++Vec abi_vec_make(float x, float y) {
++    Vec u;
++    memset(&u, 0, sizeof u);
++    u.v.x = x;
++    u.v.y = y;
++    return u;
++}
++
++float abi_vec16_sum(Vec16 u) { return u.q.a + u.q.b + u.q.c + u.q.d; }
++
++Vec16 abi_vec16_make(float a, float b, float c, float d) {
++    Vec16 u;
++    memset(&u, 0, sizeof u);
++    u.q.a = a;
++    u.q.b = b;
++    u.q.c = c;
++    u.q.d = d;
++    return u;
++}
++
++double abi_sseint_sum(SseInt u) { return u.s.d + (double)u.s.i; }
++
++SseInt abi_sseint_make(double d, int64_t i) {
++    SseInt u;
++    memset(&u, 0, sizeof u);
++    u.s.d = d;
++    u.s.i = i;
++    return u;
++}
++
++float abi_inneru_sum(InnerU u) { return u.u.f[0] + u.u.f[1]; }
++
++InnerU abi_inneru_make(float f0, float f1) {
++    InnerU u;
++    memset(&u, 0, sizeof u);
++    u.u.f[0] = f0;
++    u.u.f[1] = f1;
++    return u;
++}
++
++// Unions of every alignment and odd size, and unions whose integer part is a
++// bool, a pointer or a 64-bit integer next to a float, by value.
++
++uint16_t abi_mixed_sum(Mixed m) { return m.h[0] + m.h[2]; }
++
++Mixed abi_mixed_make(uint16_t a, uint16_t b, uint16_t c) {
++    Mixed m;
++    memset(&m, 0, sizeof m);
++    m.h[0] = a;
++    m.h[1] = b;
++    m.h[2] = c;
++    return m;
++}
++
++int32_t abi_odd_sum(Odd o) { return o.c[0] + o.c[4] * 256; }
++
++Odd abi_odd_make(int16_t s) {
++    Odd o;
++    memset(&o, 0, sizeof o);
++    o.s = s;
++    return o;
++}
++
++uint32_t abi_flag_n(Flag f) { return f.n; }
++
++Flag abi_flag_make(_Bool b) {
++    Flag f;
++    memset(&f, 0, sizeof f);
++    f.b = b;
++    return f;
++}
++
++float abi_floatbits_f(FloatBits u) { return u.f; }
++
++FloatBits abi_floatbits_make(float f) {
++    FloatBits u;
++    memset(&u, 0, sizeof u);
++    u.f = f;
++    return u;
++}
++
++int32_t abi_nested_sum(Nested n) { return n.s.a + n.s.b; }
++
++Nested abi_nested_make(int8_t a, int32_t b) {
++    Nested n;
++    memset(&n, 0, sizeof n);
++    n.s.a = a;
++    n.s.b = b;
++    return n;
++}
++
++int32_t abi_emb_i(Emb e) { return e.in.i; }
++
++Emb abi_emb_make(double d) {
++    Emb e;
++    memset(&e, 0, sizeof e);
++    e.d = d;
++    return e;
++}
++
++int32_t abi_tiny_sum(Tiny t) { return t.b[0] + t.b[1] + t.b[2]; }
++
++Tiny abi_tiny_make(uint8_t x, uint8_t y, uint8_t z) {
++    Tiny t;
++    memset(&t, 0, sizeof t);
++    t.b[0] = x;
++    t.b[1] = y;
++    t.b[2] = z;
++    return t;
++}
++
++char *abi_ptrd_p(PtrD u, int32_t off) { return u.p + off; }
++
++PtrD abi_ptrd_make(char *p) {
++    PtrD u;
++    memset(&u, 0, sizeof u);
++    u.p = p;
++    return u;
++}
++
++float abi_boolf_f(BoolF u) { return u.f; }
++
++_Bool abi_boolf_b(BoolF u) { return u.b; }
++
++BoolF abi_boolf_make(_Bool b) {
++    BoolF u;
++    memset(&u, 0, sizeof u);
++    u.b = b;
++    return u;
++}
++
++float abi_ktwelve_sum(KTwelve k) { return (float)k.k + k.t.f[1] + k.t.f[2]; }
++
++KTwelve abi_ktwelve_make(int32_t k, float f1, float f2) {
++    KTwelve r;
++    memset(&r, 0, sizeof r);
++    r.k = k;
++    r.t.f[1] = f1;
++    r.t.f[2] = f2;
++    return r;
++}
++
++// Unions whose embedded member is a qualified type (cu.IntF) or a pointer
++// (*cu.Pt) in Go. Their C layout is Emb's and PtrEmb's.
++
++int32_t abi_qu_i(Emb e) { return e.in.i; }
++
++Emb abi_qu_make(double d) {
++    Emb e;
++    memset(&e, 0, sizeof e);
++    e.d = d;
++    return e;
++}
++
++uintptr_t abi_qpu_n(PtrEmb u) { return u.n; }
++
++float abi_qpu_x(PtrEmb u) { return u.p->x; }
++
++PtrEmb abi_qpu_make(Pt *p) {
++    PtrEmb u;
++    u.p = p;
++    return u;
++}
+diff --git a/test/cunion_4f7a/access_b81c2e_test.go b/test/cunion_4f7a/access_b81c2e_test.go
+new file mode 100644
+index 000000000..51f127b58
+--- /dev/null
++++ b/test/cunion_4f7a/access_b81c2e_test.go
+@@ -0,0 +1,237 @@
++//go:build llgo && amd64 && linux
++
++package cunion
++
++import (
++	"math"
++	"runtime"
++	"testing"
++	"unsafe"
++)
++
++//go:noinline
++func readValueI(v Value) int32 { return v.I }
++
++//go:noinline
++func readTwelveF2(t Twelve) float32 { return t.F[2] }
++
++//go:noinline
++func valueWithD(d float64) Value {
++	var v Value
++	v.D = d
++	return v
++}
++
++//go:noinline
++func setValueI(p *Value, i int32) { p.I = i }
++
++func TestWriteOneMemberReadAnother(t *testing.T) {
++	defer FailOnPanic(t)
++	for _, d := range []float64{1.5, -2.25, math.Pi, 1e300, math.Inf(-1)} {
++		var v Value
++		v.D = OpaqueF64(d)
++		if got, want := v.I, RefValueIFromD(d); got != want {
++			t.Errorf("Value: D = %v, then I = %d, want %d (clang)", d, got, want)
++		}
++		if got, want := readValueI(valueWithD(d)), RefValueIFromD(d); got != want {
++			t.Errorf("Value passed by value: D = %v, then I = %d, want %d (clang)", d, got, want)
++		}
++		v.I = OpaqueI32(-77)
++		if got, want := v.D, refValueDFromI(-77, d); math.Float64bits(got) != math.Float64bits(want) {
++			t.Errorf("Value: D = %v, I = -77, then D = %v, want %v (clang)", d, got, want)
++		}
++	}
++
++	var fb FloatBits
++	fb.F = OpaqueF32(-3.75)
++	if got, want := fb.Bits, refFloatBitsFromF(-3.75); got != want {
++		t.Errorf("FloatBits: F = -3.75, then Bits = %#x, want %#x (clang)", got, want)
++	}
++	fb.Bits = 0x7fc0_0001_4048_f5c3
++	if got, want := fb.F, refFloatBitsFFromBits(0x7fc0_0001_4048_f5c3); math.Float32bits(got) != math.Float32bits(want) {
++		t.Errorf("FloatBits: Bits set, then F = %v, want %v (clang)", got, want)
++	}
++
++	var m Mixed
++	m.H[0] = OpaqueU16(0xabcd)
++	m.B = 0x12
++	if got, want := m.H[0], refMixedH0AfterB(0xabcd, 0x12); got != want {
++		t.Errorf("Mixed: H[0] = 0xabcd, B = 0x12, then H[0] = %#x, want %#x (clang)", got, want)
++	}
++
++	var o Odd
++	o.C[0], o.C[1], o.C[4] = 0x34, 0x92, 0x77
++	if got, want := o.S, refOddSFromC(0x34, 0x92, 0x77); got != want {
++		t.Errorf("Odd: C set, then S = %d, want %d (clang)", got, want)
++	}
++
++	var w Wide
++	w.F = [3]float32{OpaqueF32(1.5), -0.5, 1e10}
++	var wantI int64
++	var wantD1 float64
++	refWideFromF(1.5, -0.5, 1e10, &wantI, &wantD1)
++	if w.I != wantI || math.Float64bits(w.D[1]) != math.Float64bits(wantD1) {
++		t.Errorf("Wide: F set, then I, D[1] = %#x, %v, want %#x, %v (clang)", w.I, w.D[1], wantI, wantD1)
++	}
++
++	var fl Flag
++	fl.B = true
++	if got, want := fl.N, refFlagNFromB(true); got != want {
++		t.Errorf("Flag: B = true, then N = %d, want %d (clang)", got, want)
++	}
++}
++
++func TestNestedUnionMembers(t *testing.T) {
++	defer FailOnPanic(t)
++	var n Nested
++	n.In.I = OpaqueI32(0x1234_5678 - 0x7fff_ffff)
++	var a int8
++	var q [2]uint16
++	refNestedFromIn(0x1234_5678-0x7fff_ffff, &a, &q)
++	if n.S.A != a || n.Q[0] != q[0] || n.Q[1] != q[1] {
++		t.Errorf("Nested: In.I set, then S.A, Q[0], Q[1] = %d, %#x, %#x, want %d, %#x, %#x (clang)", n.S.A, n.Q[0], n.Q[1], a, q[0], q[1])
++	}
++	if got := n.In.F; math.Float32bits(got) != uint32(n.In.I) {
++		t.Errorf("Nested: In.F bits = %#x, want those of In.I %#x", math.Float32bits(got), uint32(n.In.I))
++	}
++
++	var n2 Nested
++	n2.Q = [3]uint16{1, 0x2222, OpaqueU16(0x3333)}
++	if got, want := n2.S.B, refNestedBFromQ(1, 0x2222, 0x3333); got != want {
++		t.Errorf("Nested: Q set, then S.B = %#x, want %#x (clang)", got, want)
++	}
++
++	var out Outer
++	out.V[1].D = OpaqueF64(-6.5e-3)
++	if got, want := out.T.F[2], refOuterF2FromD(-6.5e-3); math.Float32bits(got) != math.Float32bits(want) {
++		t.Errorf("Outer: V[1].D set, then T.F[2] = %v, want %v (clang)", got, want)
++	}
++	if got, want := readTwelveF2(out.T), refOuterF2FromD(-6.5e-3); math.Float32bits(got) != math.Float32bits(want) {
++		t.Errorf("Outer.T passed by value: F[2] = %v, want %v (clang)", got, want)
++	}
++}
++
++func TestAccessThroughPointers(t *testing.T) {
++	defer FailOnPanic(t)
++	var v Value
++	p := &v
++	p.D = OpaqueF64(2.5)
++	if got, want := p.I, RefValueIFromD(2.5); got != want {
++		t.Errorf("through *Value: I = %d, want %d (clang)", got, want)
++	}
++	setValueI(p, 9)
++	if got, want := v.D, refValueDFromI(9, 2.5); math.Float64bits(got) != math.Float64bits(want) {
++		t.Errorf("after setting I through a pointer: D = %v, want %v (clang)", got, want)
++	}
++
++	var it Item
++	pv := &it.V
++	pv.D = OpaqueF64(-1.25)
++	if it.Kind != 0 {
++		t.Errorf("writing Item.V changed Item.Kind to %d", it.Kind)
++	}
++	if got, want := it.V.I, RefValueIFromD(-1.25); got != want {
++		t.Errorf("through &Item.V: I = %d, want %d (clang)", got, want)
++	}
++
++	items := make([]Item, 4)
++	for i := range items {
++		items[i].Kind = int32(i)
++		items[i].V.D = float64(i) + 0.5
++	}
++	for i := range items {
++		if items[i].Kind != int32(i) {
++			t.Errorf("items[%d].Kind = %d, want %d", i, items[i].Kind, i)
++		}
++		if got, want := items[i].V.I, RefValueIFromD(float64(i)+0.5); got != want {
++			t.Errorf("items[%d].V.I = %d, want %d (clang)", i, got, want)
++		}
++	}
++
++	recs := []Rec{{A: 1, Z: 2}, {A: 3, Z: 4}}
++	recs[1].M.H[0] = 0xffff
++	recs[1].M.B = 0
++	if recs[1].M.H[0] != 0xff00 || recs[1].A != 3 || recs[1].Z != 4 || recs[0].M.H[0] != 0 {
++		t.Errorf("recs = %+v, want H[0] 0xff00 in recs[1] and the other fields unchanged", recs)
++	}
++
++	pairs := [2]Pair{{X: 1, Y: 2}, {X: 3, Y: 4}}
++	pairs[0].T.I = OpaqueI32(-1)
++	pairs[0].T.I += 3
++	pairs[0].T.F[2] = 0.75
++	if pairs[0].T.I != 2 || pairs[0].X != 1 || pairs[0].Y != 2 || pairs[1].T.I != 0 {
++		t.Errorf("pairs = %+v, want T.I 2 in pairs[0] and the other fields unchanged", pairs)
++	}
++	if got := math.Float32bits(pairs[0].T.F[0]); got != 2 {
++		t.Errorf("pairs[0].T.F[0] bits = %#x, want 2", got)
++	}
++
++	var x Twelve
++	x.I = 5
++	x.F[0] *= 2 // compound assignment through the float view of the same bytes
++	if want := math.Float32bits(math.Float32frombits(5) * 2); uint32(x.I) != want {
++		t.Errorf("Twelve: I = 5, F[0] *= 2, then I = %#x, want %#x", x.I, want)
++	}
++}
++
++func TestEmbeddedMember(t *testing.T) {
++	defer FailOnPanic(t)
++	var e Emb
++	e.D = OpaqueF64(-2.75)
++	if got, want := e.I, refEmbIFromD(-2.75); got != want {
++		t.Errorf("Emb: D = -2.75, then I (promoted from IntF) = %#x, want %#x (clang)", got, want)
++	}
++	if got, want := e.IntF.I, refEmbIFromD(-2.75); got != want {
++		t.Errorf("Emb: D = -2.75, then IntF.I = %#x, want %#x (clang)", got, want)
++	}
++	e.F = OpaqueF32(1.5)
++	if got, want := math.Float64bits(e.D), uint64(math.Float32bits(1.5))|math.Float64bits(-2.75)&^0xffffffff; got != want {
++		t.Errorf("Emb: F = 1.5, then D bits = %#x, want %#x", got, want)
++	}
++	l := Emb{IntF: IntF{I: OpaqueI32(-2)}}
++	if got := math.Float64bits(l.D); got != 0xfffffffe {
++		t.Errorf("Emb{IntF: IntF{I: -2}}.D bits = %#x, want 0xfffffffe", got)
++	}
++}
++
++func TestEmbeddedPointerAndGenericMembers(t *testing.T) {
++	defer FailOnPanic(t)
++	var pe PtrEmb
++	if s := unsafe.Sizeof(pe); s != 8 {
++		t.Errorf("sizeof PtrEmb = %d, want 8", s)
++	}
++	if o1, o2 := unsafe.Offsetof(pe.Pt), unsafe.Offsetof(pe.N); o1 != 0 || o2 != 0 {
++		t.Errorf("PtrEmb: offsets of Pt, N = %d, %d, want 0, 0", o1, o2)
++	}
++	p, q := &Pt{X: 1.5, Y: 2}, &Pt{X: -4, Y: 8}
++	pe.Pt = p
++	if pe.N != uintptr(unsafe.Pointer(p)) {
++		t.Errorf("PtrEmb: Pt = p, then N = %#x, want %p", pe.N, p)
++	}
++	if pe.X != 1.5 || pe.Y != 2 {
++		t.Errorf("PtrEmb: Pt = &Pt{1.5, 2}, then promoted X, Y = %v, %v", pe.X, pe.Y)
++	}
++	pe.N = uintptr(unsafe.Pointer(q))
++	if pe.Pt != q || pe.X != -4 {
++		t.Errorf("PtrEmb: N = address of q, then Pt = %p (X %v), want %p", pe.Pt, pe.X, q)
++	}
++	runtime.KeepAlive(p)
++	runtime.KeepAlive(q)
++
++	var ge GenEmb
++	if s := unsafe.Sizeof(ge); s != 8 {
++		t.Errorf("sizeof GenEmb = %d, want 8", s)
++	}
++	if o1, o2, o3 := unsafe.Offsetof(ge.GPair), unsafe.Offsetof(ge.D), unsafe.Offsetof(ge.B); o1 != 0 || o2 != 0 || o3 != 4 {
++		t.Errorf("GenEmb: offsets of GPair, D, B = %d, %d, %d, want 0, 0, 4", o1, o2, o3)
++	}
++	ge.A, ge.B = OpaqueI32(3), 5
++	if got := math.Float64bits(ge.D); got != 5<<32|3 {
++		t.Errorf("GenEmb: A, B = 3, 5, then D bits = %#x, want 0x500000003", got)
++	}
++	ge.D = OpaqueF64(-2.75)
++	bits := math.Float64bits(-2.75)
++	if ge.A != int32(uint32(bits)) || ge.B != int32(uint32(bits>>32)) {
++		t.Errorf("GenEmb: D = -2.75, then A, B = %#x, %#x, want %#x, %#x", ge.A, ge.B, uint32(bits), uint32(bits>>32))
++	}
++}
+diff --git a/test/cunion_4f7a/cabi/cabi_b81c2e_test.go b/test/cunion_4f7a/cabi/cabi_b81c2e_test.go
+new file mode 100644
+index 000000000..793823e08
+--- /dev/null
++++ b/test/cunion_4f7a/cabi/cabi_b81c2e_test.go
+@@ -0,0 +1,343 @@
++//go:build llgo && amd64 && linux
++
++package cabi
++
++import (
++	"math"
++	"runtime"
++	"testing"
++	"unsafe"
++
++	cu "github.com/xgo-dev/llgo/test/cunion_4f7a"
++)
++
++func sse8(d float64) cu.SSE8 {
++	var u cu.SSE8
++	u.D = d
++	return u
++}
++
++func TestCCallsWithIntegerUnions(t *testing.T) {
++	defer cu.FailOnPanic(t)
++	var v cu.Value
++	v.D = cu.OpaqueF64(3.25)
++	if got := abiValueAsDouble(v); got != 3.25 {
++		t.Errorf("abi_value_as_double = %v, want 3.25", got)
++	}
++	r := abiValueFromDouble(cu.OpaqueF64(-0.5))
++	if r.D != -0.5 || r.I != cu.RefValueIFromD(-0.5) {
++		t.Errorf("abi_value_from_double(-0.5) = {I: %d, D: %v}", r.I, r.D)
++	}
++	buf := []byte("union")
++	var pv cu.Value
++	pv.P = &buf[0]
++	if got := abiValuePtr(cu.OpaqueI32(2), pv); got != &buf[2] {
++		t.Errorf("abi_value_ptr = %p, want %p", got, &buf[2])
++	}
++
++	u := abiIntFAdd(cu.IntF{I: cu.OpaqueI32(40)}, 2)
++	if u.I != 42 {
++		t.Errorf("abi_intf_add = %d, want 42", u.I)
++	}
++	var f cu.IntF
++	f.F = 1.5
++	if got := abiIntFF(f, 2); got != 3 {
++		t.Errorf("abi_intf_f = %v, want 3", got)
++	}
++	ints := make([]cu.IntF, 8)
++	for i := range ints {
++		ints[i].I = int32(i + 1)
++	}
++	if got := abiManyIntF(ints[0], ints[1], ints[2], ints[3], ints[4], ints[5], ints[6], ints[7]); got != 204 {
++		t.Errorf("abi_many_intf = %d, want 204", got)
++	}
++}
++
++func TestCCallsWithFloatUnions(t *testing.T) {
++	defer cu.FailOnPanic(t)
++	var u cu.SSE8
++	u.F[0], u.F[1] = 1.5, -2
++	s := abiSSE8Scale(u, 4)
++	if s.F[0] != 6 || s.F[1] != -8 {
++		t.Errorf("abi_sse8_scale = %v, want [6 -8]", s.F)
++	}
++	if got := abiSSE8D(cu.OpaqueI32(3), sse8(0.25), 8); got != 5 {
++		t.Errorf("abi_sse8_d = %v, want 5", got)
++	}
++	vals := make([]cu.SSE8, 9)
++	want := 0.0
++	for i := range vals {
++		vals[i] = sse8(float64(i) + 0.5)
++		want += float64(i+1) * (float64(i) + 0.5)
++	}
++	if got := abiManySSE8(vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], vals[6], vals[7], vals[8]); got != want {
++		t.Errorf("abi_many_sse8 = %v, want %v", got, want)
++	}
++}
++
++func TestCCallsWithMixedAndLargeUnions(t *testing.T) {
++	defer cu.FailOnPanic(t)
++	var w cu.Wide
++	w.I = int64(cu.OpaqueI32(-3))
++	w.D[1] = 0.5
++	if got := abiWideSum(w); got != -2.5 {
++		t.Errorf("abi_wide_sum = %v, want -2.5", got)
++	}
++	m := abiWideMake(0x1234_5678_9abc, -1.75)
++	if m.I != 0x1234_5678_9abc || m.D[1] != -1.75 || math.Float64bits(m.D[0]) != 0x1234_5678_9abc {
++		t.Errorf("abi_wide_make = {I: %#x, D: %v}", m.I, m.D)
++	}
++
++	g := abiBigMake(1, cu.OpaqueF64(2), 4)
++	if g.D != [3]float64{1, 2, 4} || g.L != int64(math.Float64bits(1)) {
++		t.Errorf("abi_big_make = %v", g.D)
++	}
++	if got := abiBigSum(g, 10); got != 17 {
++		t.Errorf("abi_big_sum = %v, want 17", got)
++	}
++
++	tw := abiTwelveMake(cu.OpaqueI32(7), 0.5, 2.25)
++	if tw.I != 7 || tw.F[1] != 0.5 || tw.F[2] != 2.25 {
++		t.Errorf("abi_twelve_make = {I: %d, F: %v}", tw.I, tw.F)
++	}
++	if got := abiTwelveSum(tw); got != 9.75 {
++		t.Errorf("abi_twelve_sum = %v, want 9.75", got)
++	}
++
++	var o cu.Outer
++	o.T.I = cu.OpaqueI32(6)
++	o.V[1].D = 0.125
++	if got := abiOuterSum(o); got != 6.125 {
++		t.Errorf("abi_outer_sum = %v, want 6.125", got)
++	}
++}
++
++func TestCCallsWithStructsHoldingUnions(t *testing.T) {
++	defer cu.FailOnPanic(t)
++	it := abiItemMake(cu.OpaqueI32(5), 0.75)
++	if it.Kind != 5 || it.V.D != 0.75 {
++		t.Errorf("abi_item_make = {Kind: %d, V.D: %v}", it.Kind, it.V.D)
++	}
++	if got := abiItemSum(cu.Item{Kind: 2, V: cu.Value{D: cu.OpaqueF64(0.5)}}); got != 2.5 {
++		t.Errorf("abi_item_sum = %v, want 2.5", got)
++	}
++	b := abiSSEBoxMake(cu.OpaqueI32(-1), 3, 4)
++	if b.K != -1 || b.U.F != [2]float32{3, 4} {
++		t.Errorf("abi_ssebox_make = {K: %d, U.F: %v}", b.K, b.U.F)
++	}
++	if got, want := abiSSEBoxSum(cu.SSEBox{K: 2, U: sse8(0.25)}), 2.25; got != want {
++		t.Errorf("abi_ssebox_sum = %v, want %v", got, want)
++	}
++	var mb cu.MixBox
++	mb.F = 0.5
++	mb.U.I = cu.OpaqueI32(3)
++	if got := abiMixBoxSum(mb); got != 3.5 {
++		t.Errorf("abi_mixbox_sum = %v, want 3.5", got)
++	}
++}
++
++func TestCFunctionsWriteThroughPointers(t *testing.T) {
++	defer cu.FailOnPanic(t)
++	var v cu.Value
++	abiValueFill(&v, cu.OpaqueF64(-8.5))
++	if v.I != cu.RefValueIFromD(-8.5) {
++		t.Errorf("after abi_value_fill: I = %d, want %d", v.I, cu.RefValueIFromD(-8.5))
++	}
++	var p cu.Pair
++	p.X, p.Y = 1, 2
++	abiTwelveFill(&p.T, 3, 1.5)
++	if p.X != 1 || p.Y != 2 || p.T.I != 3 || p.T.F[2] != 1.5 || math.Float32bits(p.T.F[0]) != 3 {
++		t.Errorf("after abi_twelve_fill: %+v", p)
++	}
++}
++
++func TestCCallsWithFloatOnlyMemberUnions(t *testing.T) {
++	defer cu.FailOnPanic(t)
++	var v cu.Vec
++	v.V = cu.Pt{X: 1.5, Y: cu.OpaqueF32(2.25)}
++	if got := abiVecSum(v); got != 3.75 {
++		t.Errorf("abi_vec_sum(Vec{V: Pt{1.5, 2.25}}) = %v, want 3.75", got)
++	}
++	if m := abiVecMake(cu.OpaqueF32(0.5), -4); m.V != (cu.Pt{X: 0.5, Y: -4}) {
++		t.Errorf("abi_vec_make(0.5, -4).V = %+v", m.V)
++	}
++
++	var q cu.Vec16
++	q.Q = cu.Quad{A: 1, B: 2, C: 4, D: cu.OpaqueF32(8)}
++	if got := abiVec16Sum(q); got != 15 {
++		t.Errorf("abi_vec16_sum(Vec16{Q: Quad{1, 2, 4, 8}}) = %v, want 15", got)
++	}
++	if m := abiVec16Make(1, cu.OpaqueF32(2), 3, 4); m.Q != (cu.Quad{A: 1, B: 2, C: 3, D: 4}) {
++		t.Errorf("abi_vec16_make(1, 2, 3, 4).Q = %+v", m.Q)
++	}
++
++	var si cu.SseInt
++	si.S = cu.DI{D: 0.5, I: int64(cu.OpaqueI32(-3))}
++	if got := abiSseIntSum(si); got != -2.5 {
++		t.Errorf("abi_sseint_sum(SseInt{S: DI{0.5, -3}}) = %v, want -2.5", got)
++	}
++	if m := abiSseIntMake(cu.OpaqueF64(1.25), 1<<40); m.S != (cu.DI{D: 1.25, I: 1 << 40}) || math.Float64bits(m.F[1]) != 1<<40 {
++		t.Errorf("abi_sseint_make(1.25, 1<<40) = {S: %+v, F[1] bits: %#x}", m.S, math.Float64bits(m.F[1]))
++	}
++
++	var iu cu.InnerU
++	iu.U.F = [2]float32{0.25, cu.OpaqueF32(-1)}
++	if got := abiInnerUSum(iu); got != -0.75 {
++		t.Errorf("abi_inneru_sum(InnerU{U.F: [0.25 -1]}) = %v, want -0.75", got)
++	}
++	if m := abiInnerUMake(cu.OpaqueF32(3), 0.5); m.U.F != [2]float32{3, 0.5} || m.F != 3 {
++		t.Errorf("abi_inneru_make(3, 0.5) = {U.F: %v, F: %v}", m.U.F, m.F)
++	}
++}
++
++func TestCCallsWithSmallAndOddUnions(t *testing.T) {
++	defer cu.FailOnPanic(t)
++	var m cu.Mixed
++	m.H = [3]uint16{0x100, 2, cu.OpaqueU16(0x30)}
++	if got := abiMixedSum(m); got != 0x130 {
++		t.Errorf("abi_mixed_sum(Mixed{H: [0x100 2 0x30]}) = %#x, want 0x130", got)
++	}
++	if r := abiMixedMake(0xabcd, 2, 3); r.H != [3]uint16{0xabcd, 2, 3} || r.B != 0xcd {
++		t.Errorf("abi_mixed_make(0xabcd, 2, 3) = {H: %#x, B: %#x}", r.H, r.B)
++	}
++
++	var o cu.Odd
++	o.C = [5]byte{1, 0, 0, 0, 5}
++	if got := abiOddSum(o); got != 1281 {
++		t.Errorf("abi_odd_sum(Odd{C: [1 0 0 0 5]}) = %d, want 1281", got)
++	}
++	if r := abiOddMake(int16(cu.OpaqueI32(-2))); r.S != -2 || r.C != [5]byte{0xfe, 0xff} {
++		t.Errorf("abi_odd_make(-2) = {S: %d, C: %#x}", r.S, r.C)
++	}
++
++	var f cu.Flag
++	f.B = true
++	if got := abiFlagN(f); got != 1 {
++		t.Errorf("abi_flag_n(Flag{B: true}) = %d, want 1 (clang stores true as 1)", got)
++	}
++	if r := abiFlagMake(true); !r.B || r.N != 1 {
++		t.Errorf("abi_flag_make(true) = {B: %v, N: %d}", r.B, r.N)
++	}
++
++	var fb cu.FloatBits
++	fb.Bits = uint64(math.Float32bits(1.5))
++	if got := abiFloatBitsF(fb); got != 1.5 {
++		t.Errorf("abi_floatbits_f(FloatBits{Bits: bits of 1.5}) = %v, want 1.5", got)
++	}
++	if r := abiFloatBitsMake(-3.75); r.F != -3.75 || r.Bits != uint64(math.Float32bits(-3.75)) {
++		t.Errorf("abi_floatbits_make(-3.75) = {F: %v, Bits: %#x}", r.F, r.Bits)
++	}
++
++	var n cu.Nested
++	n.S = cu.NestedPair{A: -3, B: cu.OpaqueI32(1000)}
++	if got := abiNestedSum(n); got != 997 {
++		t.Errorf("abi_nested_sum(Nested{S: {-3, 1000}}) = %d, want 997", got)
++	}
++	if r := abiNestedMake(5, -7); r.S != (cu.NestedPair{A: 5, B: -7}) {
++		t.Errorf("abi_nested_make(5, -7).S = %+v", r.S)
++	}
++
++	var e cu.Emb
++	e.D = cu.OpaqueF64(-2.75)
++	if got, want := abiEmbI(e), int32(uint32(math.Float64bits(-2.75))); got != want {
++		t.Errorf("abi_emb_i(Emb{D: -2.75}) = %#x, want %#x", got, want)
++	}
++	if r := abiEmbMake(0.5); r.D != 0.5 || r.I != int32(uint32(math.Float64bits(0.5))) {
++		t.Errorf("abi_emb_make(0.5) = {D: %v, I: %#x}", r.D, r.I)
++	}
++
++	var ty cu.Tiny
++	ty.B = [3]byte{1, 2, byte(cu.OpaqueI32(3))}
++	if got := abiTinySum(ty); got != 6 {
++		t.Errorf("abi_tiny_sum(Tiny{B: [1 2 3]}) = %d, want 6", got)
++	}
++	if r := abiTinyMake(7, 8, 9); r.B != [3]byte{7, 8, 9} || r.C != 7 {
++		t.Errorf("abi_tiny_make(7, 8, 9) = {B: %v, C: %d}", r.B, r.C)
++	}
++
++	buf := make([]byte, 8)
++	var pd cu.PtrD
++	pd.P = &buf[0]
++	if got := abiPtrDP(pd, cu.OpaqueI32(3)); got != &buf[3] {
++		t.Errorf("abi_ptrd_p(PtrD{P: &buf[0]}, 3) = %p, want %p", got, &buf[3])
++	}
++	if r := abiPtrDMake(&buf[5]); r.P != &buf[5] || math.Float64bits(r.D) != uint64(uintptr(unsafe.Pointer(&buf[5]))) {
++		t.Errorf("abi_ptrd_make(&buf[5]) = {P: %p, D bits: %#x}", r.P, math.Float64bits(r.D))
++	}
++
++	var bf cu.BoolF
++	bf.F = cu.OpaqueF32(1.5)
++	if got := abiBoolFF(bf); got != 1.5 {
++		t.Errorf("abi_boolf_f(BoolF{F: 1.5}) = %v, want 1.5", got)
++	}
++	var bt cu.BoolF
++	bt.B = true
++	if !abiBoolFB(bt) {
++		t.Error("abi_boolf_b(BoolF{B: true}) = false")
++	}
++	if r := abiBoolFMake(true); !r.B || math.Float32bits(r.F) != 1 {
++		t.Errorf("abi_boolf_make(true) = {B: %v, F bits: %#x}", r.B, math.Float32bits(r.F))
++	}
++
++	var kt cu.KTwelve
++	kt.K = cu.OpaqueI32(3)
++	kt.T.F[1], kt.T.F[2] = 0.5, 2.25
++	if got := abiKTwelveSum(kt); got != 5.75 {
++		t.Errorf("abi_ktwelve_sum(KTwelve{K: 3, T.F: [_ 0.5 2.25]}) = %v, want 5.75", got)
++	}
++	if r := abiKTwelveMake(4, 1.5, -1); r.K != 4 || r.T.F != [3]float32{0, 1.5, -1} {
++		t.Errorf("abi_ktwelve_make(4, 1.5, -1) = {K: %d, T.F: %v}", r.K, r.T.F)
++	}
++}
++
++func TestQualifiedAndPointerEmbeddedMembers(t *testing.T) {
++	defer cu.FailOnPanic(t)
++	var u QU
++	var l QLast
++	var pu QPU
++	sizes := []struct {
++		name    string
++		v, want uintptr
++	}{
++		{"sizeof QU", unsafe.Sizeof(u), 8}, {"offsetof QU.IntF", unsafe.Offsetof(u.IntF), 0}, {"offsetof QU.D", unsafe.Offsetof(u.D), 0},
++		{"sizeof QLast", unsafe.Sizeof(l), 8}, {"offsetof QLast.D", unsafe.Offsetof(l.D), 0}, {"offsetof QLast.IntF", unsafe.Offsetof(l.IntF), 0},
++		{"sizeof QPU", unsafe.Sizeof(pu), 8}, {"offsetof QPU.Pt", unsafe.Offsetof(pu.Pt), 0}, {"offsetof QPU.N", unsafe.Offsetof(pu.N), 0},
++	}
++	for _, s := range sizes {
++		if s.v != s.want {
++			t.Errorf("%s = %d, want %d", s.name, s.v, s.want)
++		}
++	}
++
++	u.D = cu.OpaqueF64(-2.75)
++	if got, want := u.I, int32(uint32(math.Float64bits(-2.75))); got != want {
++		t.Errorf("QU: D = -2.75, then promoted I = %#x, want %#x", got, want)
++	}
++	l.F = 1.5
++	if got := math.Float64bits(l.D); got != uint64(math.Float32bits(1.5)) {
++		t.Errorf("QLast: F = 1.5, then D bits = %#x, want %#x", got, math.Float32bits(1.5))
++	}
++
++	if got, want := abiQUI(u), int32(uint32(math.Float64bits(-2.75))); got != want {
++		t.Errorf("abi_qu_i(QU{D: -2.75}) = %#x, want %#x", got, want)
++	}
++	if r := abiQUMake(0.5); r.D != 0.5 || r.I != int32(uint32(math.Float64bits(0.5))) {
++		t.Errorf("abi_qu_make(0.5) = {D: %v, I: %#x}", r.D, r.I)
++	}
++
++	p := &cu.Pt{X: 2.5, Y: -1}
++	pu.Pt = p
++	if pu.N != uintptr(unsafe.Pointer(p)) {
++		t.Errorf("QPU: Pt = p, then N = %#x, want %p", pu.N, p)
++	}
++	if got := abiQPUN(pu); got != uintptr(unsafe.Pointer(p)) {
++		t.Errorf("abi_qpu_n(QPU{Pt: p}) = %#x, want %p", got, p)
++	}
++	if got := abiQPUX(pu); got != 2.5 {
++		t.Errorf("abi_qpu_x(QPU{Pt: &Pt{2.5, -1}}) = %v, want 2.5", got)
++	}
++	if r := abiQPUMake(p); r.Pt != p || r.N != uintptr(unsafe.Pointer(p)) || r.Y != -1 {
++		t.Errorf("abi_qpu_make(p) = {Pt: %p, N: %#x}, want %p", r.Pt, r.N, p)
++	}
++	runtime.KeepAlive(p)
++}
+diff --git a/test/cunion_4f7a/cabi/decls_b81c2e.go b/test/cunion_4f7a/cabi/decls_b81c2e.go
+new file mode 100644
+index 000000000..82bd9b469
+--- /dev/null
++++ b/test/cunion_4f7a/cabi/decls_b81c2e.go
+@@ -0,0 +1,208 @@
++//go:build llgo && amd64 && linux
++
++// Package cabi checks calls to C functions that take and return unions, and
++// structs holding unions, by value.
++package cabi
++
++import (
++	_ "unsafe"
++
++	cu "github.com/xgo-dev/llgo/test/cunion_4f7a"
++)
++
++//go:linkname abiValueAsDouble C.abi_value_as_double
++func abiValueAsDouble(v cu.Value) float64
++
++//go:linkname abiValueFromDouble C.abi_value_from_double
++func abiValueFromDouble(d float64) cu.Value
++
++//go:linkname abiValuePtr C.abi_value_ptr
++func abiValuePtr(pad int32, v cu.Value) *byte
++
++//go:linkname abiItemMake C.abi_item_make
++func abiItemMake(kind int32, d float64) cu.Item
++
++//go:linkname abiItemSum C.abi_item_sum
++func abiItemSum(it cu.Item) float64
++
++//go:linkname abiSSE8Scale C.abi_sse8_scale
++func abiSSE8Scale(u cu.SSE8, k float32) cu.SSE8
++
++//go:linkname abiSSE8D C.abi_sse8_d
++func abiSSE8D(a int32, u cu.SSE8, b float64) float64
++
++//go:linkname abiIntFAdd C.abi_intf_add
++func abiIntFAdd(u cu.IntF, k int32) cu.IntF
++
++//go:linkname abiIntFF C.abi_intf_f
++func abiIntFF(u cu.IntF, k float32) float32
++
++//go:linkname abiWideSum C.abi_wide_sum
++func abiWideSum(w cu.Wide) float64
++
++//go:linkname abiWideMake C.abi_wide_make
++func abiWideMake(i int64, hi float64) cu.Wide
++
++//go:linkname abiBigMake C.abi_big_make
++func abiBigMake(a, b, c float64) cu.Big
++
++//go:linkname abiBigSum C.abi_big_sum
++func abiBigSum(g cu.Big, k int64) float64
++
++//go:linkname abiTwelveMake C.abi_twelve_make
++func abiTwelveMake(i int32, f1, f2 float32) cu.Twelve
++
++//go:linkname abiTwelveSum C.abi_twelve_sum
++func abiTwelveSum(t cu.Twelve) float32
++
++//go:linkname abiSSEBoxMake C.abi_ssebox_make
++func abiSSEBoxMake(k int32, f0, f1 float32) cu.SSEBox
++
++//go:linkname abiSSEBoxSum C.abi_ssebox_sum
++func abiSSEBoxSum(b cu.SSEBox) float64
++
++//go:linkname abiMixBoxSum C.abi_mixbox_sum
++func abiMixBoxSum(b cu.MixBox) float32
++
++//go:linkname abiOuterSum C.abi_outer_sum
++func abiOuterSum(o cu.Outer) float64
++
++//go:linkname abiManySSE8 C.abi_many_sse8
++func abiManySSE8(a, b, c, d, e, f, g, h, i cu.SSE8) float64
++
++//go:linkname abiManyIntF C.abi_many_intf
++func abiManyIntF(a, b, c, d, e, f, g, h cu.IntF) int64
++
++//go:linkname abiValueFill C.abi_value_fill
++func abiValueFill(v *cu.Value, d float64)
++
++//go:linkname abiTwelveFill C.abi_twelve_fill
++func abiTwelveFill(t *cu.Twelve, i int32, f2 float32)
++
++//go:linkname abiVecSum C.abi_vec_sum
++func abiVecSum(u cu.Vec) float32
++
++//go:linkname abiVecMake C.abi_vec_make
++func abiVecMake(x, y float32) cu.Vec
++
++//go:linkname abiVec16Sum C.abi_vec16_sum
++func abiVec16Sum(u cu.Vec16) float32
++
++//go:linkname abiVec16Make C.abi_vec16_make
++func abiVec16Make(a, b, c, d float32) cu.Vec16
++
++//go:linkname abiSseIntSum C.abi_sseint_sum
++func abiSseIntSum(u cu.SseInt) float64
++
++//go:linkname abiSseIntMake C.abi_sseint_make
++func abiSseIntMake(d float64, i int64) cu.SseInt
++
++//go:linkname abiInnerUSum C.abi_inneru_sum
++func abiInnerUSum(u cu.InnerU) float32
++
++//go:linkname abiInnerUMake C.abi_inneru_make
++func abiInnerUMake(f0, f1 float32) cu.InnerU
++
++//go:linkname abiMixedSum C.abi_mixed_sum
++func abiMixedSum(m cu.Mixed) uint16
++
++//go:linkname abiMixedMake C.abi_mixed_make
++func abiMixedMake(a, b, c uint16) cu.Mixed
++
++//go:linkname abiOddSum C.abi_odd_sum
++func abiOddSum(o cu.Odd) int32
++
++//go:linkname abiOddMake C.abi_odd_make
++func abiOddMake(s int16) cu.Odd
++
++//go:linkname abiFlagN C.abi_flag_n
++func abiFlagN(f cu.Flag) uint32
++
++//go:linkname abiFlagMake C.abi_flag_make
++func abiFlagMake(b bool) cu.Flag
++
++//go:linkname abiFloatBitsF C.abi_floatbits_f
++func abiFloatBitsF(u cu.FloatBits) float32
++
++//go:linkname abiFloatBitsMake C.abi_floatbits_make
++func abiFloatBitsMake(f float32) cu.FloatBits
++
++//go:linkname abiNestedSum C.abi_nested_sum
++func abiNestedSum(n cu.Nested) int32
++
++//go:linkname abiNestedMake C.abi_nested_make
++func abiNestedMake(a int8, b int32) cu.Nested
++
++//go:linkname abiEmbI C.abi_emb_i
++func abiEmbI(e cu.Emb) int32
++
++//go:linkname abiEmbMake C.abi_emb_make
++func abiEmbMake(d float64) cu.Emb
++
++//go:linkname abiTinySum C.abi_tiny_sum
++func abiTinySum(t cu.Tiny) int32
++
++//go:linkname abiTinyMake C.abi_tiny_make
++func abiTinyMake(x, y, z uint8) cu.Tiny
++
++//go:linkname abiPtrDP C.abi_ptrd_p
++func abiPtrDP(u cu.PtrD, off int32) *byte
++
++//go:linkname abiPtrDMake C.abi_ptrd_make
++func abiPtrDMake(p *byte) cu.PtrD
++
++//go:linkname abiBoolFF C.abi_boolf_f
++func abiBoolFF(u cu.BoolF) float32
++
++//go:linkname abiBoolFB C.abi_boolf_b
++func abiBoolFB(u cu.BoolF) bool
++
++//go:linkname abiBoolFMake C.abi_boolf_make
++func abiBoolFMake(b bool) cu.BoolF
++
++//go:linkname abiKTwelveSum C.abi_ktwelve_sum
++func abiKTwelveSum(k cu.KTwelve) float32
++
++//go:linkname abiKTwelveMake C.abi_ktwelve_make
++func abiKTwelveMake(k int32, f1, f2 float32) cu.KTwelve
++
++// QU is union { IntF in; double d; }, with the IntF member, a type of another
++// package, embedded.
++//
++//llgo:union
++type QU struct {
++	cu.IntF
++	D float64
++}
++
++// QLast is QU with the members in the other order.
++//
++//llgo:union
++type QLast struct {
++	D float64
++	cu.IntF
++}
++
++// QPU is union { Pt *p; uintptr_t n; }, with the *Pt member, a pointer to a
++// type of another package, embedded.
++//
++//llgo:union
++type QPU struct {
++	*cu.Pt
++	N uintptr
++}
++
++//go:linkname abiQUI C.abi_qu_i
++func abiQUI(u QU) int32
++
++//go:linkname abiQUMake C.abi_qu_make
++func abiQUMake(d float64) QU
++
++//go:linkname abiQPUN C.abi_qpu_n
++func abiQPUN(u QPU) uintptr
++
++//go:linkname abiQPUX C.abi_qpu_x
++func abiQPUX(u QPU) float32
++
++//go:linkname abiQPUMake C.abi_qpu_make
++func abiQPUMake(p *cu.Pt) QPU
+diff --git a/test/cunion_4f7a/equal_b81c2e_test.go b/test/cunion_4f7a/equal_b81c2e_test.go
+new file mode 100644
+index 000000000..24c69b6a3
+--- /dev/null
++++ b/test/cunion_4f7a/equal_b81c2e_test.go
+@@ -0,0 +1,118 @@
++//go:build llgo && amd64 && linux
++
++package cunion
++
++import (
++	"math"
++	"testing"
++)
++
++// valuePair returns two Values with the same bytes, written through
++// different members.
++func valuePair() (a, b Value) {
++	a.I = OpaqueI32(5)
++	b.D = math.Float64frombits(5)
++	return
++}
++
++func TestEqualityComparesBytes(t *testing.T) {
++	defer FailOnPanic(t)
++	a, b := valuePair()
++	if !(a == b) || a != b {
++		t.Error("Values with equal bytes written through I and D compare unequal")
++	}
++	var c Value
++	c.D = math.Float64frombits(0x1_0000_0005) // same I, different upper bytes
++	if a == c || !(a != c) {
++		t.Error("Values whose bytes differ compare equal")
++	}
++	if c.I != a.I {
++		t.Fatalf("c.I = %d, want %d", c.I, a.I)
++	}
++
++	// Float members compare as bytes too.
++	var nan Value
++	nan.D = math.Float64frombits(0x7ff8_0000_0000_0123)
++	nan2 := nan
++	if nan != nan2 {
++		t.Error("a Value holding a NaN differs from its copy")
++	}
++	zero, negZero := Value{D: OpaqueF64(0)}, Value{D: math.Copysign(0, -1)}
++	if zero == negZero {
++		t.Error("Values holding 0.0 and -0.0 (different bytes) compare equal")
++	}
++
++	var s1, s2 SSE8
++	s1.F[0], s1.F[1] = float32(math.NaN()), 1
++	s2.D = s1.D
++	if s1 != s2 {
++		t.Error("SSE8 values with equal bytes compare unequal")
++	}
++
++	// Aggregates holding unions.
++	if (Item{1, a}) != (Item{1, b}) || (Item{1, a}) == (Item{1, c}) {
++		t.Error("comparison of Items holding unions does not follow the bytes of the unions")
++	}
++	if ([2]Value{a, nan}) != ([2]Value{b, nan2}) || ([2]Value{a, a}) == ([2]Value{a, c}) {
++		t.Error("comparison of arrays of unions does not follow the bytes of the unions")
++	}
++	var n1, n2 Nested
++	n1.In.I = 0x0102_0304
++	n2.Q[0], n2.Q[1] = 0x0304, 0x0102
++	if n1 != n2 {
++		t.Error("Nested values with equal bytes written through In and Q compare unequal")
++	}
++	n2.Q[2] = 1
++	if n1 == n2 {
++		t.Error("Nested values whose last bytes differ compare equal")
++	}
++}
++
++func TestUnionMapKeys(t *testing.T) {
++	defer FailOnPanic(t)
++	a, b := valuePair()
++	m := map[Value]int{a: 1}
++	if got, ok := m[b]; !ok || got != 1 {
++		t.Errorf("m[b] = %d, %v; want 1, true (b has the bytes of key a)", got, ok)
++	}
++	var c Value
++	c.D = math.Float64frombits(0x1_0000_0005)
++	if _, ok := m[c]; ok {
++		t.Error("m[c] found a key whose bytes differ")
++	}
++	m[c] = 2
++	m[b] = 3
++	if len(m) != 2 || m[a] != 3 || m[c] != 2 {
++		t.Errorf("map = %v, want 2 entries a:3 c:2", m)
++	}
++	var nan Value
++	nan.D = math.Float64frombits(0x7ff8_0000_0000_0123)
++	m[nan] = 4
++	m[nan] = 5
++	if len(m) != 3 || m[nan] != 5 {
++		t.Errorf("a Value holding a NaN is not found again as a key: len %d, m[nan] = %d", len(m), m[nan])
++	}
++	delete(m, b)
++	if _, ok := m[a]; ok || len(m) != 2 {
++		t.Error("delete with a key of equal bytes did not remove the entry")
++	}
++
++	items := map[Item]string{{Kind: 1, V: a}: "a"}
++	if items[Item{Kind: 1, V: b}] != "a" || items[Item{Kind: 2, V: b}] != "" {
++		t.Errorf("map with Item keys: lookups = %q, %q", items[Item{Kind: 1, V: b}], items[Item{Kind: 2, V: b}])
++	}
++	twelves := make(map[Twelve]int)
++	for i := 0; i < 100; i++ {
++		var k Twelve
++		k.I = int32(i)
++		twelves[k] = i
++	}
++	for i := 0; i < 100; i++ {
++		var k Twelve
++		k.F[0] = math.Float32frombits(uint32(i))
++		if got, ok := twelves[k]; !ok || got != i {
++			t.Errorf("twelves[key %d written through F] = %d, %v", i, got, ok)
++			break
++		}
++	}
++}
+diff --git a/test/cunion_4f7a/equal_runtime_b81c2e_test.go b/test/cunion_4f7a/equal_runtime_b81c2e_test.go
+new file mode 100644
+index 000000000..12b4bf4e3
+--- /dev/null
++++ b/test/cunion_4f7a/equal_runtime_b81c2e_test.go
+@@ -0,0 +1,121 @@
++//go:build llgo && amd64 && linux
++
++package cunion
++
++import (
++	"math"
++	"testing"
++)
++
++// Structs holding a union next to a field that is not plain memory (a string,
++// a float, an interface, a complex number). Go compares such structs field by
++// field, and the union field compares as its bytes.
++type (
++	strKey struct {
++		S string
++		V Value
++	}
++	floatKey struct {
++		F float64
++		V Value
++	}
++	ifaceKey struct {
++		X any
++		V Value
++	}
++	complexKey struct {
++		V SSE8
++		C complex64
++	}
++	arrayKey struct {
++		S string
++		A [2]Value
++	}
++	deepKey struct {
++		S  string
++		In struct {
++			F  float32
++			It Item
++		}
++	}
++)
++
++// checkKeyEquality checks that k equals same and differs from diff with ==,
++// through interfaces, as a map key, as a key of map[any], in a type switch
++// and in an array.
++func checkKeyEquality[K comparable](t *testing.T, name string, k, same, diff K) {
++	t.Helper()
++	if !(k == same) || k == diff {
++		t.Errorf("%s: k == same is %v, k == diff is %v; want true, false", name, k == same, k == diff)
++	}
++	if any(k) != any(same) {
++		t.Errorf("%s: any(k) != any(same), although k == same", name)
++	}
++	if any(k) == any(diff) {
++		t.Errorf("%s: any(k) == any(diff), although their unions hold different bytes", name)
++	}
++
++	m := map[K]int{k: 1}
++	if got, ok := m[same]; !ok || got != 1 {
++		t.Errorf("%s: m[same] = %d, %v; want 1, true", name, got, ok)
++	}
++	m[same] = 2
++	if len(m) != 1 || m[k] != 2 {
++		t.Errorf("%s: storing under same added an entry: len %d, m[k] = %d", name, len(m), m[k])
++	}
++	if _, ok := m[diff]; ok {
++		t.Errorf("%s: m[diff] found the entry stored under k", name)
++	}
++	m[diff] = 3
++	delete(m, same)
++	if _, ok := m[k]; ok || len(m) != 1 || m[diff] != 3 {
++		t.Errorf("%s: delete(m, same) left len %d, m[diff] = %d", name, len(m), m[diff])
++	}
++
++	ma := map[any]int{k: 1, [1]K{k}: 2}
++	if ma[same] != 1 || ma[[1]K{same}] != 2 {
++		t.Errorf("%s: map[any] lookups with same = %d, %d; want 1, 2", name, ma[same], ma[[1]K{same}])
++	}
++	if _, ok := ma[diff]; ok {
++		t.Errorf("%s: map[any] found diff", name)
++	}
++
++	switch x := any(same); x {
++	case any(k):
++	default:
++		t.Errorf("%s: switch on any(same) does not match case any(k)", name)
++	}
++}
++
++func TestStructsHoldingUnionsCompareUnionsAsBytes(t *testing.T) {
++	defer FailOnPanic(t)
++	// nan and nan2 hold the same NaN bytes; a and b hold the same bytes
++	// written through different members; c and the zeros differ in bytes.
++	var nan, nan2, c Value
++	nan.D = math.Float64frombits(0x7ff8_0000_0000_0123)
++	nan2 = nan
++	a, b := valuePair()
++	c.D = math.Float64frombits(0x1_0000_0005)
++	zero, negZero := Value{D: OpaqueF64(0)}, Value{D: math.Copysign(0, -1)}
++
++	checkKeyEquality(t, "strKey NaN", strKey{"k", nan}, strKey{"k", nan2}, strKey{"k", c})
++	checkKeyEquality(t, "strKey members", strKey{"k", a}, strKey{"k", b}, strKey{"k", c})
++	checkKeyEquality(t, "strKey zeros", strKey{"k", zero}, strKey{"k", zero}, strKey{"k", negZero})
++	checkKeyEquality(t, "floatKey", floatKey{1.5, nan}, floatKey{1.5, nan2}, floatKey{1.5, negZero})
++	checkKeyEquality(t, "ifaceKey", ifaceKey{"x", nan}, ifaceKey{"x", nan2}, ifaceKey{"x", a})
++
++	var s1, s2, s3 SSE8
++	s1.F[0], s1.F[1] = float32(math.NaN()), OpaqueF32(1)
++	s2.D = s1.D
++	s3.F[0], s3.F[1] = s1.F[0], 2
++	checkKeyEquality(t, "complexKey", complexKey{s1, 2i}, complexKey{s2, 2i}, complexKey{s3, 2i})
++
++	checkKeyEquality(t, "arrayKey", arrayKey{"k", [2]Value{a, nan}}, arrayKey{"k", [2]Value{b, nan2}}, arrayKey{"k", [2]Value{a, c}})
++
++	var d1, d2, d3 deepKey
++	d1.S, d1.In.F, d1.In.It = "k", 0.5, Item{Kind: 1, V: nan}
++	d2.S, d2.In.F, d2.In.It = "k", 0.5, Item{Kind: 1, V: nan2}
++	d3 = d1
++	d3.In.It.V = c
++	checkKeyEquality(t, "deepKey", d1, d2, d3)
++}
+diff --git a/test/cunion_4f7a/gc_b81c2e_test.go b/test/cunion_4f7a/gc_b81c2e_test.go
+new file mode 100644
+index 000000000..25a527d97
+--- /dev/null
++++ b/test/cunion_4f7a/gc_b81c2e_test.go
+@@ -0,0 +1,158 @@
++//go:build llgo && amd64 && linux
++
++package cunion
++
++import (
++	"reflect"
++	"runtime"
++	"sync/atomic"
++	"testing"
++	"unsafe"
++)
++
++type gcPayload struct {
++	id   int
++	data [48]byte
++}
++
++// GCRef keeps its Go pointer in a member that is not the first one.
++//
++//llgo:union
++type GCRef struct {
++	N int64
++	P *gcPayload
++	A uintptr
++}
++
++type gcHolder struct {
++	tag int64
++	ref GCRef
++}
++
++var gcFinalized atomic.Int32
++
++func newPayload(id int) *gcPayload {
++	p := &gcPayload{id: id}
++	for i := range p.data {
++		p.data[i] = byte(id + i)
++	}
++	runtime.SetFinalizer(p, func(*gcPayload) { gcFinalized.Add(1) })
++	return p
++}
++
++func payloadIntact(p *gcPayload, id int) bool {
++	if p == nil || p.id != id {
++		return false
++	}
++	for i := range p.data {
++		if p.data[i] != byte(id+i) {
++			return false
++		}
++	}
++	return true
++}
++
++var gcSink [][]byte
++
++//go:noinline
++func churn() {
++	for i := 0; i < 2000; i++ {
++		gcSink = append(gcSink, make([]byte, 64+i%128))
++		if len(gcSink) > 256 {
++			gcSink = gcSink[:0]
++		}
++	}
++}
++
++//go:noinline
++func makeGCRoots(n int) ([]*gcHolder, map[int]GCRef, []GCRef) {
++	holders := make([]*gcHolder, n)
++	byID := make(map[int]GCRef)
++	refs := make([]GCRef, n)
++	for i := 0; i < n; i++ {
++		holders[i] = &gcHolder{tag: int64(i)}
++		holders[i].ref.P = newPayload(i)
++		var r GCRef
++		r.P = newPayload(n + i)
++		byID[i] = r
++		refs[i].P = newPayload(2*n + i)
++	}
++	return holders, byID, refs
++}
++
++// makeReflectGCRoots stores the pointers in unions whose storage the runtime
++// allocates from the union's type: reflect.New, reflect.MakeSlice,
++// reflect.Append, reflect.MakeMap and values boxed in interfaces.
++//
++//go:noinline
++func makeReflectGCRoots(n, base int) (ptrs []*GCRef, made, appended reflect.Value, m reflect.Value, boxed []any) {
++	typ := reflect.TypeOf(GCRef{})
++	made = reflect.MakeSlice(reflect.SliceOf(typ), n, n)
++	appended = reflect.MakeSlice(reflect.SliceOf(typ), 0, 1)
++	m = reflect.MakeMap(reflect.MapOf(reflect.TypeOf(0), typ))
++	for i := 0; i < n; i++ {
++		p := reflect.New(typ).Interface().(*GCRef)
++		p.P = newPayload(base + i)
++		ptrs = append(ptrs, p)
++		made.Index(i).Addr().Interface().(*GCRef).P = newPayload(base + n + i)
++		var r GCRef
++		r.P = newPayload(base + 2*n + i)
++		appended = reflect.Append(appended, reflect.ValueOf(r))
++		r.P = newPayload(base + 3*n + i)
++		m.SetMapIndex(reflect.ValueOf(i), reflect.ValueOf(r))
++		r.P = newPayload(base + 4*n + i)
++		boxed = append(boxed, any(r))
++	}
++	return
++}
++
++func TestPointerInUnionKeepsObjectAlive(t *testing.T) {
++	defer FailOnPanic(t)
++	const n = 64
++	gcFinalized.Store(0)
++	holders, byID, refs := makeGCRoots(n)
++	const base = 3 * n
++	ptrs, made, appended, m, boxed := makeReflectGCRoots(n, base)
++	for i := 0; i < 5; i++ {
++		churn()
++		runtime.GC()
++	}
++	if got := gcFinalized.Load(); got != 0 {
++		t.Errorf("%d objects referenced only from union members were finalized", got)
++	}
++	for i := 0; i < n; i++ {
++		h := holders[i]
++		if h.tag != int64(i) || !payloadIntact(h.ref.P, i) {
++			t.Fatalf("holder %d: payload lost after GC", i)
++		}
++		if h.ref.A != uintptr(unsafe.Pointer(h.ref.P)) || h.ref.N != int64(h.ref.A) {
++			t.Fatalf("holder %d: A = %#x, N = %#x, want the address in P %p", i, h.ref.A, h.ref.N, h.ref.P)
++		}
++		if r := byID[i]; !payloadIntact(r.P, n+i) || r.A != uintptr(unsafe.Pointer(r.P)) {
++			t.Fatalf("map value %d: payload lost after GC", i)
++		}
++		if !payloadIntact(refs[i].P, 2*n+i) || refs[i].A != uintptr(unsafe.Pointer(refs[i].P)) {
++			t.Fatalf("slice element %d: payload lost after GC", i)
++		}
++		if !payloadIntact(ptrs[i].P, base+i) {
++			t.Fatalf("reflect.New value %d: payload lost after GC", i)
++		}
++		if r := made.Index(i).Interface().(GCRef); !payloadIntact(r.P, base+n+i) {
++			t.Fatalf("reflect.MakeSlice element %d: payload lost after GC", i)
++		}
++		if r := appended.Index(i).Interface().(GCRef); !payloadIntact(r.P, base+2*n+i) {
++			t.Fatalf("reflect.Append element %d: payload lost after GC", i)
++		}
++		if r := m.MapIndex(reflect.ValueOf(i)).Interface().(GCRef); !payloadIntact(r.P, base+3*n+i) {
++			t.Fatalf("reflect.MakeMap value %d: payload lost after GC", i)
++		}
++		if r := boxed[i].(GCRef); !payloadIntact(r.P, base+4*n+i) {
++			t.Fatalf("interface value %d: payload lost after GC", i)
++		}
++	}
++	runtime.KeepAlive(holders)
++	runtime.KeepAlive(byID)
++	runtime.KeepAlive(refs)
++	runtime.KeepAlive(ptrs)
++	runtime.KeepAlive(boxed)
++}
+diff --git a/test/cunion_4f7a/generic_b81c2e_test.go b/test/cunion_4f7a/generic_b81c2e_test.go
+new file mode 100644
+index 000000000..967be3145
+--- /dev/null
++++ b/test/cunion_4f7a/generic_b81c2e_test.go
+@@ -0,0 +1,73 @@
++//go:build llgo && amd64 && linux
++
++package cunion
++
++import (
++	"math"
++	"testing"
++	"unsafe"
++)
++
++type box[T any] struct {
++	pad int8
++	v   T
++}
++
++//go:noinline
++func ident[T any](x T) T { return x }
++
++func sizeOf[T any]() uintptr {
++	var x T
++	return unsafe.Sizeof(x)
++}
++
++func equal[T comparable](a, b T) bool { return a == b }
++
++func count[K comparable](keys []K) map[K]int {
++	m := make(map[K]int)
++	for _, k := range keys {
++		m[k]++
++	}
++	return m
++}
++
++func swap[T any](xs []T, i, j int) { xs[i], xs[j] = xs[j], xs[i] }
++
++func TestUnionsInGenericCode(t *testing.T) {
++	defer FailOnPanic(t)
++	v := ident(Value{D: OpaqueF64(-1.25)})
++	if got, want := v.I, RefValueIFromD(-1.25); got != want {
++		t.Errorf("ident(Value{D: -1.25}).I = %d, want %d (clang)", got, want)
++	}
++	if got := sizeOf[Value](); got != 8 {
++		t.Errorf("sizeOf[Value]() = %d, want 8", got)
++	}
++	if got := sizeOf[Twelve](); got != 12 {
++		t.Errorf("sizeOf[Twelve]() = %d, want 12", got)
++	}
++	if got := sizeOf[box[Odd]](); got != 8 {
++		t.Errorf("sizeOf[box[Odd]]() = %d, want 8", got)
++	}
++	var b box[Value]
++	if off := unsafe.Offsetof(b.v); off != 8 || unsafe.Sizeof(b) != 16 {
++		t.Errorf("box[Value]: offset of v %d, size %d, want 8, 16", off, unsafe.Sizeof(b))
++	}
++	b.v.I = 3
++	if math.Float64bits(ident(b).v.D) != 3 {
++		t.Errorf("box[Value].v.D bits = %#x, want 3", math.Float64bits(ident(b).v.D))
++	}
++
++	a, c := valuePair()
++	if !equal(a, c) || equal(a, Value{D: 5}) {
++		t.Error("equal[Value] does not compare the bytes of the unions")
++	}
++	m := count([]Value{a, c, {D: 1}, a})
++	if len(m) != 2 || m[a] != 3 {
++		t.Errorf("count = %v, want 2 keys with a counted 3 times", m)
++	}
++	xs := []Twelve{{I: 1}, {F: [3]float32{2: 4}}}
++	swap(xs, 0, 1)
++	if xs[0].F[2] != 4 || math.Float32bits(xs[1].F[0]) != 1 {
++		t.Errorf("swap = %+v", xs)
++	}
++}
+diff --git a/test/cunion_4f7a/helpers_b81c2e.go b/test/cunion_4f7a/helpers_b81c2e.go
+new file mode 100644
+index 000000000..15e5c686e
+--- /dev/null
++++ b/test/cunion_4f7a/helpers_b81c2e.go
+@@ -0,0 +1,30 @@
++//go:build llgo && amd64 && linux
++
++package cunion
++
++import "testing"
++
++// Helpers shared by the tests of this package and of its sub-packages.
++
++// FailOnPanic, deferred at the start of a test, reports a panic as a failure
++// of that test, so that the other tests of the package still run.
++func FailOnPanic(t *testing.T) {
++	if r := recover(); r != nil {
++		t.Errorf("panic: %v", r)
++	}
++}
++
++// The opaque functions hide constants from the compiler, so that values are
++// computed at run time.
++
++//go:noinline
++func OpaqueF64(f float64) float64 { return f }
++
++//go:noinline
++func OpaqueF32(f float32) float32 { return f }
++
++//go:noinline
++func OpaqueI32(i int32) int32 { return i }
++
++//go:noinline
++func OpaqueU16(u uint16) uint16 { return u }
+diff --git a/test/cunion_4f7a/iface_b81c2e_test.go b/test/cunion_4f7a/iface_b81c2e_test.go
+new file mode 100644
+index 000000000..a877b0202
+--- /dev/null
++++ b/test/cunion_4f7a/iface_b81c2e_test.go
+@@ -0,0 +1,59 @@
++//go:build llgo && amd64 && linux
++
++package cunion
++
++import (
++	"math"
++	"testing"
++)
++
++//go:noinline
++func boxValue(v Value) any { return v }
++
++func TestUnionsInInterfaces(t *testing.T) {
++	defer FailOnPanic(t)
++	x := boxValue(Value{D: OpaqueF64(2.5)})
++	v, ok := x.(Value)
++	if !ok {
++		t.Fatalf("x.(Value) failed, x is %T", x)
++	}
++	if got, want := v.I, RefValueIFromD(2.5); got != want {
++		t.Errorf("unboxed Value.I = %d, want %d (clang)", got, want)
++	}
++
++	a, b := valuePair()
++	if boxValue(a) != boxValue(b) {
++		t.Error("interfaces holding Values with equal bytes compare unequal")
++	}
++	var c Value
++	c.D = math.Float64frombits(0x1_0000_0005)
++	if boxValue(a) == boxValue(c) {
++		t.Error("interfaces holding Values whose bytes differ compare equal")
++	}
++	m := map[any]int{boxValue(a): 1, any(Twelve{I: 3}): 2}
++	if m[boxValue(b)] != 1 || m[any(Twelve{F: [3]float32{math.Float32frombits(3)}})] != 2 {
++		t.Errorf("map[any] lookups = %d, %d, want 1, 2", m[boxValue(b)], m[any(Twelve{F: [3]float32{math.Float32frombits(3)}})])
++	}
++
++	var s any = SSE8{F: [2]float32{1, OpaqueF32(2)}}
++	if got := s.(SSE8).D; math.Float64bits(got) != uint64(math.Float32bits(2))<<32|uint64(math.Float32bits(1)) {
++		t.Errorf("SSE8 from an interface: D bits = %#x", math.Float64bits(got))
++	}
++	var it any = Item{Kind: 4, V: Value{I: -1}}
++	if got := it.(Item); got.Kind != 4 || math.Float64bits(got.V.D) != 0xffffffff {
++		t.Errorf("Item from an interface = {%d, D bits %#x}", got.Kind, math.Float64bits(got.V.D))
++	}
++	var p any = &Twelve{}
++	p.(*Twelve).I = 1
++	if math.Float32bits(p.(*Twelve).F[0]) != 1 {
++		t.Error("writing through a *Twelve held in an interface")
++	}
++	switch u := any(Big{L: -1}).(type) {
++	case Big:
++		if math.Float64bits(u.D[0]) != math.MaxUint64 || u.D[1] != 0 {
++			t.Errorf("Big from a type switch = %v", u.D)
++		}
++	default:
++		t.Errorf("type switch chose %T", u)
++	}
++}
+diff --git a/test/cunion_4f7a/layout_b81c2e_test.go b/test/cunion_4f7a/layout_b81c2e_test.go
+new file mode 100644
+index 000000000..96a95377f
+--- /dev/null
++++ b/test/cunion_4f7a/layout_b81c2e_test.go
+@@ -0,0 +1,143 @@
++//go:build llgo && amd64 && linux
++
++package cunion
++
++import (
++	"testing"
++	"unsafe"
++)
++
++func TestUnionLayoutMatchesC(t *testing.T) {
++	var (
++		v   Value
++		m   Mixed
++		fb  FloatBits
++		o   Odd
++		w   Wide
++		s   SSE8
++		fi  IntF
++		g   Big
++		tw  Twelve
++		n   Nested
++		fl  Flag
++		out Outer
++		em  Emb
++		vc  Vec
++		v16 Vec16
++		si  SseInt
++		iu  InnerU
++		ty  Tiny
++		pd  PtrD
++		bf  BoolF
++		kt  KTwelve
++		pe  PtrEmb
++		ge  GenEmb
++		it  Item
++		rec Rec
++		p   Pair
++		sb  SSEBox
++		mb  MixBox
++		ob  OuterBox
++		av  [3]Value
++		ao  [3]Odd
++		at  [2]Twelve
++		am  [4]Mixed
++	)
++	got := []struct {
++		name string
++		v    uintptr
++	}{
++		{"sizeof Value", unsafe.Sizeof(v)}, {"alignof Value", unsafe.Alignof(v)},
++		{"sizeof Mixed", unsafe.Sizeof(m)}, {"alignof Mixed", unsafe.Alignof(m)},
++		{"sizeof FloatBits", unsafe.Sizeof(fb)}, {"alignof FloatBits", unsafe.Alignof(fb)},
++		{"sizeof Odd", unsafe.Sizeof(o)}, {"alignof Odd", unsafe.Alignof(o)},
++		{"sizeof Wide", unsafe.Sizeof(w)}, {"alignof Wide", unsafe.Alignof(w)},
++		{"sizeof SSE8", unsafe.Sizeof(s)}, {"alignof SSE8", unsafe.Alignof(s)},
++		{"sizeof IntF", unsafe.Sizeof(fi)}, {"alignof IntF", unsafe.Alignof(fi)},
++		{"sizeof Big", unsafe.Sizeof(g)}, {"alignof Big", unsafe.Alignof(g)},
++		{"sizeof Twelve", unsafe.Sizeof(tw)}, {"alignof Twelve", unsafe.Alignof(tw)},
++		{"sizeof Nested", unsafe.Sizeof(n)}, {"alignof Nested", unsafe.Alignof(n)},
++		{"sizeof Flag", unsafe.Sizeof(fl)}, {"alignof Flag", unsafe.Alignof(fl)},
++		{"sizeof Outer", unsafe.Sizeof(out)}, {"alignof Outer", unsafe.Alignof(out)},
++		{"sizeof Emb", unsafe.Sizeof(em)}, {"alignof Emb", unsafe.Alignof(em)},
++		{"sizeof Vec", unsafe.Sizeof(vc)}, {"alignof Vec", unsafe.Alignof(vc)},
++		{"sizeof Vec16", unsafe.Sizeof(v16)}, {"alignof Vec16", unsafe.Alignof(v16)},
++		{"sizeof SseInt", unsafe.Sizeof(si)}, {"alignof SseInt", unsafe.Alignof(si)},
++		{"sizeof InnerU", unsafe.Sizeof(iu)}, {"alignof InnerU", unsafe.Alignof(iu)},
++		{"sizeof Tiny", unsafe.Sizeof(ty)}, {"alignof Tiny", unsafe.Alignof(ty)},
++		{"sizeof PtrD", unsafe.Sizeof(pd)}, {"alignof PtrD", unsafe.Alignof(pd)},
++		{"sizeof BoolF", unsafe.Sizeof(bf)}, {"alignof BoolF", unsafe.Alignof(bf)},
++		{"sizeof KTwelve", unsafe.Sizeof(kt)}, {"alignof KTwelve", unsafe.Alignof(kt)},
++		{"offsetof KTwelve.T", unsafe.Offsetof(kt.T)},
++		{"sizeof PtrEmb", unsafe.Sizeof(pe)}, {"alignof PtrEmb", unsafe.Alignof(pe)},
++		{"sizeof GenEmb", unsafe.Sizeof(ge)}, {"alignof GenEmb", unsafe.Alignof(ge)},
++		{"sizeof Item", unsafe.Sizeof(it)}, {"alignof Item", unsafe.Alignof(it)},
++		{"offsetof Item.V", unsafe.Offsetof(it.V)},
++		{"sizeof Rec", unsafe.Sizeof(rec)}, {"alignof Rec", unsafe.Alignof(rec)},
++		{"offsetof Rec.M", unsafe.Offsetof(rec.M)}, {"offsetof Rec.Z", unsafe.Offsetof(rec.Z)},
++		{"sizeof Pair", unsafe.Sizeof(p)}, {"alignof Pair", unsafe.Alignof(p)},
++		{"offsetof Pair.T", unsafe.Offsetof(p.T)}, {"offsetof Pair.Y", unsafe.Offsetof(p.Y)},
++		{"sizeof SSEBox", unsafe.Sizeof(sb)}, {"alignof SSEBox", unsafe.Alignof(sb)},
++		{"offsetof SSEBox.U", unsafe.Offsetof(sb.U)},
++		{"sizeof MixBox", unsafe.Sizeof(mb)}, {"alignof MixBox", unsafe.Alignof(mb)},
++		{"offsetof MixBox.U", unsafe.Offsetof(mb.U)},
++		{"sizeof OuterBox", unsafe.Sizeof(ob)}, {"alignof OuterBox", unsafe.Alignof(ob)},
++		{"offsetof OuterBox.O", unsafe.Offsetof(ob.O)}, {"offsetof OuterBox.Z", unsafe.Offsetof(ob.Z)},
++		{"sizeof [3]Value", unsafe.Sizeof(av)}, {"alignof [3]Value", unsafe.Alignof(av)},
++		{"sizeof [3]Odd", unsafe.Sizeof(ao)}, {"alignof [3]Odd", unsafe.Alignof(ao)},
++		{"sizeof [2]Twelve", unsafe.Sizeof(at)}, {"alignof [2]Twelve", unsafe.Alignof(at)},
++		{"sizeof [4]Mixed", unsafe.Sizeof(am)}, {"alignof [4]Mixed", unsafe.Alignof(am)},
++	}
++	want := make([]uint64, len(got))
++	if n := refLayouts(&want[0], int32(len(want))); int(n) != len(got) {
++		t.Fatalf("clang gives %d layout values, the table has %d", n, len(got))
++	}
++	for i, g := range got {
++		if uint64(g.v) != want[i] {
++			t.Errorf("%s = %d, want %d (clang)", g.name, g.v, want[i])
++		}
++	}
++}
++
++func TestUnionMembersAtOffsetZero(t *testing.T) {
++	var (
++		v   Value
++		m   Mixed
++		w   Wide
++		n   Nested
++		out Outer
++		fl  Flag
++		em  Emb
++	)
++	offsets := []struct {
++		name    string
++		v, want uintptr
++	}{
++		{"Value.I", unsafe.Offsetof(v.I), 0}, {"Value.D", unsafe.Offsetof(v.D), 0}, {"Value.P", unsafe.Offsetof(v.P), 0},
++		{"Mixed.B", unsafe.Offsetof(m.B), 0}, {"Mixed.H", unsafe.Offsetof(m.H), 0},
++		{"Wide.D", unsafe.Offsetof(w.D), 0}, {"Wide.I", unsafe.Offsetof(w.I), 0}, {"Wide.F", unsafe.Offsetof(w.F), 0},
++		{"Nested.S", unsafe.Offsetof(n.S), 0}, {"Nested.In", unsafe.Offsetof(n.In), 0}, {"Nested.Q", unsafe.Offsetof(n.Q), 0},
++		// A field of a struct member keeps its offset in that struct.
++		{"Nested.S.B", unsafe.Offsetof(n.S.B), 4},
++		{"Outer.T", unsafe.Offsetof(out.T), 0}, {"Outer.V", unsafe.Offsetof(out.V), 0},
++		{"Flag.B", unsafe.Offsetof(fl.B), 0}, {"Flag.N", unsafe.Offsetof(fl.N), 0},
++		{"Emb.IntF", unsafe.Offsetof(em.IntF), 0}, {"Emb.D", unsafe.Offsetof(em.D), 0}, {"Emb.I", unsafe.Offsetof(em.I), 0},
++	}
++	for _, o := range offsets {
++		if o.v != o.want {
++			t.Errorf("unsafe.Offsetof(%s) = %d, want %d", o.name, o.v, o.want)
++		}
++	}
++	// The addresses agree with the offsets.
++	if unsafe.Pointer(&v.D) != unsafe.Pointer(&v) || unsafe.Pointer(&v.P) != unsafe.Pointer(&v.I) {
++		t.Error("the fields of a Value do not all start at the address of the union")
++	}
++	var it Item
++	if uintptr(unsafe.Pointer(&it.V.D))-uintptr(unsafe.Pointer(&it)) != unsafe.Offsetof(it.V) {
++		t.Error("&Item.V.D is not at the offset of Item.V")
++	}
++	var arr [3]Odd
++	if d := uintptr(unsafe.Pointer(&arr[2].S)) - uintptr(unsafe.Pointer(&arr[0])); d != 2*unsafe.Sizeof(arr[0]) {
++		t.Errorf("&arr[2].S - &arr[0] = %d, want %d", d, 2*unsafe.Sizeof(arr[0]))
++	}
++}
+diff --git a/test/cunion_4f7a/literal_b81c2e_test.go b/test/cunion_4f7a/literal_b81c2e_test.go
+new file mode 100644
+index 000000000..08e5047d3
+--- /dev/null
++++ b/test/cunion_4f7a/literal_b81c2e_test.go
+@@ -0,0 +1,157 @@
++//go:build llgo && amd64 && linux
++
++package cunion
++
++import (
++	"math"
++	"testing"
++	"unsafe"
++)
++
++var (
++	pkgByte    byte = 7
++	pkgValue        = Value{D: 2.5}
++	pkgFloat        = FloatBits{F: -3.75}
++	pkgItem         = Item{Kind: 3, V: Value{I: -7}}
++	pkgPtr          = Value{P: &pkgByte}
++	pkgRec          = Rec{A: 1, M: Mixed{B: 0x12}, Z: 2}
++	pkgOuter        = Outer{V: [2]Value{1: {D: -6.5e-3}}}
++	pkgTwelves      = []Twelve{{I: 5}, {F: [3]float32{2: 0.5}}, {}}
++	pkgWide         = [2]Wide{{F: [3]float32{1.5, -0.5, 1e10}}, {I: -1}}
++	pkgFlag         = Flag{B: true}
++	pkgNested       = Nested{S: NestedPair{A: 1, B: 0x0a0b0c0d}}
++	pkgMixed        = Mixed{H: [3]uint16{0xabcd, 2, 3}}
++	pkgOdd          = Odd{S: -2}
++	pkgEmb          = Emb{IntF: IntF{F: -0.5}}
++	pkgRef          = GCRef{P: &gcPayload{id: 7}}
++	pkgHolder       = gcHolder{tag: 1, ref: GCRef{P: &gcPayload{id: 8}}}
++)
++
++// pkgTable is a package-level array literal of unions held in structs;
++// each element sets one member of its union, or none.
++var pkgTable = [48]Item{
++	{0, Value{D: 0.25}}, {1, Value{I: -1}}, {2, Value{}}, {3, Value{D: 3.25}}, {4, Value{I: -4}}, {5, Value{}},
++	{6, Value{D: 6.25}}, {7, Value{I: -7}}, {8, Value{}}, {9, Value{D: 9.25}}, {10, Value{I: -10}}, {11, Value{}},
++	{12, Value{D: 12.25}}, {13, Value{I: -13}}, {14, Value{}}, {15, Value{D: 15.25}}, {16, Value{I: -16}}, {17, Value{}},
++	{18, Value{D: 18.25}}, {19, Value{I: -19}}, {20, Value{}}, {21, Value{D: 21.25}}, {22, Value{I: -22}}, {23, Value{}},
++	{24, Value{D: 24.25}}, {25, Value{I: -25}}, {26, Value{}}, {27, Value{D: 27.25}}, {28, Value{I: -28}}, {29, Value{}},
++	{30, Value{D: 30.25}}, {31, Value{I: -31}}, {32, Value{}}, {33, Value{D: 33.25}}, {34, Value{I: -34}}, {35, Value{}},
++	{36, Value{D: 36.25}}, {37, Value{I: -37}}, {38, Value{}}, {39, Value{D: 39.25}}, {40, Value{I: -40}}, {41, Value{}},
++	{42, Value{D: 42.25}}, {43, Value{I: -43}}, {44, Value{}}, {45, Value{D: 45.25}}, {46, Value{I: -46}}, {47, Value{}},
++}
++
++func TestPackageLevelLiterals(t *testing.T) {
++	defer FailOnPanic(t)
++	if got, want := pkgValue.I, RefValueIFromD(2.5); got != want {
++		t.Errorf("Value{D: 2.5}.I = %d, want %d (clang)", got, want)
++	}
++	if got, want := pkgFloat.Bits, refFloatBitsFromF(-3.75); got != want {
++		t.Errorf("FloatBits{F: -3.75}.Bits = %#x, want %#x (clang)", got, want)
++	}
++	if pkgItem.Kind != 3 || pkgItem.V.I != -7 || math.Float64bits(pkgItem.V.D) != uint64(uint32(0xfffffff9)) {
++		t.Errorf("Item{Kind: 3, V: Value{I: -7}}: Kind, V.I, V.D bits = %d, %d, %#x", pkgItem.Kind, pkgItem.V.I, math.Float64bits(pkgItem.V.D))
++	}
++	if pkgPtr.P != &pkgByte || *pkgPtr.P != 7 || uintptr(math.Float64bits(pkgPtr.D)) != uintptr(unsafe.Pointer(&pkgByte)) {
++		t.Errorf("Value{P: &pkgByte}: P = %p, D bits = %#x, want %p", pkgPtr.P, math.Float64bits(pkgPtr.D), &pkgByte)
++	}
++	if pkgRec.A != 1 || pkgRec.Z != 2 || pkgRec.M.H != [3]uint16{0x12, 0, 0} {
++		t.Errorf("Rec{A: 1, M: Mixed{B: 0x12}, Z: 2} = %+v", pkgRec)
++	}
++	if got, want := pkgOuter.T.F[2], refOuterF2FromD(-6.5e-3); math.Float32bits(got) != math.Float32bits(want) {
++		t.Errorf("Outer{V[1].D: -6.5e-3}.T.F[2] = %v, want %v (clang)", got, want)
++	}
++	if math.Float32bits(pkgTwelves[0].F[0]) != 5 || pkgTwelves[0].F[1] != 0 || pkgTwelves[1].I != 0 || pkgTwelves[1].F[2] != 0.5 || pkgTwelves[2] != (Twelve{}) {
++		t.Errorf("[]Twelve literal = %+v", pkgTwelves)
++	}
++	var wantI int64
++	var wantD1 float64
++	refWideFromF(1.5, -0.5, 1e10, &wantI, &wantD1)
++	if pkgWide[0].I != wantI || math.Float64bits(pkgWide[0].D[1]) != math.Float64bits(wantD1) || math.Float64bits(pkgWide[1].D[0]) != math.MaxUint64 || pkgWide[1].D[1] != 0 {
++		t.Errorf("[2]Wide literal: I, D[1] = %#x, %v, want %#x, %v (clang); second = %+v", pkgWide[0].I, pkgWide[0].D[1], wantI, wantD1, pkgWide[1])
++	}
++	if !pkgFlag.B || pkgFlag.N != refFlagNFromB(true) {
++		t.Errorf("Flag{B: true}: B, N = %v, %d, want true, %d (clang)", pkgFlag.B, pkgFlag.N, refFlagNFromB(true))
++	}
++	if pkgNested.S.A != 1 || pkgNested.S.B != 0x0a0b0c0d || pkgNested.Q[2] != 0x0c0d {
++		t.Errorf("Nested{S: NestedPair{A: 1, B: 0x0a0b0c0d}}: S, Q[2] = %+v, %#x, want {A:1 B:168496141}, 0xc0d", pkgNested.S, pkgNested.Q[2])
++	}
++	if pkgMixed.H != [3]uint16{0xabcd, 2, 3} || pkgMixed.B != 0xcd {
++		t.Errorf("Mixed{H: [3]uint16{0xabcd, 2, 3}}: H, B = %#x, %#x, want [0xabcd 0x2 0x3], 0xcd", pkgMixed.H, pkgMixed.B)
++	}
++	if pkgOdd.S != -2 || pkgOdd.C != [5]byte{0xfe, 0xff} {
++		t.Errorf("Odd{S: -2}: S, C = %d, %#x, want -2, [0xfe 0xff 0 0 0]", pkgOdd.S, pkgOdd.C)
++	}
++	if pkgEmb.F != -0.5 || uint32(pkgEmb.I) != math.Float32bits(-0.5) || math.Float64bits(pkgEmb.D) != uint64(math.Float32bits(-0.5)) {
++		t.Errorf("Emb{IntF: IntF{F: -0.5}}: F, I, D bits = %v, %#x, %#x", pkgEmb.F, pkgEmb.I, math.Float64bits(pkgEmb.D))
++	}
++	if pkgRef.P == nil || pkgRef.P.id != 7 || pkgRef.A != uintptr(unsafe.Pointer(pkgRef.P)) {
++		t.Errorf("GCRef{P: &gcPayload{id: 7}}: P = %p, A = %#x", pkgRef.P, pkgRef.A)
++	}
++	if r := pkgHolder.ref; pkgHolder.tag != 1 || r.P == nil || r.P.id != 8 || r.A != uintptr(unsafe.Pointer(r.P)) {
++		t.Errorf("gcHolder{tag: 1, ref: GCRef{P: &gcPayload{id: 8}}}: tag = %d, P = %p, A = %#x", pkgHolder.tag, r.P, r.A)
++	}
++}
++
++func TestLiteralArrayTable(t *testing.T) {
++	defer FailOnPanic(t)
++	if unsafe.Sizeof(pkgTable) != 48*unsafe.Sizeof(Item{}) {
++		t.Errorf("unsafe.Sizeof(pkgTable) = %d", unsafe.Sizeof(pkgTable))
++	}
++	errors := 0
++	for i := range pkgTable {
++		e := &pkgTable[i]
++		var want Value
++		switch i % 3 {
++		case 0:
++			want.D = float64(i) + 0.25
++		case 1:
++			want.I = int32(-i)
++		}
++		ok := e.Kind == int32(i) && e.V == want
++		if i%3 == 0 && e.V.I != RefValueIFromD(float64(i)+0.25) {
++			ok = false
++		}
++		if i%3 == 1 && math.Float64bits(e.V.D) != uint64(uint32(int32(-i))) {
++			ok = false
++		}
++		if !ok {
++			if errors++; errors <= 10 {
++				t.Errorf("pkgTable[%d] = {Kind: %d, V.I: %d, V.D bits: %#x}", i, e.Kind, e.V.I, math.Float64bits(e.V.D))
++			}
++		}
++	}
++	if errors > 10 {
++		t.Errorf("%d elements of pkgTable are wrong", errors)
++	}
++}
++
++func TestLocalLiterals(t *testing.T) {
++	defer FailOnPanic(t)
++	v := Value{D: OpaqueF64(2.5)}
++	if got, want := v.I, RefValueIFromD(2.5); got != want {
++		t.Errorf("Value{D: 2.5}.I = %d, want %d (clang)", got, want)
++	}
++	w := Twelve{I: OpaqueI32(9)}
++	if math.Float32bits(w.F[0]) != 9 || w.F[1] != 0 || w.F[2] != 0 {
++		t.Errorf("Twelve{I: 9}.F = %v, want the bits of 9 and zero storage after them", w.F)
++	}
++	it := Item{Kind: 1, V: Value{I: OpaqueI32(-1)}}
++	if math.Float64bits(it.V.D) != 0xffffffff {
++		t.Errorf("Item{V: Value{I: -1}}.V.D bits = %#x, want 0xffffffff", math.Float64bits(it.V.D))
++	}
++	n := Nested{In: IntF{I: OpaqueI32(0x1234_5678 - 0x7fff_ffff)}}
++	var a int8
++	var q [2]uint16
++	refNestedFromIn(0x1234_5678-0x7fff_ffff, &a, &q)
++	if n.S.A != a || n.Q[0] != q[0] || n.Q[1] != q[1] || n.Q[2] != 0 {
++		t.Errorf("Nested{In: IntF{I: ...}}: S.A, Q = %d, %v, want %d, %v (clang)", n.S.A, n.Q, a, q)
++	}
++	arr := [4]Value{1: {D: OpaqueF64(-1.25)}, 3: {I: 4}}
++	if got, want := arr[1].I, RefValueIFromD(-1.25); got != want || arr[0] != (Value{}) || math.Float64bits(arr[3].D) != 4 {
++		t.Errorf("[4]Value literal: arr[1].I = %d, want %d (clang); arr[3].D bits = %#x", got, want, math.Float64bits(arr[3].D))
++	}
++	p := &Value{D: OpaqueF64(1.5)}
++	if got, want := p.I, RefValueIFromD(1.5); got != want {
++		t.Errorf("(&Value{D: 1.5}).I = %d, want %d (clang)", got, want)
++	}
++}
+diff --git a/test/cunion_4f7a/local_b81c2e_test.go b/test/cunion_4f7a/local_b81c2e_test.go
+new file mode 100644
+index 000000000..26e1c045a
+--- /dev/null
++++ b/test/cunion_4f7a/local_b81c2e_test.go
+@@ -0,0 +1,66 @@
++//go:build llgo && amd64 && linux
++
++package cunion
++
++import (
++	"math"
++	"testing"
++	"unsafe"
++)
++
++func localUnionInGeneric[T any](x T) (size uintptr, low uint32, same bool) {
++	//llgo:union
++	type pun struct {
++		D float64
++		W [2]uint32
++	}
++	var p pun
++	p.D = 1.5
++	q := pun{W: [2]uint32{p.W[0], p.W[1]}}
++	_ = x
++	return unsafe.Sizeof(p), p.W[1], p == q
++}
++
++func TestUnionsDeclaredInFunctions(t *testing.T) {
++	defer FailOnPanic(t)
++	//llgo:union
++	type local struct {
++		F float32
++		I uint32
++		B [4]byte
++	}
++	var l local
++	l.F = OpaqueF32(1)
++	if unsafe.Sizeof(l) != 4 || unsafe.Offsetof(l.B) != 0 {
++		t.Errorf("local union: size %d, offset of B %d, want 4, 0", unsafe.Sizeof(l), unsafe.Offsetof(l.B))
++	}
++	if l.I != math.Float32bits(1) || l.B[3] != 0x3f {
++		t.Errorf("local union: F = 1, then I = %#x, B = %v", l.I, l.B)
++	}
++	m := map[local]bool{l: true}
++	var k local
++	k.I = math.Float32bits(1)
++	if !m[k] {
++		t.Error("local union as a map key: equal bytes not found")
++	}
++
++	// A local type with the name of a package-level one is a different type.
++	type Value struct {
++		I int32
++		D float64
++	}
++	var plain Value
++	plain.D = 2
++	if unsafe.Sizeof(plain) != 16 || plain.I != 0 {
++		t.Errorf("local struct Value: size %d, I %d, want 16, 0", unsafe.Sizeof(plain), plain.I)
++	}
++
++	size, low, same := localUnionInGeneric(3)
++	if size != 8 || low != uint32(math.Float64bits(1.5)>>32) || !same {
++		t.Errorf("union declared in a generic function: size %d, W[1] %#x, equal %v", size, low, same)
++	}
++	size, low, same = localUnionInGeneric("x")
++	if size != 8 || low != uint32(math.Float64bits(1.5)>>32) || !same {
++		t.Errorf("union declared in a generic function (string instance): size %d, W[1] %#x, equal %v", size, low, same)
++	}
++}
+diff --git a/test/cunion_4f7a/reflcall/reflcall_b81c2e_test.go b/test/cunion_4f7a/reflcall/reflcall_b81c2e_test.go
+new file mode 100644
+index 000000000..a193a3a7c
+--- /dev/null
++++ b/test/cunion_4f7a/reflcall/reflcall_b81c2e_test.go
+@@ -0,0 +1,361 @@
++//go:build llgo && amd64 && linux
++
++// Package reflcall checks reflect.Value.Call with unions as arguments and
++// results.
++package reflcall
++
++import (
++	"math"
++	"reflect"
++	"runtime"
++	"testing"
++	"unsafe"
++
++	cu "github.com/xgo-dev/llgo/test/cunion_4f7a"
++)
++
++func scaleSSE8(u cu.SSE8, k float32) cu.SSE8 {
++	u.F[0] *= k
++	u.F[1] *= k
++	return u
++}
++
++func intFPlus(a int32, u cu.IntF, b float64) (cu.IntF, float64) {
++	u.I += a
++	return u, b * 2
++}
++
++func wideSum(w cu.Wide) float64 { return float64(w.I) + w.D[1] }
++
++func bigMake(a, b, c float64) cu.Big { return cu.Big{D: [3]float64{a, b, c}} }
++
++func twelveSum(t cu.Twelve, k int8) float32 { return t.F[1] + t.F[2] + float32(t.I) + float32(k) }
++
++func itemNext(it cu.Item) cu.Item {
++	it.Kind++
++	it.V.D += 1
++	return it
++}
++
++func boxSum(b cu.SSEBox, m cu.MixBox) float64 {
++	return float64(b.K) + b.U.D + float64(m.F) + float64(m.U.I)
++}
++
++func call(t *testing.T, fn any, args ...any) []reflect.Value {
++	t.Helper()
++	in := make([]reflect.Value, len(args))
++	for i, a := range args {
++		in[i] = reflect.ValueOf(a)
++	}
++	return reflect.ValueOf(fn).Call(in)
++}
++
++func TestReflectCallWithUnions(t *testing.T) {
++	defer cu.FailOnPanic(t)
++	var s cu.SSE8
++	s.F[0], s.F[1] = 1.5, -2
++	got := call(t, scaleSSE8, s, float32(4))[0].Interface().(cu.SSE8)
++	if got.F != [2]float32{6, -8} {
++		t.Errorf("scaleSSE8 through reflect = %v, want [6 -8]", got.F)
++	}
++	if math.Float64bits(got.D) != uint64(math.Float32bits(-8))<<32|uint64(math.Float32bits(6)) {
++		t.Errorf("scaleSSE8 through reflect: D bits = %#x", math.Float64bits(got.D))
++	}
++
++	var f cu.IntF
++	f.F = 1
++	out := call(t, intFPlus, int32(2), f, 0.25)
++	if u := out[0].Interface().(cu.IntF); u.I != int32(math.Float32bits(1))+2 || out[1].Float() != 0.5 {
++		t.Errorf("intFPlus through reflect = %#x, %v", u.I, out[1].Float())
++	}
++
++	var w cu.Wide
++	w.I = -3
++	w.D[1] = 0.5
++	if r := call(t, wideSum, w)[0].Float(); r != -2.5 {
++		t.Errorf("wideSum through reflect = %v, want -2.5", r)
++	}
++
++	g := call(t, bigMake, 1.0, 2.0, 4.0)[0].Interface().(cu.Big)
++	if g.D != [3]float64{1, 2, 4} || g.L != int64(math.Float64bits(1)) {
++		t.Errorf("bigMake through reflect = %v", g.D)
++	}
++
++	var tw cu.Twelve
++	tw.I = 7
++	tw.F[1], tw.F[2] = 0.5, 2.25
++	if r := call(t, twelveSum, tw, int8(-1))[0].Interface().(float32); r != 8.75 {
++		t.Errorf("twelveSum through reflect = %v, want 8.75", r)
++	}
++
++	it := call(t, itemNext, cu.Item{Kind: 1, V: cu.Value{D: 0.5}})[0].Interface().(cu.Item)
++	if it.Kind != 2 || it.V.D != 1.5 || it.V.I != cu.RefValueIFromD(1.5) {
++		t.Errorf("itemNext through reflect = {%d, %v}", it.Kind, it.V.D)
++	}
++
++	var b cu.SSEBox
++	b.K = 2
++	b.U.D = 0.25
++	var m cu.MixBox
++	m.F = 0.5
++	m.U.I = 3
++	if r := call(t, boxSum, b, m)[0].Float(); r != 5.75 {
++		t.Errorf("boxSum through reflect = %v, want 5.75", r)
++	}
++}
++
++func sseIntSum(u cu.SseInt) float64 { return u.S.D + float64(u.S.I) }
++
++func sseIntMake(d float64, i int64) cu.SseInt {
++	var u cu.SseInt
++	u.S = cu.DI{D: d, I: i}
++	return u
++}
++
++func vecScale(u cu.Vec, k float32) cu.Vec {
++	u.V.X *= k
++	u.V.Y *= k
++	return u
++}
++
++func vec16Sum(u cu.Vec16) float32 { return u.Q.A + u.Q.B + u.Q.C + u.Q.D }
++
++func vec16Make(a, b, c, d float32) cu.Vec16 {
++	var u cu.Vec16
++	u.Q = cu.Quad{A: a, B: b, C: c, D: d}
++	return u
++}
++
++func innerUSum(k int32, u cu.InnerU) float32 { return float32(k) + u.U.F[0] + u.U.F[1] }
++
++func innerUMake(f0, f1 float32) cu.InnerU {
++	var u cu.InnerU
++	u.U.F = [2]float32{f0, f1}
++	return u
++}
++
++func outerSum(o cu.Outer) float64 { return float64(o.T.I) + o.V[1].D }
++
++func TestReflectCallWithStructAndUnionMembers(t *testing.T) {
++	defer cu.FailOnPanic(t)
++	var si cu.SseInt
++	si.S = cu.DI{D: 0.5, I: -3}
++	if r := call(t, sseIntSum, si)[0].Float(); r != -2.5 {
++		t.Errorf("sseIntSum(SseInt{S: DI{0.5, -3}}) through reflect = %v, want -2.5", r)
++	}
++	if m := call(t, sseIntMake, 1.25, int64(1<<40))[0].Interface().(cu.SseInt); m.S != (cu.DI{D: 1.25, I: 1 << 40}) || math.Float64bits(m.F[1]) != 1<<40 {
++		t.Errorf("sseIntMake(1.25, 1<<40) through reflect = {S: %+v, F[1] bits: %#x}", m.S, math.Float64bits(m.F[1]))
++	}
++
++	var v cu.Vec
++	v.V = cu.Pt{X: 1.5, Y: 2.25}
++	if m := call(t, vecScale, v, float32(2))[0].Interface().(cu.Vec); m.V != (cu.Pt{X: 3, Y: 4.5}) {
++		t.Errorf("vecScale(Vec{V: Pt{1.5, 2.25}}, 2) through reflect = %+v, want {X:3 Y:4.5}", m.V)
++	}
++
++	var q cu.Vec16
++	q.Q = cu.Quad{A: 1, B: 2, C: 4, D: 8}
++	if r := call(t, vec16Sum, q)[0].Interface().(float32); r != 15 {
++		t.Errorf("vec16Sum(Vec16{Q: Quad{1, 2, 4, 8}}) through reflect = %v, want 15", r)
++	}
++	if m := call(t, vec16Make, float32(1), float32(2), float32(3), float32(4))[0].Interface().(cu.Vec16); m.Q != (cu.Quad{A: 1, B: 2, C: 3, D: 4}) {
++		t.Errorf("vec16Make(1, 2, 3, 4) through reflect = %+v", m.Q)
++	}
++
++	var iu cu.InnerU
++	iu.U.F = [2]float32{0.25, -1}
++	if r := call(t, innerUSum, int32(2), iu)[0].Interface().(float32); r != 1.25 {
++		t.Errorf("innerUSum(2, InnerU{U.F: [0.25 -1]}) through reflect = %v, want 1.25", r)
++	}
++	if m := call(t, innerUMake, float32(3), float32(0.5))[0].Interface().(cu.InnerU); m.U.F != [2]float32{3, 0.5} || m.F != 3 {
++		t.Errorf("innerUMake(3, 0.5) through reflect = {U.F: %v, F: %v}", m.U.F, m.F)
++	}
++
++	var o cu.Outer
++	o.T.I = 5
++	o.V[1].D = 0.75
++	if r := call(t, outerSum, o)[0].Float(); r != 5.75 {
++		t.Errorf("outerSum(Outer{T.I: 5, V[1].D: 0.75}) through reflect = %v, want 5.75", r)
++	}
++}
++
++func mixedSum(m cu.Mixed) uint16 { return m.H[0] + m.H[2] }
++
++func oddMake(s int16) cu.Odd {
++	var o cu.Odd
++	o.S = s
++	return o
++}
++
++func oddSum(o cu.Odd) int32 { return int32(o.C[0]) + int32(o.C[4])*256 }
++
++func flagN(f cu.Flag) uint32 { return f.N }
++
++func flagMake(b bool) cu.Flag {
++	var f cu.Flag
++	f.B = b
++	return f
++}
++
++func floatBitsMake(f float32) cu.FloatBits {
++	var u cu.FloatBits
++	u.F = f
++	return u
++}
++
++func nestedSum(n cu.Nested) int32 { return int32(n.S.A) + n.S.B }
++
++func embMake(d float64) cu.Emb {
++	var e cu.Emb
++	e.D = d
++	return e
++}
++
++func tinySum(t cu.Tiny) int32 { return int32(t.B[0]) + int32(t.B[1]) + int32(t.B[2]) }
++
++func tinyMake(x, y, z uint8) cu.Tiny {
++	var t cu.Tiny
++	t.B = [3]byte{x, y, z}
++	return t
++}
++
++func ptrDP(u cu.PtrD, off int32) *byte { return (*byte)(unsafe.Add(unsafe.Pointer(u.P), off)) }
++
++func boolFMake(b bool) cu.BoolF {
++	var u cu.BoolF
++	u.B = b
++	return u
++}
++
++func boolFF(k int8, u cu.BoolF) float32 { return float32(k) + u.F }
++
++func kTwelveSum(k cu.KTwelve) float32 { return float32(k.K) + k.T.F[1] + k.T.F[2] }
++
++func kTwelveMake(k int32, f1, f2 float32) cu.KTwelve {
++	var r cu.KTwelve
++	r.K = k
++	r.T.F[1], r.T.F[2] = f1, f2
++	return r
++}
++
++func TestReflectCallWithSmallAndOddUnions(t *testing.T) {
++	defer cu.FailOnPanic(t)
++	var m cu.Mixed
++	m.H = [3]uint16{0x100, 2, 0x30}
++	if r := call(t, mixedSum, m)[0].Interface().(uint16); r != 0x130 {
++		t.Errorf("mixedSum(Mixed{H: [0x100 2 0x30]}) through reflect = %#x, want 0x130", r)
++	}
++
++	if o := call(t, oddMake, int16(-2))[0].Interface().(cu.Odd); o.S != -2 || o.C != [5]byte{0xfe, 0xff} {
++		t.Errorf("oddMake(-2) through reflect = {S: %d, C: %#x}", o.S, o.C)
++	}
++	var o cu.Odd
++	o.C = [5]byte{1, 0, 0, 0, 5}
++	if r := call(t, oddSum, o)[0].Interface().(int32); r != 1281 {
++		t.Errorf("oddSum(Odd{C: [1 0 0 0 5]}) through reflect = %d, want 1281", r)
++	}
++
++	var f cu.Flag
++	f.B = true
++	if r := call(t, flagN, f)[0].Interface().(uint32); r != 1 {
++		t.Errorf("flagN(Flag{B: true}) through reflect = %d, want 1", r)
++	}
++	if r := call(t, flagMake, true)[0].Interface().(cu.Flag); !r.B || r.N != 1 {
++		t.Errorf("flagMake(true) through reflect = {B: %v, N: %d}", r.B, r.N)
++	}
++
++	if r := call(t, floatBitsMake, float32(-3.75))[0].Interface().(cu.FloatBits); r.F != -3.75 || r.Bits != uint64(math.Float32bits(-3.75)) {
++		t.Errorf("floatBitsMake(-3.75) through reflect = {F: %v, Bits: %#x}", r.F, r.Bits)
++	}
++
++	var n cu.Nested
++	n.S = cu.NestedPair{A: -3, B: 1000}
++	if r := call(t, nestedSum, n)[0].Interface().(int32); r != 997 {
++		t.Errorf("nestedSum(Nested{S: {-3, 1000}}) through reflect = %d, want 997", r)
++	}
++
++	if e := call(t, embMake, 0.5)[0].Interface().(cu.Emb); e.D != 0.5 || e.I != int32(uint32(math.Float64bits(0.5))) {
++		t.Errorf("embMake(0.5) through reflect = {D: %v, I: %#x}", e.D, e.I)
++	}
++
++	var ty cu.Tiny
++	ty.B = [3]byte{1, 2, 3}
++	if r := call(t, tinySum, ty)[0].Interface().(int32); r != 6 {
++		t.Errorf("tinySum(Tiny{B: [1 2 3]}) through reflect = %d, want 6", r)
++	}
++	if r := call(t, tinyMake, uint8(7), uint8(8), uint8(9))[0].Interface().(cu.Tiny); r.B != [3]byte{7, 8, 9} || r.C != 7 {
++		t.Errorf("tinyMake(7, 8, 9) through reflect = {B: %v, C: %d}", r.B, r.C)
++	}
++
++	buf := make([]byte, 8)
++	var pd cu.PtrD
++	pd.P = &buf[0]
++	if r := call(t, ptrDP, pd, int32(3))[0].Interface().(*byte); r != &buf[3] {
++		t.Errorf("ptrDP(PtrD{P: &buf[0]}, 3) through reflect = %p, want %p", r, &buf[3])
++	}
++
++	if r := call(t, boolFMake, true)[0].Interface().(cu.BoolF); !r.B || math.Float32bits(r.F) != 1 {
++		t.Errorf("boolFMake(true) through reflect = {B: %v, F bits: %#x}", r.B, math.Float32bits(r.F))
++	}
++	var bf cu.BoolF
++	bf.F = 1.5
++	if r := call(t, boolFF, int8(2), bf)[0].Interface().(float32); r != 3.5 {
++		t.Errorf("boolFF(2, BoolF{F: 1.5}) through reflect = %v, want 3.5", r)
++	}
++
++	var kt cu.KTwelve
++	kt.K = 3
++	kt.T.F[1], kt.T.F[2] = 0.5, 2.25
++	if r := call(t, kTwelveSum, kt)[0].Interface().(float32); r != 5.75 {
++		t.Errorf("kTwelveSum(KTwelve{K: 3, T.F: [_ 0.5 2.25]}) through reflect = %v, want 5.75", r)
++	}
++	if r := call(t, kTwelveMake, int32(4), float32(1.5), float32(-1))[0].Interface().(cu.KTwelve); r.K != 4 || r.T.F != [3]float32{0, 1.5, -1} {
++		t.Errorf("kTwelveMake(4, 1.5, -1) through reflect = {K: %d, T.F: %v}", r.K, r.T.F)
++	}
++}
++
++// rq and rp embed a qualified type and a pointer to one.
++//
++//llgo:union
++type rq struct {
++	cu.IntF
++	D float64
++}
++
++//llgo:union
++type rp struct {
++	*cu.Pt
++	N uintptr
++}
++
++func rqI(u rq) int32 { return u.I }
++
++func rqMake(d float64) rq {
++	var u rq
++	u.D = d
++	return u
++}
++
++func rpX(u rp) float32 { return u.X }
++
++func TestReflectCallWithEmbeddedQualifiedMembers(t *testing.T) {
++	defer cu.FailOnPanic(t)
++	if s := unsafe.Sizeof(rq{}); s != 8 {
++		t.Errorf("sizeof rq{cu.IntF; D float64} = %d, want 8", s)
++	}
++	var u rq
++	u.D = -2.75
++	if r := call(t, rqI, u)[0].Interface().(int32); r != int32(uint32(math.Float64bits(-2.75))) {
++		t.Errorf("rqI(rq{D: -2.75}) through reflect = %#x, want %#x", r, uint32(math.Float64bits(-2.75)))
++	}
++	if m := call(t, rqMake, 0.5)[0].Interface().(rq); m.D != 0.5 || m.I != int32(uint32(math.Float64bits(0.5))) {
++		t.Errorf("rqMake(0.5) through reflect = {D: %v, I: %#x}", m.D, m.I)
++	}
++	p := &cu.Pt{X: 2.5, Y: -1}
++	var pu rp
++	pu.N = uintptr(unsafe.Pointer(p))
++	if r := call(t, rpX, pu)[0].Interface().(float32); r != 2.5 {
++		t.Errorf("rpX(rp{N: address of &Pt{2.5, -1}}) through reflect = %v, want 2.5", r)
++	}
++	runtime.KeepAlive(p)
++}
+diff --git a/test/cunion_4f7a/reflect_b81c2e_test.go b/test/cunion_4f7a/reflect_b81c2e_test.go
+new file mode 100644
+index 000000000..6c9587d71
+--- /dev/null
++++ b/test/cunion_4f7a/reflect_b81c2e_test.go
+@@ -0,0 +1,81 @@
++//go:build llgo && amd64 && linux
++
++package cunion
++
++import (
++	"math"
++	"reflect"
++	"testing"
++)
++
++func TestReflectFieldsAtOffsetZero(t *testing.T) {
++	defer FailOnPanic(t)
++	for _, typ := range []reflect.Type{
++		reflect.TypeOf(Value{}), reflect.TypeOf(Wide{}), reflect.TypeOf(Nested{}), reflect.TypeOf(Outer{}),
++	} {
++		for i := 0; i < typ.NumField(); i++ {
++			if off := typ.Field(i).Offset; off != 0 {
++				t.Errorf("%v.%s: Offset = %d, want 0", typ, typ.Field(i).Name, off)
++			}
++		}
++	}
++	if typ := reflect.TypeOf(Value{}); typ.NumField() != 3 || typ.Size() != 8 || typ.Align() != 8 {
++		t.Errorf("reflect.TypeOf(Value{}): NumField %d, Size %d, Align %d, want 3, 8, 8", typ.NumField(), typ.Size(), typ.Align())
++	}
++	if f, ok := reflect.TypeOf(Item{}).FieldByName("V"); !ok || f.Offset != 8 {
++		t.Errorf("Item.V: Offset = %d, want 8", f.Offset)
++	}
++	if typ := reflect.TypeOf(Twelve{}); typ.Size() != 12 || typ.Align() != 4 {
++		t.Errorf("reflect.TypeOf(Twelve{}): Size %d, Align %d, want 12, 4", typ.Size(), typ.Align())
++	}
++}
++
++func TestReflectReadsAndWritesSharedStorage(t *testing.T) {
++	defer FailOnPanic(t)
++	var v Value
++	rv := reflect.ValueOf(&v).Elem()
++	rv.Field(1).SetFloat(2.5)
++	if got, want := rv.Field(0).Int(), int64(RefValueIFromD(2.5)); got != want {
++		t.Errorf("after Field(1).SetFloat(2.5): Field(0).Int() = %d, want %d (clang)", got, want)
++	}
++	if v.I != RefValueIFromD(2.5) {
++		t.Errorf("after Field(1).SetFloat(2.5): v.I = %d", v.I)
++	}
++	rv.Field(0).Set(reflect.ValueOf(int32(-1)))
++	if got := math.Float64bits(rv.Field(1).Float()); got != math.Float64bits(refValueDFromI(-1, 2.5)) {
++		t.Errorf("after Field(0).Set(-1): Field(1).Float() bits = %#x", got)
++	}
++	b := byte(9)
++	rv.Field(2).Set(reflect.ValueOf(&b))
++	if v.P != &b || rv.Field(2).Interface().(*byte) != &b {
++		t.Error("Field(2) of a Value does not hold the pointer that was set")
++	}
++
++	w := Wide{F: [3]float32{1.5, -0.5, 1e10}}
++	rw := reflect.ValueOf(w) // not addressable
++	var wantI int64
++	var wantD1 float64
++	refWideFromF(1.5, -0.5, 1e10, &wantI, &wantD1)
++	if got := rw.Field(1).Interface().(int64); got != wantI {
++		t.Errorf("Wide.Field(1).Interface() = %#x, want %#x (clang)", got, wantI)
++	}
++	if got := rw.Field(0).Index(1).Float(); math.Float64bits(got) != math.Float64bits(wantD1) {
++		t.Errorf("Wide.Field(0).Index(1).Float() = %v, want %v (clang)", got, wantD1)
++	}
++
++	var n Nested
++	rn := reflect.ValueOf(&n).Elem()
++	rn.FieldByName("In").Field(1).SetInt(0x0102_0304)
++	if got := rn.Field(2).Index(1).Uint(); got != 0x0102 {
++		t.Errorf("Nested: In.I set, then Q[1] = %#x, want 0x102", got)
++	}
++
++	back := reflect.ValueOf(Item{Kind: 2, V: Value{I: 7}}).Interface().(Item)
++	if back.Kind != 2 || math.Float64bits(back.V.D) != 7 {
++		t.Errorf("Item through reflect.Value.Interface = {%d, D bits %#x}", back.Kind, math.Float64bits(back.V.D))
++	}
++	a, c := valuePair()
++	if reflect.ValueOf(a).Interface() != any(c) {
++		t.Error("Interface() of a Value differs from a Value with the same bytes")
++	}
++}
+diff --git a/test/cunion_4f7a/types_b81c2e.go b/test/cunion_4f7a/types_b81c2e.go
+new file mode 100644
+index 000000000..f56846fe3
+--- /dev/null
++++ b/test/cunion_4f7a/types_b81c2e.go
+@@ -0,0 +1,257 @@
++//go:build llgo && amd64 && linux
++
++// Package cunion checks struct types declared with //llgo:union against the
++// C unions they stand for, as compiled by clang.
++package cunion
++
++import _ "unsafe"
++
++const LLGoFiles = "_wrap/ref.c"
++
++// Value is union { int32_t i; double d; char *p; }.
++//
++//llgo:union
++type Value struct {
++	I int32
++	D float64
++	P *byte
++}
++
++//llgo:union
++type Mixed struct {
++	B uint8
++	H [3]uint16
++}
++
++//llgo:union
++type FloatBits struct {
++	F    float32
++	Bits uint64
++}
++
++//llgo:union
++type Odd struct {
++	C [5]byte
++	S int16
++}
++
++//llgo:union
++type Wide struct {
++	D [2]float64
++	I int64
++	F [3]float32
++}
++
++//llgo:union
++type SSE8 struct {
++	D float64
++	F [2]float32
++}
++
++//llgo:union
++type IntF struct {
++	F float32
++	I int32
++}
++
++//llgo:union
++type Big struct {
++	D [3]float64
++	L int64
++}
++
++//llgo:union
++type Twelve struct {
++	F [3]float32
++	I int32
++}
++
++type NestedPair struct {
++	A int8
++	B int32
++}
++
++//llgo:union
++type Nested struct {
++	S  NestedPair
++	In IntF
++	Q  [3]uint16
++}
++
++//llgo:union
++type Flag struct {
++	B bool
++	N uint32
++}
++
++// Emb is union { IntF in; double d; }, with the IntF member embedded.
++//
++//llgo:union
++type Emb struct {
++	IntF
++	D float64
++}
++
++// Pt, Quad and DI are plain structs used as union members.
++type Pt struct{ X, Y float32 }
++
++type Quad struct{ A, B, C, D float32 }
++
++type DI struct {
++	D float64
++	I int64
++}
++
++// Vec, Vec16, SseInt and InnerU have struct or union members made only of
++// floating-point fields.
++//
++//llgo:union
++type Vec struct {
++	V Pt
++	D float64
++}
++
++//llgo:union
++type Vec16 struct {
++	Q Quad
++	D [2]float64
++}
++
++//llgo:union
++type SseInt struct {
++	S DI
++	F [2]float64
++}
++
++//llgo:union
++type InnerU struct {
++	U SSE8
++	F float32
++}
++
++// Tiny is 1-byte aligned; PtrD and BoolF have a pointer or a bool as their
++// integer part.
++//
++//llgo:union
++type Tiny struct {
++	B [3]byte
++	C uint8
++}
++
++//llgo:union
++type PtrD struct {
++	D float64
++	P *byte
++}
++
++//llgo:union
++type BoolF struct {
++	F float32
++	B bool
++}
++
++// GPair is a generic struct, embedded in GenEmb through an instantiation.
++type GPair[T any] struct{ A, B T }
++
++// PtrEmb is union { Pt *p; uintptr_t n; }, with the *Pt member embedded.
++//
++//llgo:union
++type PtrEmb struct {
++	*Pt
++	N uintptr
++}
++
++// GenEmb is union { struct { int32_t a, b; } p; double d; }, with the
++// GPair[int32] member embedded.
++//
++//llgo:union
++type GenEmb struct {
++	GPair[int32]
++	D float64
++}
++
++// KTwelve holds a Twelve at offset 4, across the first eightbyte boundary.
++type KTwelve struct {
++	K int32
++	T Twelve
++}
++
++//llgo:union
++type Outer struct {
++	T Twelve
++	V [2]Value
++}
++
++type Item struct {
++	Kind int32
++	V    Value
++}
++
++type Rec struct {
++	A int8
++	M Mixed
++	Z int8
++}
++
++type Pair struct {
++	X int8
++	T Twelve
++	Y int8
++}
++
++type SSEBox struct {
++	K int32
++	U SSE8
++}
++
++type MixBox struct {
++	F float32
++	U IntF
++}
++
++type OuterBox struct {
++	A int8
++	O Outer
++	Z int16
++}
++
++// Reference results computed by clang.
++
++//go:linkname refLayouts C.ref_layouts
++func refLayouts(out *uint64, cap int32) int32
++
++//go:linkname RefValueIFromD C.ref_value_i_from_d
++func RefValueIFromD(d float64) int32
++
++//go:linkname refValueDFromI C.ref_value_d_from_i
++func refValueDFromI(i int32, before float64) float64
++
++//go:linkname refFloatBitsFromF C.ref_floatbits_from_f
++func refFloatBitsFromF(f float32) uint64
++
++//go:linkname refFloatBitsFFromBits C.ref_floatbits_f_from_bits
++func refFloatBitsFFromBits(bits uint64) float32
++
++//go:linkname refMixedH0AfterB C.ref_mixed_h0_after_b
++func refMixedH0AfterB(h0 uint16, b uint8) uint16
++
++//go:linkname refOddSFromC C.ref_odd_s_from_c
++func refOddSFromC(c0, c1, c4 uint8) int16
++
++//go:linkname refNestedFromIn C.ref_nested_from_in
++func refNestedFromIn(i int32, a *int8, q *[2]uint16)
++
++//go:linkname refNestedBFromQ C.ref_nested_b_from_q
++func refNestedBFromQ(q0, q1, q2 uint16) int32
++
++//go:linkname refEmbIFromD C.ref_emb_i_from_d
++func refEmbIFromD(d float64) int32
++
++//go:linkname refFlagNFromB C.ref_flag_n_from_b
++func refFlagNFromB(b bool) uint32
++
++//go:linkname refOuterF2FromD C.ref_outer_f2_from_d
++func refOuterF2FromD(d float64) float32
++
++//go:linkname refWideFromF C.ref_wide_from_f
++func refWideFromF(f0, f1, f2 float32, i *int64, d1 *float64)

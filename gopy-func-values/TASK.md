@@ -6,9 +6,15 @@
 - Slot lúc chọn: all_used 2/50, mine 0/12, kiểm 2026-12-10 (slot-check, ghi vào REPO-SLOTS.csv)
 - Title: Support Go func values as Python callables in gopy bindings
 - Language: go — Category: feature_request
-- Trạng thái: v1 pilot (description + Dockerfile), chờ rollout thử. Chưa viết test/solution.
+- Challenge ID: kh7bhj8ssft2hqmb9p0mkc8yfx8kshny — https://shipd.ai/quests/olympus/challenges/kh7bhj8ssft2hqmb9p0mkc8yfx8kshny (ghi đè bản nháp goawk cũ đã archive, theo yêu cầu người dùng)
+- Trạng thái: solution v7 + test.patch v8 (platform v0) — Verify Solution PASS, Solution Quality PASS (SQ4, 2026-12-11, 0 blocking / 2 non-blocking). Còn: Reward Hacking, Test Quality, Verify Flakiness/Verify Tests trên version này; F1/F2 của review lượt 2 chưa sửa.
 
 ## Description
+v3 (2026-12-11): người dùng tự viết 2 đoạn đầu; chỉ thay dấu `—` (U+2014, 2 chỗ) bằng dấu phẩy; đoạn 3 (oracle 5 backend) giữ từ v2. 278 từ, chỉ ASCII. v2 lưu ở `description.v2.md`.
+
+v2 (2026-12-11, R2 Mode B): viết lại theo mẫu 2 description llgo đã pass TPQ (llgo-c-union, llgo `//llgo:link` int128): câu mở "Allow …" + ví dụ, ngữ cảnh gói ở mức nhóm ("must pass everywhere that a value of the same type passes … in both directions"), câu oracle dồn phần còn lại. 236 từ. Sửa tay sau gtx: bỏ zero-width space; "Allows" → "Allow"; "is calling func Go" → "calls the Go func"; "func is a normal Go value" → "a func is …"; "The Closure" → "A closure"; "Func nil" → "A nil func"; "the case of a non-nil `error` as an exception and a pointer … as a gopy wrapper object" → "a non-nil `error` becoming an exception and a pointer … becoming a gopy wrapper object". Bản v1 bên dưới, lưu ở `description.v1.md`.
+
+v1:
 `description_vi.md` → gtx (`desc-vi/description.gtx-raw.md`) → sửa tay `description.md` (284 từ). Sửa tay: "Allows … to be passed" → "Allow …"; "the number of calls" → "its calls"; "Everywhere … must result in the same callable object" → "must give such a callable object" (gtx đổi nghĩa thành "cùng một đối tượng"); câu chuyển đổi gtx đảo ngữ pháp ("`error` is different from nil, an exception is raised") → "a non-nil `error` raises an exception"; "Func nil" → "A nil func"; "So Go keeps it and calling it later" → "So Go can keep it and call it later"; "The Closure" → "A closure"; "the unnamed func and the named func type" → "an unnamed func type and a named func type"; "parameters that Go passes" → "arguments"; bỏ zero-width space.
 
 Quyết định phạm vi: cả 5 backend (P1 mạnh nhất; nếu quá khó thì Mode B bỏ nanobind). Không đưa exception trong callback Python (#423 đang có kế hoạch). Kiểu func có tên + method nằm trong phạm vi.

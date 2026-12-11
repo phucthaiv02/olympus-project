@@ -1,0 +1,88 @@
+diff --git a/ssa/abi/type.go b/ssa/abi/type.go
+index 986193e..efd07ae 100644
+--- a/ssa/abi/type.go
++++ b/ssa/abi/type.go
+@@ -250,6 +250,9 @@ func (b *Builder) TFlag(t types.Type) (flag abi.TFlag) {
+ 		if IsClosure(t) {
+ 			flag |= abi.TFlagClosure
+ 		}
++		if b.IsUnion != nil && b.IsUnion(t) {
++			flag |= abi.TFlagUnion
++		}
+ 	case *types.Pointer:
+ 		if b.TFlag(t.Elem())&abi.TFlagExtraStar == 0 {
+ 			flag |= abi.TFlagExtraStar
+@@ -284,6 +287,10 @@ func (b *Builder) IsRegularMemory(t types.Type) bool {
+ 	case *types.Interface:
+ 		return false
+ 	case *types.Struct:
++		if b.IsUnion != nil && b.IsUnion(t) {
++			// Unions are compared and hashed as their bytes.
++			return true
++		}
+ 		switch n := t.NumFields(); n {
+ 		case 0:
+ 			return true
+@@ -302,7 +309,7 @@ func (b *Builder) IsRegularMemory(t types.Type) bool {
+ 			end := b.Size(t)
+ 			for i := 0; i < n; i++ {
+ 				f := fields[i]
+-				if f.Name() == "_" || !b.IsRegularMemory(f.Type()) || b.ispaddedfield(t, i, f, end, offsets) {
++				if f.Name() == "_" || !(b.IsRegularMemory(f.Type()) || b.ContainsUnion(t)) || b.ispaddedfield(t, i, f, end, offsets) { // MUTANT M1c
+ 					return false
+ 				}
+ 			}
+@@ -421,6 +428,13 @@ func (b *Builder) PtrBytes(t types.Type) uintptr {
+ 		if field == -1 {
+ 			return 0
+ 		}
++		if b.IsUnion != nil && b.IsUnion(t) {
++			// Every member starts at offset 0: the largest prefix wins.
++			for _, f := range fields {
++				bytes = max(bytes, b.PtrBytes(f.Type()))
++			}
++			return bytes
++		}
+ 		return uintptr(b.Sizes.Offsetsof(fields)[field]) + bytes
+ 	case *types.Map:
+ 		return b.PtrSize
+@@ -587,3 +601,23 @@ func (b *Builder) EqualName(t types.Type) string {
+ 	}
+ 	panic("unsupported equal: " + t.String())
+ }
++
++// ContainsUnion (MUTANT M1c) reports whether t is a union or has a union / array-of-union field.
++func (b *Builder) ContainsUnion(t types.Type) bool {
++	switch t := types.Unalias(t).Underlying().(type) {
++	case *types.Struct:
++		if b.IsUnion != nil && b.IsUnion(t) {
++			return true
++		}
++		for i := 0; i < t.NumFields(); i++ {
++			ft := types.Unalias(t.Field(i).Type()).Underlying()
++			if a, ok := ft.(*types.Array); ok {
++				ft = types.Unalias(a.Elem()).Underlying()
++			}
++			if st, ok := ft.(*types.Struct); ok && b.IsUnion != nil && b.IsUnion(st) {
++				return true
++			}
++		}
++	}
++	return false
++}
+diff --git a/ssa/abitype.go b/ssa/abitype.go
+index 410de68..54cdbb0 100644
+--- a/ssa/abitype.go
++++ b/ssa/abitype.go
+@@ -149,8 +149,9 @@ func (b Builder) abiCommonFieldsFor(t, closure types.Type, name string, hasUncom
+ 	case "":
+ 		equal = prog.Nil(prog.Type(equalFunc, GoDecl))
+ 	case "structequal", "arrayequal":
+-		if prog.target.effectiveGOARCH() == "wasm" && ab.IsRegularMemory(t) {
+-			// Regular-memory values have no padding or special equality rules.
++		if (prog.target.effectiveGOARCH() == "wasm" || prog.IsUnion(t) || ab.ContainsUnion(t)) && ab.IsRegularMemory(t) {
++			// Regular-memory values have no padding or special equality rules,
++			// and unions are equal when all their bytes are.
+ 			// A fixed-size helper avoids retaining field metadata for comparison.
+ 			equal = b.Pkg.regularMemoryEqual(uint64(ab.Size(t)))
+ 			b.Pkg.recordAbiTypeFakeUse(global, equal.impl)

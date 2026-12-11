@@ -63,6 +63,30 @@ Mức độ: HIGH (chặn, phải sửa) / MEDIUM (reviewer có thể bắt, nê
 | R15 | review Test Quality local (chỉ đọc) | 2026-12-11 | test v7 | FAIL (1 ứng viên blocking) | 1 | 2 | 2 | TQ7: 0 match, 1 reference-only (non-blocking), 5 skill-only |
 | R15 | platform Verify Solution + Test Quality (TQ7) | 2026-12-11 | test v7 + sq3 | **PASS** (0 blocking, 1 non-blocking) | 0 | 0 | 1 | |
 | R16 | sửa description (xoá 6 U+200B) + push | 2026-12-11 | test v7 + sq3 + desc d2 | PASS (check đọc description stale) | 0 | 0 | 0 | |
+| R17 | platform Solution Quality (SQ4) | 2026-12-11 | test v7 + sq3 + description d2 | FAIL (1 blocking) | 1 | 0 | 3 | |
+| R18 | sửa solution theo SQ4 | 2026-12-11 | test v7 + sq4 | PASS (probe hết lỗi) | 0 | 0 | 0 | |
+| R18 | review local solution (chỉ review) | 2026-12-11 | test v7 + sq4 | PASS (0 blocking; 2 MEDIUM cũ chưa sửa) | 0 | 2 | 5 | |
+| R18 | verify local (verify.sh, phần hợp đồng) | 2026-12-11 | test v7 + sq4 | PASS (flakiness đang chạy) | 0 | 0 | 0 | |
+| R18 | platform push sq4 + chạy check | 2026-12-11 | test v7 + sq4 | PARTIAL (đang chạy) | 0 | 0 | 0 | |
+| R18 | verify local (flakiness, bổ sung) | 2026-12-11 | test v7 + sq4 | PASS | 0 | 0 | 0 | |
+| R18 | platform Verify Solution + Solution Quality (SQ5) | 2026-12-11 | test v7 + sq4 | PASS (0 blocking, 0 non-blocking) | 0 | 0 | 0 | |
+| R19 | platform Test Quality (TQ8) | 2026-12-11 | test v7 + sq4 | FAIL (1 blocking) | 1 | 0 | 2 | |
+| R20 | sửa test theo TQ8 (struct chứa union × equality runtime) | 2026-12-11 | test v8 + sq4 | PASS (mutant bị bắt) | 0 | 0 | 0 | |
+| R20 | review Test Quality local (chỉ review, có chạy mutant) | 2026-12-11 | test v8 | FAIL (1 ứng viên blocking: M1c) | 1 | 0 | 8 | |
+| R20 | verify local (phần hợp đồng) | 2026-12-11 | test v8 + sq4 | PASS (flakiness đang chạy) | 0 | 0 | 0 | |
+| R20 | platform push test v8 + chạy check | 2026-12-11 | test v8 + sq4 | PARTIAL (đang chạy) | 0 | 0 | 0 | |
+| R20 | verify local (flakiness, bổ sung) | 2026-12-11 | test v8 + sq4 | PASS | 0 | 0 | 0 | |
+| R20 | platform Verify Solution + Test Quality (TQ9) | 2026-12-11 | test v8 + sq4 | PASS (0 blocking, 0 non-blocking) | 0 | 0 | 0 | |
+| R21 | platform agent runs (đọc trajectory, 3/5 run xong) | 2026-12-11 | test v8 + sq4 | PARTIAL (Orion 0/3 giải; 2 run còn chạy) | 0 | 2 | 1 | |
+| R21 | platform agent run Orion #4 (đọc trajectory) + đánh giá | 2026-12-11 | test v8 + sq4 | PARTIAL (Orion 0/4; Vega 0/1 xong) | 0 | 0 | 1 | |
+| R21 | platform agent runs: Vega #1 + Orion #5–#8 (đọc trajectory), tổng hợp 9 run | 2026-12-11 | test v8 + sq4 | FAIL tiêu chí (0/9 giải; cần ≥1) | 1 | 1 | 0 | |
+| R21 | đếm lại chính xác test reflect × 9 run (đính chính) | 2026-12-11 | test v8 + sq4 | PASS (đếm xong) | 0 | 0 | 1 | |
+| R22 | sửa description (làm rõ reflect.Call) + push + TPQ | 2026-12-11 | description d3 + test v8 + sq4 | PASS (TPQ) | 0 | 0 | 1 | |
+| R23 | platform Solution Quality (SQ6) trên description d3 | 2026-12-11 | d3 + test v8 + sq4 | PASS (0 blocking, 2 non-blocking) | 0 | 0 | 2 | |
+| R23 | review local solution (chỉ review) trên description d3 | 2026-12-11 | d3 + sq4 | PASS (0 blocking do diff; 1 lỗi libffi có sẵn) | 0 | 1 | 4 | SQ6: 1 match, 1 reference-only, 4 skill-only |
+| R24 | sửa solution theo SQ6 (2 clutter) | 2026-12-11 | d3 + test v8 + sq7 | PASS | 0 | 0 | 0 | |
+| R23 | review Test Quality local (chỉ đọc, không chạy) trên description d3 | 2026-12-11 | d3 + test v8 | FAIL (2 ứng viên blocking) | 2 | 0 | 6 | |
+| R25 | platform agent runs trên description d3 (2/4 Orion xong, đọc trajectory) | 2026-12-11 | d3 + test v8 + sq4 | PARTIAL (2 Orion: 31/31 test mới, fail do regression) | 1 | 0 | 0 | |
 
 ## Entries
 
@@ -856,5 +880,396 @@ Tóm tắt: 7 vòng, blocking 3 → 2 → 1 → 1 → 1 → 1 → 0. Test mới 
 - Findings: không có.
 - Counts: HIGH 0, MEDIUM 0, LOW 0
 - Next: chạy lại các check đọc description (Task Prompt Quality, Solution Quality, Test Quality, Reward Hacking) và prechecks/Scope Gate trên version hiện tại khi người dùng đồng ý.
+- Reference result:
+- Agreement:
+
+### [R17] platform Solution Quality (SQ4) — test v7 + solution sq3 + description d2 (platform v0) — 2026-12-11
+- Result: FAIL (1 blocking)
+- Inputs: version sau R16; `shipd problems pull` → `work/pull-now/`: task.json, Dockerfile, test.patch, solution.patch giống từng byte bản local; description.md giống nếu bỏ CR. JSON `checks/sq4-2026-12-11.json` (`shipd checks view`). Không rõ ai bấm chạy lại SQ (không có trong log); job `nx77rkm0fzcab2v7ewje3kf5zd8kxvf5`, không stale. Cùng lúc: Verify Tests PASS (30/30 fail ở base), Verify Flakiness PASS, TPQ PASS ("The prompt check found nothing to flag."), Verify Solution PASS (job `nx72pkz8…`, f2p 30); Reward Hacking và Test Quality PASS nhưng stale; Scope Gate stale.
+- Findings:
+  - [HIGH] solution — struct ẩn danh không đánh dấu có cùng field với union bị biên dịch bằng storage của union — nguyên văn Input: "declares `//llgo:union type Value struct { I int32; D float64; P *byte }` (only `var v Value; _ = v`) and separately uses an ordinary, unmarked variable `var p struct { I int32; D float64; P *byte }`, then does `p.I = 1; p.D = 2; fmt.Println(p.I, p.D, p.P == nil, unsafe.Sizeof(p), reflect.TypeOf(p).Size())`"; Expected "`1 2 true 24 24`"; Received "`0 2 false 24 8` - writing p.D overwrote p.I and p.P, and reflection reports size 8, while unsafe.Sizeof still says 24"; Why (trích): "the compiler's type cache (ssa/package.go:124 `typs typeutil.Map // rawType -> Type`) and the runtime type metadata for unnamed structs are keyed by type identity, while union-ness is keyed by field position (ssa/union.go isUnionStruct)"; Suggested: "make unions distinct in those caches (e.g. key unions by their *types.Named / give the union's underlying struct a distinct cache key and ABI symbol) so identical unmarked structs never resolve to the union's Type." — evidence: solutionQuality.output.authorReport.blocking[0] — đã có ở review local R7 (HIGH thứ nhất, phía reflect `$fields`/`structStr`), chưa sửa.
+  - [LOW] design — "Union-ness is keyed on the token.Pos of a struct's first field, but the rest of the compiler deduplicates struct types by types.Identical" (ssa/union.go:49-65) — evidence: notBlocking[0]; cùng gốc với HIGH.
+  - [LOW] design — "Reflection rediscovers unions at run time by checking whether field offsets overlap ... Emit an explicit marker in the union's runtime type metadata (e.g. a TFlag bit or a field in the struct type) and test that in toFFIStructType" (call_bridge_ffi.go:127) — evidence: notBlocking[1].
+  - [LOW] clutter — "unionFields([]*types.Var) and isUnionStruct(*types.Struct) are the same lookup (hasUnion check, RLock, map lookup on the first field's Pos) written twice." — evidence: notBlocking[2].
+- Phần test và solution phải sửa theo: solution (HIGH + LOW nếu rẻ). test.patch giữ nguyên.
+- Counts: HIGH 1, MEDIUM 0, LOW 3
+- Next: R18 sửa solution → verify local → review local song song push → verifySolution + solutionQuality.
+- Reference result:
+- Agreement:
+
+### [R18] sửa solution theo Solution Quality (SQ4) — test v7 + solution sq4 — 2026-12-11
+- Result: PASS (lỗi blocking không còn tái hiện; verify local và review local chạy riêng)
+- Inputs: findings R17. Gốc: bản platform sau R16 (test v7 `b23bad1a…`, solution sq3 `2d816018…`, description d2), local giống từng byte (bỏ CR). `git pull --ff-only` lên `9213171` trước khi sửa (theo yêu cầu người dùng, tránh conflict); bản thay đổi chưa commit của phiên này lưu tạm ở scratchpad `pre-pull-backup/`, entry "SQ2 2026-12-11" viết nhầm trước khi pull đã bỏ (trùng R17). `work/sol` lệch test.patch (dòng 180), đã lưu diff ra scratchpad `worktree-before-r18.diff` rồi dựng lại từ 2 patch (round-trip `mkpatch.sh` khớp từng byte).
+- Image: `task_image.sh` dùng lại `olympus-task-llgo-c-union:a89e24eee0c9` (id `12666a5532e4`, base `b1c10a36…`) — KHÁC image của R15 (`8d1b64710f37`, id `e2795448…`, base `f79f9f96…`, dựng ở máy/phiên khác với base image mới hơn). Kết quả local R15 trở về trước không dùng làm bằng chứng cho vòng này; verify chạy lại trên image a89e24. Docker Desktop phải khởi động lại (daemon tắt).
+- Sửa (`solution.patch` sha256 `1049bf81…1f947c`; `test.patch` không đổi):
+  1. `ssa/package.go` + `ssa/type.go` `rawType`: cache riêng `unionTyps map[token.Pos]Type` cho struct nền của union (khoá = vị trí field đầu); `typs` (typeutil.Map theo `types.Identical`) không bao giờ chứa union.
+  2. `ssa/type_layout.go` `structLayout`: union không lấy layout từ `structLayouts` (cũng khoá theo identity).
+  3. `ssa/abi/abi.go` `structHash`: union băm với tiền tố "union" thay vì "struct" → symbol kiểu runtime và bảng `$fields` của union khác struct thường cùng field (đồng thời sửa HIGH thứ nhất của review local R7).
+  4. `runtime/abi/type.go`: `TFlagUnion` (bit riêng theo kind, dùng lại bit `TFlagVariadic` chỉ có nghĩa trên Func; `Variadic()` là method của `FuncType` nên không đụng) + `Type.IsUnion()`; `ssa/abi/type.go` `TFlag` đặt bit cho union; reflect `toFFIStructType` dùng `typ.IsUnion()`, bỏ `isUnionStruct` đoán theo offset chồng nhau (LOW design).
+  5. `ssa/union.go`: helper `isUnionField(*types.Var)` dùng chung cho `unionFields`/`isUnionStruct` (LOW clutter).
+- Run: `gofmt -l` sạch; `go build ./...` OK; `go vet ./ssa ./cl` chỉ còn cảnh báo có sẵn `cl/inline_test.go:364` (copy lock, CLAUDE.md của repo ghi là đã biết). Probe `work/probes/sq4/` (`out.txt`), llgo build từ sq4:
+  - `plat` (đúng input của platform): "1 2 true 24 24" (platform Received "0 2 false 24 8").
+  - `order`: struct ẩn danh dùng trước union: size 16, reflect 16, Field(1).Offset 8; union U: "{A:1432778632 B:1234605616436508552}" size 8, offset 0 (fmt đọc đúng — trước đây là B:0); S và struct ẩn danh sau union đúng; map key struct ẩn danh 2 phần tử; `any(q)==any(q2)` false, `any(u)==any(mk())` true; kiểu local L thường 16 byte, union local L 8 byte "{A:10 B:10}"; `reflect.New` của kiểu ẩn danh đúng.
+  - `assign`: gán union ↔ struct ẩn danh (assignable) "0x55667788 0x1122334455667788" hai chiều; union một member qua `reflect.Call` (libffi, nay theo cờ) "3 5".
+  - Không chạy probe trên sq3 (dựa vào Received của platform).
+- Findings: không có.
+- Counts: HIGH 0, MEDIUM 0, LOW 0
+- Next: verify local (`work/verify-sq4.log`) song song review local (`work/probes/review-sq4/`); verify PASS phần hợp đồng thì push + verifySolution + solutionQuality.
+- Reference result:
+- Agreement:
+
+### [R18] review local solution (chỉ review, không sửa) — solution sq4 — 2026-12-11
+- Result: PASS (không có blocking mới; các mục cũ platform chưa từng báo vẫn còn, ghi lại, không sửa)
+- Inputs: `description.md` + `solution.patch` sq4 (`1049bf81…`); không đọc test.patch. Container `cunion-dev` (image a89e24eee0c9), `/tmp/bin/llgo` build từ sq4. Reviewer: subagent độc lập (general-purpose, Opus), chạy song song với verify local; ~75 phút. Prompt review có thêm 4 trục rút từ "Mẫu lỗi lặp lại" (TQ1–TQ7) của log này: (1) danh tính kiểu — mọi cache/khoá theo `types.Identical`, chuỗi kiểu, tên symbol; (2) ngữ cảnh thứ hai cài cùng quy tắc (compiler/runtime/reflect/libffi); (3) căn lề và cỡ 1/2/4/8, cỡ lẻ; (4) cách compiler nhận diện union/member (embedded `T`, `*T`, `pkg.T`, `*pkg.T`, `G[T]`, trùng vị trí field đầu).
+- Phương pháp: bảng construct × ngữ cảnh `work/probes/review-sq4/table.md`; 15 chương trình probe (~150 giá trị), so với clang-22 hoặc gc `go run`; mỗi probe một thư mục con (`main.go`, C, `out.txt`) + `REVIEW.md`. Đọc thêm `ssa/type.go`, `ssa/abi/abi.go`, `ssa/abi/type.go`, `ssa/abitype.go`, `ssa/host_layout.go`, `ssa/native_layout.go`, `ssa/type_cvt.go`, `runtime/internal/runtime/alg.go`, `internal/build/fmtspecialize`, `internal/frontcache`, `internal/goescape`.
+- Phủ (đều đúng): danh tính (union cạnh struct ẩn danh và struct có tên cùng field, cả hai thứ tự khai báo, cùng/khác package; con trỏ, slice, array, map key, chan, closure, generic `box[T]`, ràng buộc `~struct`, `map[any]` trộn); method trên union (value/pointer receiver, qua interface, method value/expression, promotion, reflect `MethodByName`); union khai báo trong hàm generic có member kiểu T (`f[int8]`, `f[[4]float64]`, `f[int64]`, `f[int16]`); embedded `T`, `*T`, `pkg.T`, `*pkg.T`, `G[int16]`, field đầu `_`, union lồng union, alias/defined; C ABI giống clang ở căn 1/2/4/8, cỡ 3/6/8/4/12/8/16/24, complex64+int32, bool+float, float[3]+int, struct chứa union ở offset 1/2/4/8, truyền và trả, gọi 8 tham số trộn, `reflect.Call` hàm C và Go, `reflect.MakeFunc`; reflect Set/Field/Index/ArrayOf/StructOf; fmt và encoding/json với field không export ở package phụ thuộc; equality NaN/-0 trong array/generic/struct/switch/map/chan; static init (`[1000]U` thưa, map literal, global khởi tạo lúc chạy, literal sau khi làm bẩn stack); member cỡ 0, goroutine, defer, variadic, nhiều kết quả, select; con trỏ ghi qua member này đọc qua member khác không bị đặt trên stack, sống qua GC ở heap/map/chan/interface (có finalizer); union của dependency nạp từ frontend type cache (`LLGO_ESCAPE_CACHE=1`, 3 lần) giống nhau.
+- Không kiểm: target ngoài x86-64 (arm/riscv/wasm), global DCE, c-archive/c-shared, race/coverage, encoding/binary và binaryspecialize, wasm reflect bridge.
+- Findings:
+  - [MEDIUM] solution (cũ, nêu lần 3, platform chưa báo lần nào) — `(*S)(&u)` ghi ra ngoài union: trong `Big{U; Next}`, `big.Next` thành 4607182418800017408 (bit của 1.0), không có chẩn đoán — evidence: probe `review-sq4/embed/out.txt` — hạ từ HIGH xuống MEDIUM theo bài học 3 (nêu ≥ 2 lần mà platform bỏ qua).
+  - [MEDIUM] solution (cũ, nêu lần 3) — `reflect.Value.Equal` so từng field: NaN cho `==` true nhưng Equal false; -0 vs 0 cho `==` false nhưng Equal true — evidence: probe `review-sq4/refl/out.txt`.
+  - [LOW] solution (cũ, sq3 N3) — chuyển struct thường sang union chỉ giữ field cuối: `T(anon{I:3, D:2})` ra "0 0" — evidence: probe `review-sq4/ident/out.txt` — đây là ngữ nghĩa cố ý của R7 (ghi field theo thứ tự).
+  - [LOW] solution (cũ, sq3 N6) — `reflect.ConvertibleTo` giữa union và struct thường cùng field trả false dù compiler cho chuyển — evidence: probe `ident`.
+  - [LOW] latent — cache `unionTyps` (`ssa/type.go:404-411`) khoá theo vị trí field đầu, không định danh được kiểu: các instantiation của union khai báo trong hàm generic có cùng vị trí nhưng member khác sẽ dùng chung một LLVM type; probe `gen` không kích được vì chỉ đường SIMD/native-storage hiếm tra raw struct của union (`ssa/storage.go:278,399`, `ssa/memory.go:67`, `ssa/datastruct.go:68`) — fix đề xuất: khoá theo `*types.Struct` hoặc danh sách theo vị trí + `types.Identical`.
+  - [LOW] clutter — `cl/union.go:96-106` đăng ký vị trí của mọi field union nhưng `ssa/union.go:50-56` chỉ tra field 0; các mục thừa làm `isUnionField` trả true cho field sau, trái với doc comment — evidence: file:dòng.
+  - [LOW] clutter — `ssa/abi/type.go:431-436` nhánh union của `PtrBytes` tính lại giá trị vòng lặp trên đã tính; `layoutSizes()` gọi chỉ để lấy side effect, bỏ giá trị trả về (`ssa/union.go:176`, `ssa/type_layout.go:89`); compiler và reflect mỗi bên một `appendUnionLeaves` (đã báo ở sq3, hai bên khớp mọi probe).
+  - Không tính: `struct{U U4; Z [0]int32}` 8 byte ở llgo, 4 ở clang — struct thường `struct{A int32; Z [0]int32}` cũng 8 ở llgo và gc, là luật có sẵn của llgo.
+- Xác minh lớp đã sửa: struct thường nhận storage union (blocker SQ4) — `ident`, `xpkg`, `sq4/order`: hết (struct thường 24/24, D ở offset 8 như gc; union 8); `$fields` dùng chung — `xpkg` (pb.S offset 16, pb.U offset 0): hết; NaN qua interface/map — `eq`: hết; C ABI offset lẻ — `cabi`: hết, hash giống clang; `S(u)` — `ident`: hết.
+- Phần test và solution phải sửa theo: chưa sửa (review chỉ ghi lại). Nếu SQ5 báo một trong các mục trên thì sửa theo fix đề xuất.
+- Counts: HIGH 0, MEDIUM 2, LOW 5
+- Next: push sq4 khi verify local qua phần hợp đồng; verifySolution + solutionQuality; đối chiếu SQ5 với entry này.
+- Reference result: SQ5 (job `nx75hvk7d8ydv8vjgm1awa4bx18kx8bq`, 2026-12-11): PASS, "Found 0 blocking issues and 0 non-blocking issues."
+- Agreement: verdict khớp (review 0 blocking, platform 0 blocking). Tất cả 7 finding của review là skill-only: [MEDIUM] `(*S)(&u)` và [MEDIUM] `reflect.Value.Equal` — platform lại không báo (lần thứ 4 và 3; bài học 3 đúng: hạ MEDIUM là đúng mức, nên coi là ngoài tầm Solution Quality); [LOW] `T(anon)` giữ field cuối, `ConvertibleTo`, cache `unionTyps` theo vị trí (latent), đăng ký vị trí mọi field, `PtrBytes`/`layoutSizes`/`appendUnionLeaves` trùng — platform không báo cả non-blocking. 0 reference-only.
+
+### [R18] verify local — test v7 + solution sq4 — 2026-12-11
+- Result: PASS (phần hợp đồng; 2 lần lặp flakiness còn chạy khi push, kết quả ghi bổ sung ở entry sau)
+- Inputs: image `olympus-task-llgo-c-union:a89e24eee0c9` (id `12666a5532e4`); test.patch v7 không đổi; solution sq4 `1049bf81…`.
+- Run: `verify.sh llgo-c-union --repeat 2` → `work/verify-sq4.log`, `checks/verify-2026-12-11-0828/`, `--network none`.
+- Kết quả: base không solution 2792/0 fail; new không solution 0/30 pass; base có solution 0 fail, 0 skip mới; new có solution 0 không pass (30/30); base/new tách rời; junit không trùng tên.
+- Findings: không có.
+- Counts: HIGH 0, MEDIUM 0, LOW 0
+- Next: push sq4.
+- Reference result:
+- Agreement:
+
+### [R18] platform push sq4 + chạy verifySolution, solutionQuality — 2026-12-11
+- Result: PARTIAL (check đang chạy)
+- Run: trước khi push pull lại (`work/pull-pre-sq4/`): cả 5 file giống `work/pull-now/` (không ai đổi platform giữa chừng). Chỉ push solution: `shipd problems push … --solution-patch-file solution.patch` (`work/push-sq4.json`, version `kd721t0634sm47mm4mc6kygphs8kr277`) — không push cả thư mục vì `description.md` local là CRLF, bản platform LF (push cả thư mục sẽ đổi description và làm TPQ stale). Pull `work/pull-sq4/`: solution.patch giống local từng byte; task.json, description.md, Dockerfile, test.patch không đổi.
+- Check: verifySolution job `nx70aqna9n8c7qt9hjx2sz369d8kwg5e`; solutionQuality xếp hàng sau (waiting); chờ `work/wait-sq4.log`.
+- Findings: không có.
+- Counts: HIGH 0, MEDIUM 0, LOW 0
+- Next: đọc kết quả SQ5, đối chiếu với review local R18.
+- Reference result:
+- Agreement:
+
+### [R18] verify local, phần flakiness (bổ sung) — test v7 + solution sq4 — 2026-12-11
+- Result: PASS
+- Inputs/Run: như entry verify R18 ở trên (`work/verify-sq4.log`, image a89e24eee0c9), chạy xong sau khi đã push.
+- Kết quả: 2 lần lặp, 0 flaky ở cả 4 tổ hợp: tests/base 2792, tests/new 30, solution/base 2792, solution/new 30.
+- Findings: không có.
+- Counts: HIGH 0, MEDIUM 0, LOW 0
+- Next: chờ SQ5.
+- Reference result:
+- Agreement:
+
+### [R18] platform Verify Solution + Solution Quality (SQ5) — test v7 + solution sq4 (platform v0) — 2026-12-11
+- Result: PASS — vòng Solution Quality kết thúc
+- Inputs: solutionPatch sq4 (`1049bf81…`, pull `work/pull-sq4/` khớp), test v7, description d2. JSON `checks/sq5-2026-12-11.json`, chờ `work/wait-sq4.log`.
+- Kết quả:
+  - Verify Solution PASS (job `nx70aqna9n8c7qt9hjx2sz369d8kwg5e`): "Solution satisfies the verify_solution contract. p2p: 2792 tests, f2p: 30 tests. Harbor oracle passed."
+  - Solution Quality PASS (job `nx75hvk7d8ydv8vjgm1awa4bx18kx8bq`): "Found 0 blocking issues and 0 non-blocking issues."
+  - Trạng thái khác: Verify Tests PASS, TPQ PASS (không stale); Verify Flakiness, Reward Hacking, Test Quality PASS nhưng stale (solution đổi); Prechecks "5/5 passing, some stale"; Scope Gate "stale — re-run required"; Quality Checks "7/7 passing, some stale"; canSubmit false.
+- Findings: không có.
+- Counts: HIGH 0, MEDIUM 0, LOW 0
+- Next: dừng theo yêu cầu (lặp đến khi Solution Quality không còn lỗi). Trước stage 7 cần chạy lại các check stale (Verify Flakiness, Reward Hacking, Test Quality, Prechecks, Scope Gate) trên version hiện tại khi người dùng đồng ý.
+- Reference result:
+- Agreement:
+
+## Mẫu lỗi lặp lại (Solution Quality, SQ1–SQ5)
+
+1. **Danh tính union theo vị trí field, nhưng compiler/runtime nhận kiểu theo `types.Identical` hoặc tên symbol.** Lớp lỗi này xuất hiện 3 lần với triệu chứng khác nhau: bảng `$fields` reflect (review R7), cache kiểu `typs` (SQ4), chuyển đổi union ↔ struct cùng underlying (SQ1, `S(u)`). Khi một tính năng gắn ngữ nghĩa vào kiểu bằng khoá phụ (vị trí, directive), review phải grep mọi cache/khoá theo identity và mọi tên symbol ngay từ vòng đầu. Prompt review R18 có trục này, không còn bị báo.
+2. **Mỗi đường cài cùng một quy tắc phải sửa đồng thời.** NaN: compiler `==` đúng nhưng runtime `typeHasCheapMismatch` sai (SQ1). ABI: compiler và libffi dùng chung `UnionFloatUnits` nên sửa một chỗ là đủ — nên làm vậy từ đầu.
+3. **Mức độ của review local:** các mục review nêu nhiều lần mà platform không báo (`(*S)(&u)`, `reflect.Value.Equal`, `ConvertibleTo`) vẫn không bị báo đến khi PASS. Đây là skill-only bền vững, nên để ở MEDIUM/LOW, không chặn vòng.
+4. **Review song song với push tiết kiệm một vòng chờ.** Review R18 xong trước khi platform trả kết quả và verdict khớp.
+5. **Phiên khác có thể sửa platform giữa chừng.** Luôn `git pull` và `shipd problems pull` so với bản local trước khi sửa và trước khi push; chỉ push file đã đổi (`--solution-patch-file`) để không đụng description (CRLF) hay test.
+
+### [R19] platform Test Quality (TQ8) — test v7 + solution sq4 (platform v0) — 2026-12-11
+- Result: FAIL (1 blocking)
+- Inputs: trước khi chạy: `git fetch` không có commit mới; pull `work/pull-pre-tq8/` giống `work/pull-sq4/` cả 5 file. Test Quality stale do solution đổi (sq4) nên chạy lại: `shipd checks run-check --check=verifyFairness` (job `nx7ec2k7dw8tz82nb7yrw7ssc98kx9eh`). JSON `checks/tq8-2026-12-11.json`.
+- Findings:
+  - [HIGH] test (thiếu phủ, equality runtime) — nguyên văn: "No test uses a union inside a struct that also has a string, float or interface field as a map key or in an interface comparison, so run-time struct equality that compares the union member field by field (NaN bits never equal) goes unnoticed." / "An implementation whose runtime struct equality compares the members of a union one by one passes every test, yet `map[struct{S string; V Value}]int` misses a key looked up with an identical copy whose V.D holds NaN bits, and `any(k) == any(copy)` is false, while `k == copy` is true."; Why: "The tests only use Item (int32 plus a union) as a struct key; it is plain memory and is compared with a single memory comparison. A struct that also holds a string, float or interface is compared by the runtime's generic field-by-field struct equality, and no test reaches that path."; Suggested: "Add a test with `type K struct{ S string; V Value }` whose V.D is math.Float64frombits(0x7ff8_0000_0000_0123), checking that `m[copy]` finds the entry stored under k and that `any(k) == any(copy)` is true." — evidence: verifyFairness.output.authorReport.blocking[0]. Ghi chú: đúng ô "NaN trong struct chứa union, so qua runtime" mà review local đã nêu HIGH 3 lần ở TQ1–TQ7 và bài học 3 đã hạ xuống — bài học 3 sai ở ô này.
+  - [LOW] clutter — "The expected value of each row is picked by slicing its label: `if s.name[:6] == \"sizeof\" { want = 8 }` ..." — `test/cunion_4f7a/cabi/cabi_b81c2e_test.go:308` — fix: cột `want` riêng — evidence: notBlocking[0].
+  - [LOW] clutter — "One row of the offsets table is special-cased by its label: `if o.name == \"Nested.S.B\" { want = 4 }`" — `test/cunion_4f7a/layout_b81c2e_test.go:127` — fix: cột `want` — evidence: notBlocking[1].
+- Phần test và solution phải sửa theo: test (phủ cả lớp: struct chứa union + field không phải regular memory — string, float, interface, complex, mảng của chúng, lồng nhiều tầng — qua map key, `any ==`, `map[any]`, `switch`; NaN và -0/+0) + 2 clutter. Solution không đổi.
+- Counts: HIGH 1, MEDIUM 0, LOW 2
+- Next: R20 sửa test → mutant (runtime so từng field) → verify local → review local song song push → verifySolution + verifyFairness.
+- Reference result:
+- Agreement:
+
+### [R20] sửa test theo Test Quality (TQ8) — test v8 + solution sq4 — 2026-12-11
+- Result: PASS
+- Inputs: findings R19. Worktree `work/sol` = test v7 + sq4 (từ R18). Image a89e24eee0c9 (id `12666a5532e4`), container `cunion-dev`.
+- Sửa (`test.patch` v8 sha256 `87e8c442…5850a`, 31 test; `solution.patch` không đổi `1049bf81…`):
+  1. Mới `test/cunion_4f7a/equal_runtime_b81c2e_test.go` — `TestStructsHoldingUnionsCompareUnionsAsBytes`: phủ cả lớp (bài học 1), không chỉ ô platform nêu: struct chứa union cạnh field không phải regular memory — `strKey{S string; V Value}`, `floatKey{F float64; V Value}`, `ifaceKey{X any; V Value}`, `complexKey{V SSE8; C complex64}`, `arrayKey{S string; A [2]Value}`, `deepKey` (2 tầng: struct ẩn danh {float32; Item}). Helper generic `checkKeyEquality[K comparable]` kiểm: `==` (sanity), `any(k)==any(same)` true / `any(k)==any(diff)` false, `map[K]` (lookup, ghi đè không thêm entry, diff không thấy, delete bằng same), `map[any]` với K và `[1]K`, type switch. Giá trị: NaN payload `0x7ff8_0000_0000_0123` và bản sao, cùng byte ghi qua member khác (`valuePair`), byte khác (`c`), 0 vs -0 (phải khác), SSE8 NaN float32.
+  2. Clutter: cột `want` riêng trong bảng `sizes` (`cabi_b81c2e_test.go` TestQualifiedAndPointerEmbeddedMembers) và bảng `offsets` (`layout_b81c2e_test.go` TestUnionMembersAtOffsetZero, dòng `Nested.S.B` = 4 kèm comment) thay vì suy từ nhãn.
+- Run (container, llgo build từ sq4): `llgo test -run "TestStructsHoldingUnions|TestUnionMembersAtOffsetZero|TestEquality|TestUnionMapKeys"` ok; cabi `TestQualifiedAndPointerEmbeddedMembers` ok.
+- Mutant (đúng mô tả của platform: "runtime struct equality compares the members of a union one by one"): bỏ nhánh `TFlagRegularMemory` trong `typeHasCheapMismatch` (`runtime/internal/runtime/alg.go`), cache llgo mới → `TestStructsHoldingUnionsCompareUnionsAsBytes` FAIL ở cả 6 kiểu key trên mọi đường (any==, map lookup/ghi đè/delete, map[any], switch); `TestEqualityComparesBytes`, `TestUnionMapKeys` vẫn PASS (xác nhận đúng lỗ hổng platform nêu). Đã khôi phục `/src` bằng `sync.sh` (kiểm `return !memequal` còn đó).
+- Findings: không có.
+- Counts: HIGH 0, MEDIUM 0, LOW 0
+- Next: verify local (`work/verify-tq9.log`) song song review local Test Quality (`work/probes/review-tq9/`); push test v8 khi verify qua phần hợp đồng; chạy verifySolution + verifyFairness.
+- Reference result:
+- Agreement:
+
+### [R20] review Test Quality local (chỉ review, có chạy mutant) — test v8 — 2026-12-11
+- Result: FAIL (1 ứng viên blocking, chưa sửa — review chỉ ghi lại)
+- Inputs: `description.md`, `test.patch` v8 (31 test); đọc solution chỉ để thiết kế mutant (`ssa/abi/type.go` IsRegularMemory, `ssa/abitype.go` equal/hasher/scalar-struct, `ssa/expr.go` StructBinOp/ArrayBinOp, `runtime/internal/runtime/alg.go`). Reviewer: subagent độc lập (general-purpose, Opus), chạy song song verify local; lần đầu prompt review Test Quality được phép chạy mutant (bản sao `/src-rev` trong `cunion-dev`, đã xoá sau đó; `/src`, `/tmp/bin` không đụng) và được yêu cầu xét chất lượng code test (bài học: các vòng trước bỏ sót mọi clutter). Prompt có các trục: ngữ cảnh thứ hai cùng quy tắc, căn lề/cỡ, nhận diện union/member, không hạ hạng ô vì platform từng bỏ qua (ô NaN runtime bị hạ sai ở TQ1–TQ7). ~75 phút (tự báo). Báo cáo + diff mutant + output + probe: `work/probes/review-tq9/`.
+- Không kiểm: không chạy test.sh đầy đủ, không build trên platform.
+- Mutant đã chạy:
+  - M2 (bỏ hunk `typeHasCheapMismatch` của solution = lỗi TQ8): chỉ test mới bắt, mọi ca FAIL, không test nào khác FAIL — khớp R20.
+  - M1/M1b (mọi struct chứa union so như byte thô; M1b giữ field-wise cho struct có padding): bị bắt nhưng do tình cờ (padding của Item ở `TestUnionMapKeys` và ca deepKey), không phải do kiểm field ngoài union.
+  - M1c (struct không padding có field trực tiếp là union hoặc mảng union → so và băm ở runtime như byte thô, kể cả field float/string/interface/complex; `==` compiled vẫn theo field): SỐNG — `./test/cunion_4f7a`, `./cabi`, `./reflcall` đều PASS. Probe `probe_m1c_test.go` PASS trên solution, FAIL trên M1c: `any(floatKey{NaN,u}) == any(floatKey{NaN,u})` true (phải false); lưu key đó 2 lần ra 1 entry (phải 2); `floatKey{+0,u}` vs `{-0,u}` khác nhau và map tra trượt (phải bằng). Phần string không lộ vì `strings.Repeat("k",1)` trả lại chính đối số (cùng backing).
+  - Solution: 3 lần chạy test equality đều PASS (test mới không flaky).
+- Findings:
+  - [HIGH] test (thiếu phủ, chiều ngược của equality runtime) — `equal_runtime_b81c2e_test.go:101-120`: `diff` luôn chỉ khác `k` bên trong union, field ngoài luôn cùng bit (`"k"`, `1.5`, `"x"`, `2i`, `0.5`), nên không gì kiểm field ngoài union vẫn theo equality của Go ở runtime; ô chưa phủ: (map[K], `any ==`, map[any], `[1]K` trong map[any], interface không rỗng) × (float NaN và ±0, complex NaN và ±0, string cùng nội dung khác backing, interface chứa giá trị bằng nhau ở box khác) — evidence: mutant M1c sống, `review-tq9/probe_m1c_test.go` — reviewer xếp thấp hơn TQ8 một chút vì prompt chỉ ngầm nói chiều này qua ngữ nghĩa Go; giữ HIGH theo bài học (không hạ hạng ô có mutant cụ thể) — fix đề xuất (~10 dòng): `floatKey{NaN,u}` khác chính nó qua `any` và lưu 2 lần ra 2 entry; `floatKey{+0,u}` == `floatKey{-0,u}`; `strKey{"k",u}` == `strKey{string([]byte{'k'}),u}`; `ifaceKey{any(OpaqueF64(0)),u}` == `ifaceKey{any(-0.0),u}`; `complexKey{u, complex(-0,0)}` == `complexKey{u, 0}`; cùng các kiểm với `[2]floatKey` trong map[any].
+  - [LOW] clutter — `:44`, `:83-87`: comment nói "type switch" nhưng là switch biểu thức trên interface, lặp lại kiểm `any ==` ở `:51` — bỏ hoặc switch trên K.
+  - [LOW] clutter — `:44` nói "in an array" nhưng `[1]K` chỉ dùng làm key map[any], không so mảng trực tiếp.
+  - [LOW] clutter — `:103` ca "strKey zeros": `k` và `same` cùng biểu thức, chỉ `diff` có thông tin.
+  - [LOW] clutter — `:99`, `:108`, `:110`: dùng OpaqueF64/OpaqueF32 không nhất quán (`negZero`, `s3.F[1] = 2`).
+  - [LOW] clutter — mọi lỗi dưới llgo báo ở `:91` (dòng `defer FailOnPanic`) thay vì nơi gọi; nhãn `name` là duy nhất nên đủ.
+  - [LOW] clutter — test nên nói rõ field ngoài cố ý giống nhau, hoặc thêm các ca ngược ở trên.
+  - [LOW] clutter — `cabi_b81c2e_test.go:339-340` kiểm `r.Y` nhưng thông báo lỗi không in Y.
+  - [LOW] clutter — `layout_b81c2e_test.go:140` lấy giá trị kỳ vọng từ chính `Sizeof(arr[0])` (ổn vì cỡ Odd đã so với clang ở chỗ khác).
+- Đánh giá test mới: đúng, công bằng, ổn định; bắt M2, không có mutant sống ở phía byte của union. 2 sửa clutter tốt (`cabi_b81c2e_test.go:298-310`, `layout_b81c2e_test.go:112-130`).
+- Phần test và solution phải sửa theo: chưa sửa (review chỉ ghi lại). Nếu TQ9 báo M1c hoặc clutter trên thì sửa theo fix đề xuất.
+- Counts: HIGH 1, MEDIUM 0, LOW 8
+- Next: push test v8 khi verify local qua phần hợp đồng; verifySolution + verifyFairness; đối chiếu TQ9 với entry này.
+- Reference result: TQ9 (job `nx78qmwcdm4td1eegc6kmef33s8kxtba`, 2026-12-11): PASS, "Found 0 blocking fairness issues and 0 non-blocking."
+- Agreement: verdict lệch: review dự đoán 1 blocking (M1c, field ngoài union so như byte ở runtime), platform PASS → [HIGH] M1c là skill-only (báo quá mức; mutant M1c có thật và sống nhưng platform không coi là blocking — chiều ngược chỉ được prompt nói ngầm, đúng như reviewer tự nhận). 8 [LOW] clutter đều skill-only (platform không báo non-blocking nào, kể cả 2 chỗ clutter đã sửa ở R20 → sửa đúng). 0 reference-only. Bài học: mutant sống chỉ là blocking khi nó vi phạm điều prompt nói thẳng; chiều "field ngoài union vẫn theo Go" (ngầm định) để MEDIUM.
+
+### [R20] verify local — test v8 + solution sq4 — 2026-12-11
+- Result: PASS (phần hợp đồng; flakiness còn chạy khi push)
+- Inputs: image a89e24eee0c9 (id `12666a5532e4`); test v8 `87e8c442…`, solution sq4 `1049bf81…`.
+- Run: `verify.sh llgo-c-union --repeat 2` → `work/verify-tq9.log`, `checks/verify-2026-12-11-0953/`.
+- Kết quả: base không solution 2792/0 fail; new không solution 0/31 pass; base có solution 0 fail, 0 skip mới; new có solution 31/31; tách rời; junit không trùng tên.
+- Findings: không có.
+- Counts: HIGH 0, MEDIUM 0, LOW 0
+- Next: push.
+- Reference result:
+- Agreement:
+
+### [R20] platform push test v8 + chạy verifySolution, verifyFairness — 2026-12-11
+- Result: PARTIAL (check đang chạy)
+- Run: pull trước push `work/pull-pre-tq9/` giống `work/pull-sq4/` cả 5 file. Chỉ push test: `shipd problems push … --test-patch-file test.patch` (`work/push-tq9.json`, version `kd721t0634sm47mm4mc6kygphs8kr277`). Pull `work/pull-tq9/`: test.patch giống local; task.json, description.md, Dockerfile, solution.patch không đổi.
+- Check: verifySolution job `nx7ekmaa3yc1xb7y7b4ypymqb58kwsvm`; verifyFairness xếp hàng sau; chờ `work/wait-tq9.log`.
+- Findings: không có.
+- Counts: HIGH 0, MEDIUM 0, LOW 0
+- Next: đọc TQ9, đối chiếu với review local R20.
+- Reference result:
+- Agreement:
+
+### [R20] verify local, phần flakiness (bổ sung) — test v8 + solution sq4 — 2026-12-11
+- Result: PASS
+- Inputs/Run: như entry verify R20 (`work/verify-tq9.log`, image a89e24eee0c9), xong sau khi push.
+- Kết quả: tests/base: 0 flaky of 2792 tests; tests/new: 0 flaky of 31 tests; solution/base: 0 flaky of 2792 tests; solution/new: 0 flaky of 31 tests
+- Findings: không có.
+- Counts: HIGH 0, MEDIUM 0, LOW 0
+- Next: chờ TQ9.
+- Reference result:
+- Agreement:
+
+### [R20] platform Verify Solution + Test Quality (TQ9) — test v8 + solution sq4 (platform v0) — 2026-12-11
+- Result: PASS — vòng Test Quality kết thúc
+- Inputs: testPatch v8 (`87e8c442…`, pull `work/pull-tq9/` khớp), solution sq4, description d2. JSON `checks/tq9-2026-12-11.json`. Lệnh chờ `shipd checks wait` (`work/wait-tq9.log`) bị Claude Code dừng vì máy thiếu bộ nhớ (không phải lỗi lệnh); đọc kết quả bằng một lần `shipd checks view`.
+- Kết quả:
+  - Verify Solution PASS (job `nx7ekmaa3yc1xb7y7b4ypymqb58kwsvm`): "Solution satisfies the verify_solution contract. p2p: 2792 tests, f2p: 31 tests. Harbor oracle passed."
+  - Test Quality PASS (job `nx78qmwcdm4td1eegc6kmef33s8kxtba`): "Found 0 blocking fairness issues and 0 non-blocking."
+- Findings: không có.
+- Counts: HIGH 0, MEDIUM 0, LOW 0
+- Trạng thái khác (cùng lần view): Verify Tests PASS, Task Prompt Quality PASS, Solution Quality PASS (không stale); Verify Flakiness đang chạy (không do phiên này bấm); Reward Hacking PASS nhưng stale; Prechecks 5/5 pass; Scope Gate "stale — re-run required"; Quality Checks "6/7 passing, some stale".
+- Next: dừng theo yêu cầu (lặp đến khi Test Quality không còn lỗi). Trước stage 7: chờ Verify Flakiness, chạy lại Reward Hacking và Scope Gate khi người dùng đồng ý.
+- Reference result:
+- Agreement:
+
+## Mẫu lỗi lặp lại (Test Quality, TQ8–TQ9)
+
+1. **Ô bị hạ hạng vẫn có thể bị chặn.** "NaN trong struct chứa union, so qua runtime" bị review nêu 3 lần, bị hạ (bài học 3 của TQ1–TQ7), rồi TQ8 chặn đúng ô đó khi solution đổi. Không hạ hạng một ô có mutant cụ thể vi phạm điều prompt nói thẳng (ở đây: "== và map key so bằng byte").
+2. **Phủ cả lớp một lần là đủ.** R20 phủ 6 dạng struct × 5 đường (any==, map, map[any], [1]K, switch) và PASS ngay vòng sau, kể cả non-blocking.
+3. **Mutant sống chưa chắc là blocking.** M1c (field ngoài union so như byte) sống nhưng platform PASS: chiều này prompt chỉ nói ngầm qua ngữ nghĩa Go. Xếp MEDIUM.
+4. **Review được chạy mutant hiệu quả hơn review chỉ đọc**: lần đầu phân biệt được mutant bị bắt "tình cờ" (do padding) với mutant bị bắt thật.
+5. **Chỉ push đúng file đổi** (`--test-patch-file`) và pull so sánh trước/sau: không làm stale description hay solution.
+
+### [R21] platform agent runs — đọc trajectory 3 run Orion đã xong — test v8 + solution sq4 (platform v0) — 2026-12-11
+- Result: PARTIAL (3/5 run xong, cả 3 Orion fail; Orion `rd7fgeprmmb1xg4dv02gezkt6d8kxqx6` và Vega `rd7b2v2wbvatn92dak4br3a7818kwmzt` còn chạy). Run do người dùng khởi chạy, không phải phiên này.
+- Inputs: `shipd runs list` / `shipd runs download` → `runs/<run>/<run>/` (eval-result.json, trajectory.json, solution-patch.patch, workspace-diff.patch, test-log.txt, junit-*.xml). Trajectory dump ra text bằng `runs/dump.py` → `runs/<run>/trajectory.txt` (mọi tool call + output 4000 ký tự). Cả 3 run có 31 test mới → chạy trên test v8.
+- Sequence length (định nghĩa của platform: mỗi đoạn giữa hai lần compact lấy request lớn nhất input+output, rồi cộng; từ `final_metrics.extra.per_request_usage[].window`):
+  | Run | Model | Verdict | Baseline | New | Seq length | Compact | Thư mục |
+  |---|---|---|---|---|---|---|---|
+  | rd7ewg4enqzdn7fh5wpnhj1j2x8kwd4a | Orion | FAIL_REGRESSION | 531/2792 (2261 thiếu: package ssa test không biên dịch) | 28/31 | 392.970 (243.733 + 149.237) | 1 | `runs/rd7ewg4…` |
+  | rd7472xse6qgc3qkd3y8yvwd6h8kwwft | Orion | FAIL_REGRESSION | thiếu (cùng lỗi biên dịch) | 28/31 | 398.894 (245.044 + 153.850) | 1 | `runs/rd7472x…` |
+  | rd7ebag78ndast5q6snat20fyd8kwxz9 | Orion | FAIL_MISSED_REQUIREMENT | 2792/2792 | 28/31 | 426.281 (244.417 + 181.864) | 1 | `runs/rd7ebag…` |
+  Tỉ lệ giải Orion hiện tại 0/3; mọi run Orion ≥ 256K.
+- Lỗi chung 1 — 3 test reflect.Call (cả 3 run, cùng giá trị sai): `TestReflectCallWithUnions`, `TestReflectCallWithStructAndUnionMembers`, `TestReflectCallWithSmallAndOddUnions` (`test-log.txt`: "scaleSSE8 through reflect = [0 -0], want [6 -8]", "nestedSum(...) through reflect = 16, want 997", ...). Nguyên nhân kỹ thuật: không run nào sửa `runtime/internal/lib/reflect/call_bridge_ffi.go` — `toFFIStructType` vẫn mô tả union như struct các field nối tiếp nên libffi truyền/nhận sai (eval run 3: "call_bridge_ffi.go:97 remains unchanged"). Vì sao cả 3 giống nhau (đọc trajectory):
+  - `description.md` hiện tại (d2, bản người dùng viết ở R6 để qua TPQ) không có chữ "reflect"; yêu cầu về lời gọi duy nhất được nêu là "calls to C functions declared with //go:linkname". Các bản v2–v5 từng ghi rõ "Reflection (Field, Set, Interface, Call)" nhưng bị bỏ khi rút gọn. reflect.Call chỉ còn được ngầm định qua câu "its value should not change regardless of where that data type is used".
+  - Cả 3 agent kiểm "đúng như clang" bằng lời gọi `//go:linkname` thật (đều pass), có làm reflect cho Field/offset/equality (các test reflect khác pass), nhưng không gọi `reflect.ValueOf(f).Call` với union lần nào (grep trajectory: run 1 không nhắc `call_bridge_ffi` lần nào; run 2 chỉ thấy tên file trong một lệnh liệt kê).
+  - Run 3 đọc `call_bridge_ffi.go` (call 77) rồi chủ động gạt ra: handoff ghi "`reflect.Call` via libffi generally assumes sequential struct fields; direct `//go:linkname` calls (the user's explicit requirement) use the implemented CABI path." → agent hiểu prompt chỉ đòi lời gọi C, không đòi reflect.Call.
+  - Lời kết của cả 3 đều khẳng định đã xong và "verified against Clang"; không run nào nhắc reflect.Call là thiếu.
+- Lỗi chung 2 — regression ở run 1 và run 2 (giống hệt nhau): cả hai thêm helper `unionRootOffsets` là method của `Program` (`ssa/union.go`), gọi `stackRootOffsets` trên từng member để gộp GC root; vì `stackRootOffsets` là method của `Function` nhưng chỉ dùng `p.Prog`, cả hai chuyển receiver sang `Program` (`ssa/gcroot_stack.go`) và sửa luôn test có sẵn `ssa/gcroot_stack_test.go:46` (`fn.stackRootOffsets` → `fn.Prog.stackRootOffsets` / `p.stackRootOffsets`). Khi chấm, test có sẵn được khôi phục bản gốc → package `ssa` test không biên dịch → 2261 test baseline mất. Run 2 thấy chính lỗi biên dịch này (call 43: "fn.stackRootOffsets undefined (type Function has no field or method stackRootOffsets)") và sửa ở test (call 46). Agent không được báo test có sẵn sẽ bị khôi phục; system prompt của harness còn lấy "update the related tests" làm ví dụ hành vi bình thường. Run 1 ghi "Full `go test ./ssa/...` passed" — chạy trên bản test đã sửa nên không phát hiện. Run 3 giữ receiver `Function`, chèn nhánh union vào trong → không regression.
+- Findings:
+  - [MEDIUM] fairness (rủi ro Trial QA "unfair fail") — 3/31 test đòi reflect.Call với union, nhưng description d2 không nhắc reflection; chỉ ngầm định qua "regardless of where that data type is used"; 3/3 Orion fail đúng 3 test này, một run nêu rõ lý do là prompt chỉ đòi `//go:linkname` — evidence: `runs/rd7ebag…/trajectory.txt` (handoff bước 4), `description.md` (grep "reflect" rỗng), eval-result 3 run (eval vẫn ghi `agent_blame_unfair: false`, `description_clear: true`) — fix có thể: thêm nửa câu nhắc reflection (vd. "including calls made through reflection") vào description (làm stale mọi check, phải qua lại TPQ), hoặc giữ nguyên và để Trial QA quyết. Người dùng quyết.
+  - [MEDIUM] độ khó/độ ổn định verdict — 2/3 run fail vì regression do quy tắc khôi phục test (không phải do union); nếu Trial QA coi regression này là lỗi của agent thì không sao, nhưng nó che phần reflect.Call — evidence: eval-result run 1, 2 (`primary_category: regression` / `coding`).
+  - [LOW] môi trường — cả 3 run gặp WASI SDK tải bị chặn (403) khi chạy `go test ./internal/cabi`, `./cl` đầy đủ; eval: "blocker_detected: true ... agent_blame_unfair: false", không gây fail chấm điểm — evidence: `environment_assessment` trong eval-result.
+- Counts: HIGH 0, MEDIUM 2, LOW 1
+- Next: chờ 2 run còn lại; người dùng quyết có sửa description (reflection) hay không trước khi chạy thêm run/Trial QA.
+- Reference result:
+- Agreement:
+
+### [R21] platform agent run Orion #4 + đánh giá lại — test v8 + solution sq4 (platform v0) — 2026-12-11
+- Result: PARTIAL (Orion 4/4 xong, 0 giải; Vega `rd7b2v2wbvatn92dak4br3a7818kwmzt` còn chạy)
+- Run `rd7fgeprmmb1xg4dv02gezkt6d8kxqx6` (Orion): FAIL_REGRESSION; baseline 531/2792 (cùng lỗi `stackRootOffsets` chuyển sang `Program` + sửa `ssa/gcroot_stack_test.go`, như run 1, 2); new 30/31; seq length 467.453 (245.618 + 221.835, 1 compact); thư mục `runs/rd7fgeprm…`.
+- Khác 3 run trước: agent tự sửa `runtime/internal/lib/reflect/call_bridge_ffi.go` (đọc file ở call 126) và tự viết test gọi hàm C qua `reflect.ValueOf(unionMixedC).Call(...)` (`solution-patch.patch` dòng 2704) → reflect.Call với union phát hiện được từ description hiện tại. Chỉ fail `TestReflectCallWithSmallAndOddUnions` (`kTwelveSum ... = 3, want 5.75`; `kTwelveMake ... T.F: [0 1.1e-44 0]`): `toFFIUnionType` của agent phân lớp theo eightbyte của union đứng riêng rồi áp cho mọi unit, sai khi union căn 4 nằm ở offset 4 trong `KTwelve` — đúng lỗi SQ1 blocking[1] của chính reference solution (đã sửa ở R7 bằng phân lớp theo unit). eval: "description_clear: true", "integration with existing reflection facilities reasonably foreseeable; the failing embedded-union case is not an arbitrary implementation convention".
+- Đánh giá lại finding R21 trước: [MEDIUM] fairness reflect.Call → hạ xuống LOW: 1/4 Orion tự làm reflect.Call, eval của platform coi là "reasonably foreseeable"; 3/4 bỏ qua là lựa chọn của agent (run 3 nêu rõ). Regression `stackRootOffsets` 3/4 run: lỗi của agent (giữ method `Function` chuyển tiếp là đủ, như run 3), eval ghi rõ "agent-induced regression, not ... a verifier defect".
+- Tình hình theo Submission criteria (chỉ run unhinted, version hiện tại): Orion 4 run xong, giải 0/4 (≤25% đạt); run Orion ngắn nhất 392.970 ≥ 256K (đạt); Vega 0/4 run xong (cần ≥4); "Orion hoặc Vega giải ít nhất 1 run": chưa đạt → phụ thuộc hoàn toàn vào Vega.
+- Findings:
+  - [LOW] fairness (đã hạ từ MEDIUM) — reflect.Call chỉ ngầm định trong description, nhưng 1/4 Orion tự phát hiện — evidence: run 4 `solution-patch.patch:2704`, eval problem_assessment.
+- Counts: HIGH 0, MEDIUM 0, LOW 1
+- Next: chờ Vega #1; chạy lại Reward Hacking và Scope Gate (stale) trước khi chạy thêm; thêm 3 Vega (60 token) để đủ 4 run Vega. Nếu cả 4 Vega đều không giải → cân nhắc thêm cụm về reflection vào description (làm stale mọi check và mọi run).
+- Reference result:
+- Agreement:
+
+### [R21] platform agent runs: Vega #1 + đợt Orion thứ 2 (#5–#8) + tổng hợp 9 run — test v8 + solution sq4 (platform v0) — 2026-12-11
+- Result: FAIL theo Submission criteria (chưa run nào giải; cần Orion hoặc Vega giải ≥ 1). Run do người dùng khởi chạy.
+- Inputs: `shipd runs download` → `runs/<run>/`; dump `runs/<run>/trajectory.txt`; tóm tắt bằng `runs/summ.py`. Vega dùng harness khác (trajectory 191 bước, có sẵn `final_metrics.extra.sequence_length`, quy tắc "window_peaks_2026_11b").
+- Bảng 5 run mới:
+  | Run | Model | Verdict | Baseline | New | Test fail | Seq length (compact) | stackRootOffsets | Sửa call_bridge_ffi |
+  |---|---|---|---|---|---|---|---|---|
+  | rd7b2v2wbvatn92dak4br3a7818kwmzt | Vega | FAIL_MISSED_REQUIREMENT | 2792/2792 | 26/31 | 3 reflcall + TestCCallsWithSmallAndOddUnions + TestStructsHoldingUnionsCompareUnionsAsBytes | 364.262 (0) | giữ | không |
+  | rd71vc78mpn2t3wrpq7t3gv7mh8kwtsr | Orion | FAIL_MISSED_REQUIREMENT | 2792/2792 | 28/31 | 3 reflcall | 428.776 (1) | giữ | không |
+  | rd73tw0h18ttbapkjwpjvhzat18kwc9j | Orion | FAIL_REGRESSION | 531/2792 | 27/31 | 3 reflcall + TestStructsHoldingUnionsCompareUnionsAsBytes | 459.127 (1) | → Program, sửa 3 file test có sẵn | không |
+  | rd7dw1ykjfwwjcx0vqr0ja908s8kxse8 | Orion | FAIL_REGRESSION | 531/2792 | 28/31 | 3 reflcall | 427.563 (1) | → Program, sửa `gcroot_stack_test.go` | không (đã đọc file) |
+  | rd7eqs9ms1bg4pvw40xta4gwad8kw79h | Orion | FAIL_MISSED_REQUIREMENT | 2792/2792 | 28/31 | 3 reflcall | 404.105 (1) | giữ | không |
+- Vega #1 (đọc trajectory + patch): không sửa file nào trong `runtime/` (patch chỉ `cl/`, `ssa/`, `doc/`, test riêng) → reflect.Call và equality runtime (`typeHasCheapMismatch`) không được làm; C ABI dùng "chunk" LLVM chọn theo target để cabi có sẵn phân lớp, sai khi union căn 4 ở offset 4 (`cabi_b81c2e_test.go:286`: "abi_ktwelve_sum(KTwelve{K: 3, T.F: [_ 0.5 2.25]}) = 3, want 5.75") — cùng lỗi SQ1 blocking[1] của reference và Orion #4 (phía reflect). Có viết chương trình thử dùng `reflect` (`cl/_testgo/union/in.go`) nhưng không gọi `.Call`. Lời kết khẳng định "C calls ... printed exactly what the equivalent clang program prints" và liệt kê reflection chỉ ở mức layout.
+- Tổng hợp 9 run (8 Orion, 1 Vega), 0 giải:
+  - reflect.Call với union (3 test reflcall): fail ở 9/9 run (8 run fail cả 3; Orion #4 fail 1 ca KTwelve). Chỉ 1/9 sửa `call_bridge_ffi.go`; 2/9 đọc file rồi bỏ qua.
+  - Regression `stackRootOffsets` (chuyển sang `Program` + sửa test có sẵn, bị khôi phục khi chấm): 5/8 Orion, 0/1 Vega.
+  - Equality runtime NaN trong struct chứa union (test thêm ở TQ8): 2/9 (Orion #6, Vega #1).
+  - Union căn 4 ở offset không chia hết 8 (KTwelve): 2/9 (Vega #1 qua C ABI, Orion #4 qua reflect.Call).
+  - Seq length Orion: 392.970–467.453 (≥ 256K tất cả); Vega 364.262.
+- Phân tích "nếu bỏ test reflect.Call": 3/8 Orion (rd7ebag, rd71vc, rd7eqs) không regression và chỉ fail 3 test reflcall → sẽ giải → Orion 3/8 = 37,5% > 25% (vượt tiêu chí). Vậy reflect.Call là thứ phân loại độ khó chính, không nên bỏ.
+- Tiêu chí hiện tại: Orion 8 run, 0 giải (≤25% đạt; run ngắn nhất 392.970 ≥ 256K đạt); Vega 1/4 run (thiếu 3); "≥ 1 run giải": chưa đạt.
+- Findings:
+  - [HIGH] độ giải được — 0/9 run giải; Vega #1 (26/31) còn xa hơn Orion tốt nhất (30/31); nếu 3 Vega còn lại cũng không giải thì task không đạt tiêu chí "Orion hoặc Vega giải ít nhất 1 run" — evidence: bảng trên, `runs/*/eval-result.json`.
+  - [MEDIUM] description — reflect.Call (9/9 fail) và lời gọi C với union ở offset lẻ chỉ được ngầm định; nêu rõ reflection sẽ tăng khả năng giải của Vega nhưng cũng của Orion (3/8 Orion chỉ thiếu reflect.Call) → nguy cơ Orion > 25% — evidence: phân tích trên.
+- Counts: HIGH 1, MEDIUM 1, LOW 0
+- Next: người dùng quyết: (a) chạy thêm 3 Vega (60 token) cho đủ 4 và xem có run nào giải; (b) nếu 0/4 Vega, cân nhắc thêm cụm về reflection vào description (stale mọi check + mọi run) hoặc bỏ task.
+- Reference result:
+- Agreement:
+
+### [R21] đếm lại chính xác test reflect trên 9 run (đính chính entry tổng hợp) — test v8 + solution sq4 — 2026-12-11
+- Result: PASS (đếm từ `junit-new.xml` của từng run, script inline đọc mọi `<testcase>`; không suy từ test-log)
+- Kết quả theo test (FAIL / 9 run):
+  - `cunion_4f7a.TestReflectFieldsAtOffsetZero`: 0/9; `cunion_4f7a.TestReflectReadsAndWritesSharedStorage`: 0/9 (reflect Field/Set/Interface: mọi run đều làm đúng).
+  - `reflcall.TestReflectCallWithEmbeddedQualifiedMembers`: 0/9 — pass cả ở 8 run không sửa `call_bridge_ffi.go`.
+  - `reflcall.TestReflectCallWithUnions`: 8/9; `reflcall.TestReflectCallWithStructAndUnionMembers`: 8/9 (chỉ Orion #4 `rd7fgeprm…` pass).
+  - `reflcall.TestReflectCallWithSmallAndOddUnions`: 9/9 (ở Orion #4 chỉ ca `kTwelveSum`/`kTwelveMake`, union căn 4 ở offset 4).
+- Theo run: 8/9 run không hỗ trợ union qua reflect.Call (fail 3/4 test reflcall, mọi ca có float/SSE); 1/9 (Orion #4) có hỗ trợ, chỉ sai phân lớp union ở offset 4 (fail 1/4 test, 2 assertion). Câu "reflect.Call fail ở 9/9 run" trong entry tổng hợp đúng ở mức "≥ 1 test reflcall fail" nhưng gộp hai nguyên nhân khác nhau; đính chính: thiếu reflect.Call 8/9, sai offset-4 1/9. Entry tổng hợp cũng chỉ có 1 Vega (`rd7b2v2…`); cột model "Vega" trong lần in tạm của script đếm là sai nhãn (khoá `sequence_rule` có ở cả trajectory Orion), không ảnh hưởng số đếm.
+- Findings:
+  - [LOW] test (yếu) — `TestReflectCallWithEmbeddedQualifiedMembers` (`reflcall_b81c2e_test.go:341`) chỉ dùng union lớp INTEGER (`rq{cu.IntF; D float64}`, `rp{*cu.Pt; N uintptr}`) nên pass cả khi reflect.Call mô tả union như struct field nối tiếp (8/8 run không sửa bridge vẫn pass) — test này kiểm việc nhận diện member embedded qua reflect.Call, không kiểm phân lớp union. Không chặn (Test Quality PASS); ghi để biết số test reflcall "thật sự" phân loại là 3, không phải 4.
+- Counts: HIGH 0, MEDIUM 0, LOW 1
+- Next: như entry tổng hợp.
+- Reference result:
+- Agreement:
+
+### [R22] sửa description: làm rõ reflect.Call + platform push + Task Prompt Quality — description d3 + test v8 + solution sq4 — 2026-12-11
+- Result: PASS (TPQ)
+- Inputs: yêu cầu người dùng "Sửa description để làm rõ phần này" và "Dùng bản đang có trên platform rồi thêm 1 số câu, từ để rõ hơn phần reflect"; findings R21 (reflect.Call: 8/9 run không hỗ trợ, 1/9 sai offset 4; description d2 không có chữ "reflect"). Test reflcall gọi **hàm Go** nhận/trả union qua `reflect.Value.Call` (`reflcall_b81c2e_test.go:44` `call`, `:17` `scaleSSE8`, `:331` `rqI`), nên câu chữ nói về hàm được gọi qua reflection, không chỉ hàm C. Bài học task-generator (R2–R6): TPQ chặn bản liệt kê API/gtx, cho qua bản lời thường → chỉ thêm một cụm, không viết lại.
+- Sửa: dựng từ bản platform `work/pull-tq9/description.md` (LF), thay đúng một chỗ ở đoạn 2: "…so its value should not change regardless of where that data type is used." → "…so its value should not change regardless of where that data type is used, including when a function that takes or returns a union is called through reflection." 247 từ, 0 ký tự non-ASCII. Bản push `work/description-push-d3.md`; `description.md` local sửa cùng chỗ (giữ CRLF; bằng bản push nếu bỏ CR); bản trước lưu `description.v7-d2.md`. `description_vi.md` là bản v5 cũ không khớp bản tiếng Anh người dùng tự viết → không sửa.
+- Run: pull trước push `work/pull-pre-d3/` giống `work/pull-tq9/` cả 5 file; `shipd problems push … --description-file work/description-push-d3.md` (`work/push-d3.json`); pull `work/pull-d3/`: description giống bản push từng byte, task.json/Dockerfile/test.patch/solution.patch không đổi. `shipd checks run-check --check=descriptionQuality` (job `nx7d1e8g2y78ghv9tgw0vwanrs8kw9r6`, 160 s) → PASS: "The prompt check found nothing to flag." JSON `checks/tpq-d3-2026-12-11.json`.
+- Findings:
+  - [LOW] hệ quả — đổi description làm stale mọi check đọc description (Solution Quality, Test Quality, Reward Hacking, Scope Gate, prechecks) và mọi run (8 Orion + 1 Vega) — cần chạy lại trước Trial QA/submit.
+- Ứng viên làm rõ tiếp (chưa sửa, chờ người dùng): equality của struct chứa union qua interface/map — description chỉ nói "two union values ... (both with == and as map keys)"; test `TestStructsHoldingUnionsCompareUnionsAsBytes` fail 2/9 run (Orion #6, Vega #1); 3 run Orion chỉ thiếu reflect.Call đều đã pass test này nên làm rõ không làm Orion dễ hơn. Các ngữ cảnh ngầm định khác (interface, generic, local type, embedded, literal, GC, reflect Field) 0/9 fail; C ABI union ở offset lẻ 1/9 nhưng description đã nói "a struct containing it" + clang.
+- Counts: HIGH 0, MEDIUM 0, LOW 1
+- Next: người dùng quyết có thêm cụm equality không; sau đó chạy lại các check stale và chạy lại run (Orion 4 + Vega 4).
+- Reference result:
+- Agreement:
+
+### [R23] platform Solution Quality (SQ6) — description d3 + test v8 + solution sq4 (platform v0) — 2026-12-11
+- Result: PASS (0 blocking; 2 non-blocking)
+- Inputs: trước khi chạy: không có commit mới; pull `work/pull-pre-sq6/` giống `work/pull-d3/` cả 5 file; SQ stale do description đổi (R22). `shipd checks run-check --check=solutionQuality` → job `nx75jzpkr9zr0k88yesjm7tqts8kwt32`. JSON `checks/sq6-2026-12-11.json`. Verify Solution không stale (PASS, job `nx7ekmaa…`, f2p 31). Song song: Test Quality (job `nx753kf7…`) đang chạy; review local SQ (`work/probes/review-sq6/`) và TQ (`work/probes/review-tq10/`) đang chạy.
+- Findings:
+  - [LOW] clutter — "layoutSizes is declared to return types.Sizes, but both callers (ssa/type_layout.go:89 in toLLVMStructBody and ssa/union.go:176 in unionBody) call it only for its side effect of initializing p.sizes and discard the result." Suggested: "Either drop the return value and name it for what it does (e.g. ensureLayoutSizes), or have the callers use the returned Sizes" — evidence: notBlocking[0], `ssa/type_layout.go:194`. (Review local R18 đã nêu đúng mục này — LOW clutter.)
+  - [LOW] clutter — "`st := typ.StructType()` is computed before the new `if typ.IsUnion() { return toFFIUnionType(typ) }` early return, so the union path does work it never uses." Suggested: "Move the IsUnion check to the top of toFFIStructType" — evidence: notBlocking[1], `runtime/internal/lib/reflect/call_bridge_ffi.go:98`.
+- Phần test và solution phải sửa theo: solution (2 clutter, không đổi hành vi). Đổi solution làm stale Test Quality/Reward Hacking/Flakiness → chuẩn bị và verify local ngay, push gộp sau khi có kết quả TQ10 (nếu TQ10 đòi sửa test thì push test + solution một lần).
+- Counts: HIGH 0, MEDIUM 0, LOW 2
+- Next: R24 sửa 2 clutter → verify local; chờ TQ10 rồi push.
+- Reference result:
+- Agreement:
+
+### [R23] review local solution (chỉ review, không sửa) — description d3 + solution sq4 — 2026-12-11
+- Result: PASS (không blocking do diff gây ra)
+- Inputs: `description.md` d3 (có cụm reflection), `solution.patch` sq4; không đọc test.patch. Reviewer: subagent độc lập (general-purpose, Opus), chạy song song SQ6 trên platform; prompt tập trung vào lời hứa mới (reflect.Call với union) + xem lại các mục cũ platform chưa báo dưới câu mới. Container `cunion-dev`, llgo sq4; dặn chỉ 1 build một lúc (máy thiếu bộ nhớ). ~45 phút (tự báo). Báo cáo `work/probes/review-sq6/REVIEW.md`, bảng `table.md`.
+- Phương pháp: 7 chương trình llgo + 1 chương trình C thuần dùng libffi, ~520 giá trị; `rcall` (26 kiểu × 14 cách gọi, sinh bằng `gen_rcall.py`), `rcall2` (cạn thanh ghi, variadic, mọi đường method, closure, union chứa con trỏ, FuncOf), `rcall3`/`rcall4`/`libffi_c` (khoanh vùng), `misc6`/`misc7`; so gọi trực tiếp = gọi qua reflect = clang (`ref.txt`).
+- Khớp: căn 1/2/4/8; cỡ 3/6/8; union toàn float, trộn int/float, complex, union lồng, member struct; 12, 16 byte; 24 byte (memory); union ở offset 1/2/4/8/12 trong struct; mảng union; cạn thanh ghi float (9 × union float 16 byte) và int (7 × U8m); Call/CallSlice/MakeFunc variadic; MethodByName, Method(i), Type.Method.Func, method value/expression, method interface, pointer receiver, promoted, generic; MakeFunc/FuncOf với union; closure; union con trỏ (kể cả union một con trỏ lưu thẳng trong interface); callback C nhận/trả union, gọi trực tiếp và qua reflect; reflect.Call từ 8 goroutine.
+- Không kiểm: target ngoài amd64 (nhánh non-SysV của `UnionFloatUnits`), hàm C variadic gọi qua reflect, MakeFunc truyền sang C làm callback, build -dce / c-shared; `(*S)(&u)` không probe lại (dùng kết quả sq4).
+- Findings:
+  - [MEDIUM] môi trường/libffi (không do diff) — E1: reflect.Call làm hỏng đối số 0 khi truyền ≥ 6 aggregate int+float: `r7U12(a..g U12)` (`U12{F [3]float32; I int32}`) hash arg0 nhận 5881454316887536495, muốn 11083172155454086903 (= gọi trực tiếp = clang); byte 8–15 của arg0 chứa phần float của arg5. Struct thường `P12{int32;[2]float32}`, `P16{int64;float64}` (6 đối số) hỏng y hệt; `libffi_c/t.c` tái hiện bằng C thuần với libffi 3.4.4 của image ("arg0 f=9" thay vì 1.5) → lỗi libffi có sẵn, mô tả union của solution đúng — evidence: `review-sq6/rcall4`, `review-sq6/libffi_c` — rủi ro: reviewer thử mẫu này mà không thử struct thường; fix có thể: workaround trong `callProvider` hoặc nâng libffi trong image.
+  - [LOW] clutter (từ sq4) — `unionTyps` khoá theo vị trí field đầu (`ssa/type.go:405-410`); đăng ký vị trí mọi field nhưng chỉ tra field 0 (`cl/union.go:100,103`).
+  - [LOW] clutter (từ sq4) — nhánh union của `PtrBytes` trùng (`ssa/abi/type.go:432`); `layoutSizes()` gọi bỏ kết quả (`ssa/union.go:176`, `ssa/type_layout.go:89`); hai bản thu thập leaf (compiler/reflect) trùng nhau.
+  - [LOW] comment sai (mới) — `runtime/internal/lib/reflect/ffi_abi_go.go:11-13` (build `!llgo`) nói union phân lớp theo eightbyte nhưng hằng là `false`.
+  - [LOW] ghi chú — `encoding/binary.Size` của union 8 byte trả 24 (cộng field); prompt không hứa gì về encoding/binary.
+- Các mục cũ dưới câu mới (reviewer: không mục nào thành blocking): `reflect.Value.Equal` so từng field (còn; `U8{D: NaN}` `==` true nhưng `Value.Equal` false) — câu mới nói về gọi hàm qua reflection, lời hứa equality chỉ nêu `==` và map key, cả hai đúng kể cả qua reflect (SetMapIndex, MapIndex, MapOf, key StructOf/ArrayOf, `Interface() ==`); là mục dễ bị reviewer khắt khe nêu nhất, fix vài dòng ở `reflect/value.go:491` (`case Struct`: so byte khi `IsUnion()`). `ConvertibleTo`/`Convert` union ↔ struct thường (còn; false hai chiều, Convert panic do `haveIdenticalUnderlyingType` so offset, `reflect/type.go:~1267`) — không được hứa. `(*S)(&u)` (còn theo sq4) — reinterpret con trỏ unsafe, reflection không đụng. `unionTyps` (latent).
+- Phần test và solution phải sửa theo: chưa sửa (review chỉ ghi lại).
+- Counts: HIGH 0, MEDIUM 1, LOW 4
+- Reference result: SQ6 (job `nx75jzpkr9zr0k88yesjm7tqts8kwt32`): PASS, 0 blocking, 2 non-blocking (`layoutSizes` bỏ kết quả; `toFFIStructType` tính `StructType()` trước khi kiểm union).
+- Agreement: verdict khớp (0 blocking cả hai). match 1: `layoutSizes()` bỏ kết quả (LOW clutter). reference-only 1: `st := typ.StructType()` tính trước early return union trong `toFFIStructType` (review không thấy). skill-only 4: E1 libffi (platform không báo — lỗi có sẵn, không do diff), `unionTyps`/đăng ký mọi field, `PtrBytes`/leaf trùng, comment `ffi_abi_go.go`.
+
+### [R23] review Test Quality local (chỉ review, chỉ đọc code) — description d3 + test v8 — 2026-12-11
+- Result: FAIL (2 ứng viên blocking; chưa sửa — review chỉ ghi lại)
+- Inputs: `description.md` d3, `test.patch` v8, solution (để thiết kế mutant). Reviewer: subagent độc lập (general-purpose, Opus), chạy song song TQ10 trên platform; **chỉ đọc, không build/không chạy** vì review SQ đang build trong cùng container và máy thiếu bộ nhớ → mọi mutant là suy luận, chưa chạy. Prompt có dữ kiện 9 run (TestReflectCallWithEmbeddedQualifiedMembers pass 9/9 kể cả run không sửa bridge) và bài học TQ1–TQ9. ~35 phút. Báo cáo `work/probes/review-tq10/REVIEW.md`.
+- Không kiểm: các file test không phải reflect ngoài grep; M1c không kiểm lại.
+- Fairness: không có lỗ mới — mọi giá trị kỳ vọng trong reflcall (`:57-104`, `:143-179`, `:245-314`, `:343-358`) bằng đúng kết quả gọi trực tiếp cùng hàm Go (số học, zero value + ghi chồng, hoặc tham chiếu clang `RefValueIFromD`); byte callee không ghi bằng 0 do `var x T`.
+- Phủ tốt: căn 1/2/4/8; cỡ lẻ 3 và 6; cả hai đường > 16 byte (Wide làm đối số, Big làm kết quả); union toàn float và trộn căn 8; union lồng/embedded; phần nguyên bool/con trỏ; KTwelve.
+- Findings:
+  - [HIGH] test (thiếu phủ, ứng viên) — không có union căn 4 mà eightbyte toàn float32 ở bất kỳ ngữ cảnh nào (layout, cabi, reflect): mọi union căn 4 có member nguyên ở eightbyte đầu (IntF, BoolF, Flag, Nested, Twelve), mọi union toàn float đều căn 8 (SSE8, Vec, Vec16, InnerU) (`types_b81c2e.go`, `ref.c:9-35`) — mutant R-FF (chưa chạy): `toFFIUnionType` mô tả eightbyte toàn SSE của union căn 4 bằng một `TypeFloat64` → sống qua 31 test; sai với `struct{K int32; U FF}` qua reflect (libffi căn U theo 8, struct thành 16 byte); phía compiler lưu union đó bằng `double` → align 8, test layout không bắt — fix đề xuất: `//llgo:union type FF struct{ F [2]float32; G float32 }` (hoặc `{V Pt; F float32}`) + typedef C; layout (size 8, align 4, offset 4 trong `{int32; FF}`), cabi (hàm C nhận/trả FF và `struct{int32; FF}`), reflcall; rẻ hơn: đổi `rq`/`rp` thành lớp float (`struct{ cu.Pt; F float32 }`) + gọi `struct{K int32; U rf}`.
+  - [HIGH] test (thiếu phủ, ứng viên yếu hơn) — không lời gọi reflect nào có > 1 giá trị union, không có union bị đẩy xuống stack qua reflect (`reflcall_b81c2e_test.go:23,32,129,230`; boxSum truyền 2 struct, không phải 2 union) — mutant (chưa chạy): `toFFIArg` chép đối số union vào một buffer tạm dùng lại → đối số union thứ hai đè cái đầu, sống qua mọi test; cạn thanh ghi chỉ phủ cho gọi C trực tiếp (`abiManySSE8`, `abiManyIntF`) — fix: `multi(a cu.SSE8, b cu.IntF, c cu.Twelve, d cu.SSE8)` giá trị khác nhau + bản reflect của hàm 9×SSE8 và 8×IntF.
+  - [LOW] thiếu phủ phía kết quả — Twelve không bao giờ là kết quả trực tiếp; Mixed, Nested, Outer, Wide, PtrD không là kết quả; Big không là đối số; kết quả nhiều giá trị chỉ có IntF (lớp nguyên).
+  - [LOW] ngữ cảnh reflection khác — `Value.Method(i).Call` với receiver union (thuộc "called through reflection"), closure có môi trường, `reflect.MakeFunc` (có thể ngoài phạm vi).
+  - [LOW] mảng union trong struct truyền theo giá trị — không phủ ở cabi lẫn reflect.
+  - [LOW] chất lượng test — `:317-361` TestReflectCallWithEmbeddedQualifiedMembers không kiểm phân lớp (cả hai union lớp nguyên, pass 9/9 run), check `sizeof` ở `:343` là kiểm layout.
+  - [LOW] chất lượng test — thông báo lỗi thiếu: `:81` kiểm `g.L` không in, `:93` kiểm `V.I` không in, `:59-69` thiếu mô tả input.
+  - [LOW] chất lượng test — mỗi hàm test nối 8–15 lời gọi, một crash che các ca còn lại; nên dùng `t.Run`.
+- Còn mở từ vòng trước: M1c (không liên quan thay đổi description).
+- Phần test và solution phải sửa theo: chưa sửa (review chỉ ghi lại); nếu TQ10 báo một trong các ô trên thì sửa theo fix đề xuất.
+- Counts: HIGH 2, MEDIUM 0, LOW 6
+- Next: đối chiếu với TQ10.
+- Reference result:
+- Agreement:
+
+### [R24] sửa solution theo Solution Quality (SQ6) — description d3 + test v8 + solution sq7 — 2026-12-11
+- Result: PASS
+- Inputs: findings R23 SQ6 (2 clutter). Sửa sau khi review local SQ xong (tránh review đọc lẫn bản cũ/mới).
+- Sửa (`solution.patch` sq7 sha256 `4f322030…286ae`; test.patch không đổi):
+  1. `ssa/type_layout.go`: `layoutSizes() types.Sizes` → `ensureLayoutSizes()` không trả giá trị (comment theo); 2 nơi gọi (`ssa/type_layout.go:89`, `ssa/union.go:176`) đổi tên.
+  2. `runtime/internal/lib/reflect/call_bridge_ffi.go` `toFFIStructType`: kiểm `typ.IsUnion()` trước, `st := typ.StructType()` sau.
+- Run: `gofmt -l` sạch; container: `go build ./...` OK, `go vet ./ssa` chỉ còn cảnh báo có sẵn; llgo build lại; `llgo test ./test/cunion_4f7a/reflcall` ok. Verify đầy đủ chạy nền (`work/verify-sq7.log`).
+- Findings: không có.
+- Counts: HIGH 0, MEDIUM 0, LOW 0
+- Next: chờ verify + TQ10, rồi push gộp (solution, và test nếu TQ10 đòi) → verifySolution + solutionQuality + verifyFairness.
+- Reference result:
+- Agreement:
+
+### [R25] platform agent runs trên description d3 — 2/4 Orion xong — d3 + test v8 + solution sq4 (platform v0) — 2026-12-11
+- Result: PARTIAL (2 Orion xong, 2 còn chạy: `rd7561va76r0vetc27e4vba24h8kxbg6`, `rd7212gzndzwrfgf5rynys65z98kx69h`). Đợt 4 Orion do người dùng khởi chạy lúc 09:22Z, sau R22 (description d3). 9 run cũ hiện "stale" trong `runs list`. Các sửa cục bộ sq7/test chưa push → run chạy trên d3 + test v8 + sq4.
+- Inputs: `shipd runs download` → `runs/<run>/`; `runs/dump.py`, `runs/summ.py`; prompt trong trajectory (bước 3) có cụm "reflection" ở cả 2 run.
+  | Run | Model | Verdict | Baseline | New | Seq length (compact) | Sửa call_bridge_ffi | Regression |
+  |---|---|---|---|---|---|---|---|
+  | rd779wrtz1vm35z75sg6f5mg858kxarm | Orion | FAIL_REGRESSION | 531/2792 (2261 thiếu) | **31/31** | 418.209 (1) | có | `func (p Function) stackRootOffsets` → `func (p Program) stackRootOffsets`, sửa `ssa/gcroot_stack_test.go:46` |
+  | rd75wfaywbewqy8pywss4ptzp18kwp26 | Orion | FAIL_REGRESSION | 531/2792 (2261 thiếu) | **31/31** | 449.556 (1) | có | đổi tên thành `func (p Program) gcRootOffsets`, sửa `ssa/gcroot_stack_test.go:46` |
+- Agent làm thế nào (trajectory):
+  - Đọc được lời hứa mới: handoff run 1 tóm task là "by-value semantics including reflection and C calls"; run 2 ghi "unchanged bytes across Go uses (including reflection)", "task explicitly emphasizes reflect ca[lls]". Cả hai sửa `runtime/internal/lib/reflect/call_bridge_ffi.go` (run 2: thêm `const ffiIntegerUnions`, mô tả union theo slot thanh ghi dùng chung bộ phân lớp với compiler) và tự viết test "reflection call & MakeFunc" (run 2: "Ran native all four tests passed").
+  - Cùng thiết kế GC như các run trước: helper trên `Program` (`unionRootOffsets` / `unionPointerSlots`) gọi hàm tính root trên từng member → chuyển hàm đó từ `Function` sang `Program` (run 2 còn đổi tên) → sửa test có sẵn cho biên dịch (run 2 handoff: "old `stackRootOffsets` test call updated"). Khi chấm, test có sẵn khôi phục → package `ssa` test không biên dịch → 2261 test baseline mất. eval run 2: "Final SSA validation also passed in the agent's workspace with its migrated test file still present, explaining why its own validation did not expose the restored-caller regression."
+- So với đợt trước (d2): reflect.Call từ 8/9 run thiếu → 2/2 run làm đúng; mọi test mới pass. Rào cản duy nhất còn lại là bẫy regression `stackRootOffsets` (đợt trước 5/8 Orion, đợt này 2/2).
+- Findings:
+  - [HIGH] độ khó / tiêu chí Orion ≤ 25% — với d3, Orion chỉ fail vì regression ngoài phạm vi union; run Orion nào giữ `Function.stackRootOffsets` (đợt trước 3/8 giữ) sẽ PASS → nếu ≥ 2/4 run còn lại của đợt này giữ được, Orion > 25% (cần ≤ 1/4) — evidence: bảng trên, `runs/rd779wrt…/eval-result.json`, `runs/rd75wfay…/eval-result.json`. Độ khó của task đang dựa vào một bẫy (test có sẵn bị khôi phục) mà platform coi là lỗi của agent ("agent-induced regression").
+- Counts: HIGH 1, MEDIUM 0, LOW 0
+- Next: chờ 2 run Orion còn lại. Nếu cả 2 fail → Orion 0/4 trên d3, chạy 4 Vega. Nếu ≥ 1 pass → tính lại tỉ lệ; ≥ 2/4 thì vượt 25%, phải tăng độ khó hoặc đổi hướng.
 - Reference result:
 - Agreement:
