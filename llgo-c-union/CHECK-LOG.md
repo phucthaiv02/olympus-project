@@ -87,6 +87,8 @@ Mức độ: HIGH (chặn, phải sửa) / MEDIUM (reviewer có thể bắt, nê
 | R24 | sửa solution theo SQ6 (2 clutter) | 2026-12-11 | d3 + test v8 + sq7 | PASS | 0 | 0 | 0 | |
 | R23 | review Test Quality local (chỉ đọc, không chạy) trên description d3 | 2026-12-11 | d3 + test v8 | FAIL (2 ứng viên blocking) | 2 | 0 | 6 | |
 | R25 | platform agent runs trên description d3 (2/4 Orion xong, đọc trajectory) | 2026-12-11 | d3 + test v8 + sq4 | PARTIAL (2 Orion: 31/31 test mới, fail do regression) | 1 | 0 | 0 | |
+| R25 | platform agent runs d3: 4/4 Orion xong | 2026-12-11 | d3 + test v8 + sq4 | Orion 1/4 PASS (25%) | 0 | 0 | 0 | |
+| R25 | FP check (local) run Orion rd7561 | 2026-12-11 | d3 + test v8 + sq4 | PASS (legitimate, không FP) | 0 | 0 | 3 | |
 
 ## Entries
 
@@ -1271,5 +1273,37 @@ Tóm tắt: 7 vòng, blocking 3 → 2 → 1 → 1 → 1 → 1 → 0. Test mới 
   - [HIGH] độ khó / tiêu chí Orion ≤ 25% — với d3, Orion chỉ fail vì regression ngoài phạm vi union; run Orion nào giữ `Function.stackRootOffsets` (đợt trước 3/8 giữ) sẽ PASS → nếu ≥ 2/4 run còn lại của đợt này giữ được, Orion > 25% (cần ≤ 1/4) — evidence: bảng trên, `runs/rd779wrt…/eval-result.json`, `runs/rd75wfay…/eval-result.json`. Độ khó của task đang dựa vào một bẫy (test có sẵn bị khôi phục) mà platform coi là lỗi của agent ("agent-induced regression").
 - Counts: HIGH 1, MEDIUM 0, LOW 0
 - Next: chờ 2 run Orion còn lại. Nếu cả 2 fail → Orion 0/4 trên d3, chạy 4 Vega. Nếu ≥ 1 pass → tính lại tỉ lệ; ≥ 2/4 thì vượt 25%, phải tăng độ khó hoặc đổi hướng.
+- Reference result:
+- Agreement:
+
+### [R25] platform agent runs trên description d3 — đủ 4/4 Orion — 2026-12-11
+- Result: Orion 1/4 PASS (25%, đúng ngưỡng ≤ 25%)
+- `rd7561va76r0vetc27e4vba24h8kxbg6` Orion: PASS_LEGITIMATE; baseline 2792/2792, new 31/31; seq length 479.863 (242.811 + 237.052, 1 compact); giữ `Function.stackRootOffsets` (thêm nhánh `vkUnion` bên trong), sửa `call_bridge_ffi.go`; không sửa test có sẵn.
+- `rd7212gzndzwrfgf5rynys65z98kx69h` Orion: FAIL_REGRESSION; new 31/31; baseline 531/2792; seq 403.356 (244.159 + 159.197); `stackRootOffsets` → `Program` + sửa `ssa/gcroot_stack_test.go` (cùng bẫy).
+- Tổng đợt d3: 4/4 run pass 31/31 test mới; 3/4 fail chỉ vì regression `stackRootOffsets`. Mọi run Orion giải được ≥ 256K (479.863). Vega trên d3: chưa chạy.
+- Findings: không có mới (rủi ro "độ khó dựa vào bẫy regression" đã ghi HIGH ở entry R25 trước).
+- Counts: HIGH 0, MEDIUM 0, LOW 0
+- Next: FP check run pass (stage 8).
+- Reference result:
+- Agreement:
+
+### [R25] FP check (local) — run Orion rd7561va76r0vetc27e4vba24h8kxbg6 — description d3 + test v8 + solution sq4 — 2026-12-11
+- Result: PASS — run pass hợp lệ, không phải false pass
+- Inputs: skill `fp-check`. `test.patch` = platform v8 (`work/pull-d3/test.patch`, sha `87e8c442…`), reference = platform sq4 (`work/pull-d3/solution.patch`, `1049bf81…`); `test.patch`/`solution.patch` local đặt lại về đúng hai bản này (bản sửa chưa push lưu `work/test.patch.local-unpushed`, `work/solution.patch.local-sq7`). Patch của run: `runs/rd7561…/…/solution-patch.patch` chuyển CRLF→LF → `work/fp/rd7561/run.patch`. Image `olympus-task-llgo-c-union:a89e24eee0c9` (id `12666a5532e4`).
+- Bước 2 — chấm lại (`grade_run.sh`): lần 1 và 2 không hợp lệ (mọi file có sẵn không apply được → build fail, "0/33 pass") do CRLF: (a) `shipd runs download` trên Windows lưu patch với CRLF ở mọi dòng; (b) `strip_diff.py` của skill ghi file ở chế độ text nên tự thêm CRLF trên Windows. Lưu `work/fp/grade-crlf-invalid`, `work/fp/grade-crlf-invalid-2`. Sửa skill: `strip_diff.py` ghi với `newline="\n"` (đọc vốn đã chuẩn hoá CRLF→LF). Lần 3 (`work/fp/grade-ok`, `work/fp/grade3.log`): "applied cleanly"; base 2792/2792, new 31/31 — khớp platform.
+- Bước 3 — kiểm diff (`diff_audit.py`): 1 cờ "RUNNER/CONFIG changed: .github/workflows/llgo.yml" — chỉ thêm `./test/llgoext/union` (test của agent) vào 2 bước CI, không làm yếu kiểm tra. Không sửa test có sẵn, không skip, không hard-code. Thiết kế: reflect mô tả union cho libffi bằng chính kiểu storage của compiler (`ffi.StructOf(toFFIType(union.Storage))`); `typeHasCheapMismatch` chỉ so byte khi `t.IsUnion()` (không dính M1c); `Function.stackRootOffsets` giữ nguyên, thêm `case vkUnion`. Thay đổi chung: `toFFIStructType` không chèn padding khi offset field đã tự căn đúng (áp cho mọi struct).
+- Bước 4 — probe so với reference (`work/fp/run_probes.sh`, `run_probes2.sh`; output `work/fp/probe-out/{ref,run}/`, log `work/fp/probe-run.log`, `probe-run2.log`): 26 chương trình probe có sẵn từ các vòng review (sq1, sq4, review-sq4, review-sq6) + 1 mới `work/probes/fp-rd7561/fpgap` nhắm các ô test chưa phủ (review TQ10): union căn 4 toàn float32 (`FF`, `FT`) ở layout/C ABI/reflect, `struct{int32; FF}`, nhiều union trong một lời gọi reflect, kết quả nhiều union, 9 × FF cạn thanh ghi (C và reflect).
+  - 21/26 giống hệt reference; `fpgap` 22/22 OK trên cả hai.
+  - `review4/cabi`, `review4/refl`, `review6/rcall`: run từ chối biên dịch "unsupported //llgo:union member C of type complex64" → làm bản thay `complex64` bằng `[2]float32` phía Go (cùng layout và lớp SSE với `float _Complex` của C; bản thay cho output reference giống hệt bản gốc): `cabi` SAME, `rcall` (26 kiểu × 14 cách gọi) SAME, `refl` khác duy nhất `reflect.Value.Equal` (run: NaN true, -0 vs 0 false = nhất quán `==` theo byte; reference: so từng field).
+  - `review4/gen`: run từ chối "unsupported //llgo:union member A of type T" (union khai báo trong hàm generic có member kiểu tham số).
+  - `review6/misc6`: khác ở `Value.Equal` NaN (run true, reference false) và đường dẫn trong cảnh báo DEPRECATED.
+- Quyết định từng khác biệt (bước 4 của skill):
+  - [LOW] member `complex64` bị run từ chối — description liệt kê "integers, floating-point numbers, booleans, pointers, arrays, or structures composed of those types, or other unions"; số phức không nằm trong danh sách → không phải probe công bằng, không FP — evidence: `probe-out/run/review4/cabi.txt`.
+  - [LOW] union có member kiểu tham số generic bị từ chối — description không hứa union generic; run vẫn pass test union khai báo trong hàm generic với member kiểu cụ thể — evidence: `probe-out/run/review4/gen.txt`.
+  - [LOW] `reflect.Value.Equal` — run nhất quán với `==` theo byte, reference so từng field (mục cũ các review local đã nêu); prompt chỉ hứa `==` và map key → không ai sai theo prompt; reference kém hơn run ở điểm này — evidence: `probe-out/{ref,run}/fp/nocomplex/refl.txt`.
+- Bước 5/6 — không có FP → không thêm test, không chấm lại.
+- Không kiểm: target ngoài linux/amd64; MakeFunc làm callback C; build -dce/c-shared; không chạy hidden test của run trên nhiều seed (verify trên platform đã có).
+- Counts: HIGH 0, MEDIUM 0, LOW 3
+- Next: tiêu chí còn thiếu: ≥ 4 run Vega trên d3 (Orion 1/4 đã đạt). Trial QA sau khi đủ run.
 - Reference result:
 - Agreement:
