@@ -1,0 +1,952 @@
+ test/runtime/test_complex.py  | 164 ++++++++++++++++++++++++++++++++++++++++++
+ tinygrad/codegen/__init__.py  |   2 +-
+ tinygrad/codegen/rangeify.py  |   3 +-
+ tinygrad/dtype.py             |  65 ++++++++++++++---
+ tinygrad/mixin/complex.py     |  95 ++++++++++++++++++++++++
+ tinygrad/mixin/elementwise.py |  41 ++++++++++-
+ tinygrad/mixin/op.py          |   3 +-
+ tinygrad/mixin/reduce.py      |   1 +
+ tinygrad/renderer/cstyle.py   |  34 ++++++++-
+ tinygrad/tensor.py            |   5 +-
+ tinygrad/uop/__init__.py      |  10 +--
+ tinygrad/uop/ops.py           |  38 ++++++++--
+ tinygrad/uop/spec.py          |   4 +-
+ tinygrad/uop/symbolic.py      |   8 +--
+ 14 files changed, 436 insertions(+), 37 deletions(-)
+diff --git a/test/runtime/test_complex.py b/test/runtime/test_complex.py
+new file mode 100644
+index 0000000..d272c38
+--- /dev/null
++++ b/test/runtime/test_complex.py
+@@ -0,0 +1,164 @@
++import unittest, warnings
++import numpy as np
++from tinygrad import Tensor, dtypes, Device
++from tinygrad.dtype import least_upper_dtype, DType
++
++warnings.filterwarnings("ignore")
++@unittest.skipUnless(dtypes.complex64 in Device[Device.DEFAULT].renderer.supported_dtypes(), "complex dtypes are not supported")
++class TestComplex(unittest.TestCase):
++  def rand(self, n, dt, seed=0):
++    rng = np.random.default_rng(seed)
++    scale = 10.0**rng.integers(-3, 3, size=(2, n))
++    ft = np.float32 if dt == np.complex64 else np.float64
++    return ((rng.standard_normal((2, n))*scale).astype(ft)[0] + 1j*(rng.standard_normal((2, n))*scale).astype(ft)[1]).astype(dt)
++
++  def _close(self, got, exp, rtol=1e-6):
++    self.assertEqual(got.dtype, exp.dtype)
++    np.testing.assert_allclose(got, exp, rtol=rtol, atol=0)
++
++  def test_create(self):
++    self.assertIs(Tensor([1+2j, 3-4j]).dtype, dtypes.complex64)
++    self.assertIs(Tensor(1+2j).dtype, dtypes.complex64)
++    self.assertIs(Tensor([1, 2j]).dtype, dtypes.complex64)
++    self.assertIs(Tensor(np.array([1j])).dtype, dtypes.complex128)
++    self.assertIs(Tensor(np.array([1j], dtype=np.complex64)).dtype, dtypes.complex64)
++    self.assertIs(Tensor([1j], dtype=dtypes.complex128).dtype, dtypes.complex128)
++
++  def test_readback(self):
++    t = Tensor([1+2j, 3-4j])
++    np.testing.assert_equal(t.numpy(), np.array([1+2j, 3-4j], dtype=np.complex64))
++    self.assertEqual(t.tolist(), [1+2j, 3-4j])
++    self.assertEqual(Tensor(1+2j).item(), 1+2j)
++    self.assertEqual(Tensor([[1j]]).tolist(), [[1j]])
++    self.assertEqual(bytes(t.data()), t.numpy().tobytes())
++
++  def test_binary(self):
++    for dt in (np.complex64, np.complex128):
++      for n in (1, 3, 4, 17, 1000, 5001):
++        a, b = self.rand(n, dt), self.rand(n, dt, 1)
++        ta, tb = Tensor(a), Tensor(b)
++        with self.subTest(dtype=dt, n=n):
++          for f in (lambda x, y: x+y, lambda x, y: x-y):
++            np.testing.assert_equal(f(ta, tb).numpy(), f(a, b))
++          self._close((ta*tb).numpy(), a*b, 1e-6 if dt == np.complex64 else 1e-14)
++          np.testing.assert_equal((ta/tb).numpy(), a/b)
++          np.testing.assert_equal((-ta).numpy(), -a)
++
++  def test_div_extremes(self):
++    for dt, s in ((np.complex64, 1.0), (np.complex128, 1e270)):
++      a = np.array([1e30+1e30j, 1e-30+1e-30j, 3e38+1e38j, 1e-38+2e-38j, 1+1j, 0j, 1+0j, np.inf+0j], dtype=dt) * s
++      b = np.array([1e30+2e30j, 1e-30-1e-30j, 1e38+3e38j, 3e-38+1e-38j, 0j, 0j, 0j, 1+1j], dtype=dt) * s
++      np.testing.assert_equal((Tensor(a)/Tensor(b)).numpy(), a/b)
++      for i in range(len(a)):  # folded into a constant
++        np.testing.assert_equal((Tensor(a[i:i+1].reshape(()))/Tensor(b[i:i+1].reshape(()))).numpy(), a[i]/b[i])
++
++  def test_unary(self):
++    for dt in (np.complex64, np.complex128):
++      a = self.rand(257, dt)
++      t = Tensor(a)
++      rtol = 1e-5 if dt == np.complex64 else 1e-12
++      self._close(t.reciprocal().numpy(), np.reciprocal(a), rtol)
++      self._close(t.square().numpy(), np.square(a), rtol)
++      np.testing.assert_equal(t.conj().numpy(), np.conj(a))
++      np.testing.assert_equal(t.real.numpy(), a.real)
++      np.testing.assert_equal(t.imag.numpy(), a.imag)
++      self.assertIs(t.real.dtype, dtypes.float32 if dt == np.complex64 else dtypes.float64)
++      self._close(t.abs().numpy(), np.abs(a), rtol)
++      self._close((t/10).exp().numpy(), np.exp(a/10), rtol)
++      self._close(t.sqrt().numpy(), np.sqrt(a), rtol)
++
++  def test_sqrt_branches(self):
++    a = np.array([4+0j, -4+0j, -4-0j, 0j, 2j, -2j, 3+4j, -3+4j, -3-4j, 3-4j, 1e30+1e30j, -1e-30+1e-30j], dtype=np.complex64)
++    self._close(Tensor(a).sqrt().numpy(), np.sqrt(a), 1e-6)
++
++  def test_const_fold(self):
++    a, b = np.array(1+2j, dtype=np.complex64), np.array(3-4j, dtype=np.complex64)
++    for f in (lambda x, y: x+y, lambda x, y: x-y, lambda x, y: x*y, lambda x, y: x/y):
++      self._close(f(Tensor(a), Tensor(b)).numpy(), f(a, b))
++      self._close(f(Tensor.full((5,), 1+2j), Tensor.full((5,), 3-4j)).numpy(), f(np.full(5, a), np.full(5, b)))
++    self._close(Tensor(a).exp().numpy(), np.exp(a), 1e-5)
++    self._close(Tensor(a).sqrt().numpy(), np.sqrt(a))
++    np.testing.assert_equal(Tensor(a).conj().numpy(), np.conj(a))
++
++  def test_compare_where(self):
++    a, b = self.rand(100, np.complex64), self.rand(100, np.complex64, 1)
++    b[::3] = a[::3]
++    ta, tb = Tensor(a), Tensor(b)
++    np.testing.assert_equal((ta == tb).numpy() if False else ta.eq(tb).numpy(), a == b)
++    np.testing.assert_equal((ta != tb).numpy(), a != b)
++    np.testing.assert_equal(Tensor(a.real > 0).where(ta, tb).numpy(), np.where(a.real > 0, a, b))
++
++  def test_reduce(self):
++    for dt, tol in ((np.complex64, 1e-4), (np.complex128, 1e-12)):
++      for shape in ((7,), (130, 257), (4, 5, 6)):
++        rng = np.random.default_rng(3)
++        a = (rng.standard_normal(shape) + 1j*rng.standard_normal(shape)).astype(dt)
++        t = Tensor(a)
++        self._close(t.sum().numpy(), a.sum(), tol)
++        self._close(t.mean().numpy(), a.mean(), tol)
++        self._close(t.sum(0).numpy(), a.sum(0), tol)
++        self._close(t.mean(-1, keepdim=True).numpy(), a.mean(-1, keepdims=True), tol)
++        self._close((t/4).prod(-1).numpy(), (a/4).prod(-1), tol)
++
++  def test_big(self):
++    for dt in (np.complex64, np.complex128):
++      a, b = self.rand(10**6+3, dt), self.rand(10**6+3, dt, 1)
++      np.testing.assert_equal((Tensor(a)+Tensor(b)).numpy(), a+b)
++      np.testing.assert_equal((Tensor(a)/Tensor(b)).numpy(), a/b)
++
++  def test_matmul(self):
++    for dt, tol in ((np.complex64, 1e-4), (np.complex128, 1e-12)):
++      rng = np.random.default_rng(4)
++      a = (rng.standard_normal((33, 70)) + 1j*rng.standard_normal((33, 70))).astype(dt)
++      b = (rng.standard_normal((70, 31)) + 1j*rng.standard_normal((70, 31))).astype(dt)
++      self._close((Tensor(a)@Tensor(b)).numpy(), a@b, tol)
++
++  def test_cast(self):
++    a = np.array([1.5+2.5j, -3.5-1j, 0j], dtype=np.complex64)
++    t = Tensor(a)
++    np.testing.assert_equal(t.cast(dtypes.float32).numpy(), a.real)
++    np.testing.assert_equal(t.cast(dtypes.int32).numpy(), a.real.astype(np.int32))
++    np.testing.assert_equal(t.cast(dtypes.bool).numpy(), a != 0)
++    self.assertIs(t.cast(dtypes.float64).dtype, dtypes.float64)
++    np.testing.assert_equal(t.cast(dtypes.complex128).numpy(), a.astype(np.complex128))
++    np.testing.assert_equal(Tensor([1, 2, 3]).cast(dtypes.complex64).numpy(), np.array([1, 2, 3], dtype=np.complex64))
++    np.testing.assert_equal(Tensor([1.5], dtype=dtypes.float64).cast(dtypes.complex128).numpy(), np.array([1.5], dtype=np.complex128))
++
++  def test_movement(self):
++    a = (np.arange(12).reshape(3, 4) * (1+1j)).astype(np.complex64)
++    t = Tensor(a)
++    for f in (lambda x: x.T, lambda x: x.reshape(4, 3), lambda x: x[1:, ::2], lambda x: x.flip(0), lambda x: x.pad(((1, 1), (2, 0))),
++              lambda x: x[:1].expand(3, 4), lambda x: x.repeat(2, 1), lambda x: x.shrink(((0, 2), (1, 3))), lambda x: x.cumsum(1)):
++      np.testing.assert_equal(f(t).numpy(), f(Tensor(a)).numpy())
++    np.testing.assert_equal(t.pad(((1, 0), (0, 0)), value=1+2j).numpy(), np.pad(a, ((1, 0), (0, 0)), constant_values=1+2j))
++    np.testing.assert_equal(Tensor.cat(t, t, dim=1).numpy(), np.concatenate([a, a], 1))
++    np.testing.assert_equal(t[Tensor([2, 0])].numpy(), a[[2, 0]])
++
++  def test_promotion(self):
++    c64, c128 = Tensor([1j]), Tensor(np.array([1j]))
++    for t, other, exp in ((c64, Tensor([1]), dtypes.complex64), (c64, Tensor([True]), dtypes.complex64), (c64, Tensor([1.0], dtype=dtypes.half), dtypes.complex64),
++                          (c64, Tensor([1.0]), dtypes.complex64), (c64, Tensor([1.0], dtype=dtypes.float64), dtypes.complex128),
++                          (c64, c128, dtypes.complex128), (c128, Tensor([1.0]), dtypes.complex128)):
++      self.assertIs((t+other).dtype, exp)
++      self.assertIs((other*t).dtype, exp)
++    self.assertIs(least_upper_dtype(dtypes.complex64, dtypes.float64), dtypes.complex128)
++    self.assertIs(least_upper_dtype(dtypes.complex64, dtypes.uint64), dtypes.complex64)
++
++  def test_python_scalar(self):
++    self.assertIs((Tensor([1j])*(1+2j)).dtype, dtypes.complex64)
++    self.assertIs((Tensor([1.0])*1j).dtype, dtypes.complex64)
++    self.assertIs((Tensor([1.0], dtype=dtypes.float64)*1j).dtype, dtypes.complex128)
++    self.assertIs((Tensor([1.0], dtype=dtypes.half)*1j).dtype, dtypes.complex64)
++    self.assertIs((Tensor([1])*1j).dtype, dtypes.complex64)
++    a = np.array([1+1j, 2-3j])
++    np.testing.assert_allclose((Tensor(a)*(0.1+0.2j)).numpy(), a*(0.1+0.2j), rtol=1e-15)  # complex128 keeps the precision of the scalar
++    self.assertIs(Tensor.where(Tensor([True]), 1j, 0).dtype, dtypes.complex64)
++
++  def test_unordered(self):
++    t = Tensor([1+2j, 3j])
++    for f in (lambda: t < t, lambda: t > 1, lambda: t <= t, lambda: t >= t, lambda: t.max(), lambda: t.min(), lambda: t.argmax(),
++              lambda: t.relu(), lambda: t.maximum(t), lambda: t.minimum(t)):
++      with self.assertRaises(TypeError): f().realize()
++
++if __name__ == '__main__':
++  unittest.main()
+diff --git a/tinygrad/codegen/__init__.py b/tinygrad/codegen/__init__.py
+index 71cf994..50e6234 100644
+--- a/tinygrad/codegen/__init__.py
++++ b/tinygrad/codegen/__init__.py
+@@ -194,7 +194,7 @@ def lower_reduce(ctx:itertools.count, r:UOp):
+   if len(r.src) == 1: return ret
+   acc = UOp.alloc_like(r, next(ctx), AddrSpace.REG)
+   input_ranges = tuple(x for x in inp.ranges if x not in r.src[1:])
+-  acc_init = acc.after(*input_ranges).store(UOp.const(identity_element(op, r.dtype)))
++  acc_init = acc.after(*input_ranges).store(UOp.const(identity_element(op, r.dtype), r.dtype if dtypes.is_complex(r.dtype) else None))
+   acc_initted = acc.after(acc_init, *r.src[1:])
+   acc_out = acc_initted.store(acc_initted.alu(op, ret)).end(*r.src[1:])
+   return acc.after(acc_out).load()
+diff --git a/tinygrad/codegen/rangeify.py b/tinygrad/codegen/rangeify.py
+index 381b47a..36393b7 100644
+--- a/tinygrad/codegen/rangeify.py
++++ b/tinygrad/codegen/rangeify.py
+@@ -1,4 +1,5 @@
+ import itertools, sys
++from tinygrad.dtype import dtypes
+ from dataclasses import dataclass, field, replace
+ from tinygrad.uop.ops import PatternMatcher, UOp, UPat, GroupOp, Ops, graph_rewrite, KernelInfo, BottomUpGate, resolve, sint, AddrSpace
+ from tinygrad.uop.ops import AxisType, rewrite_group, SENTINEL, StageOpts
+@@ -46,7 +47,7 @@ def convert_stack_to_where(ind:UOp, x:UOp) -> UOp: return _stack_select(ind.src[
+ def convert_index_to_where(ind:UOp, x:UOp) -> UOp:
+   ret = x.src[0].index(*(axes:=apply_movement_op(x.op, x.src[0].shape, x.marg, ind.src[1:]))) if x.op is Ops.PAD else ind
+   gates = [r.get_valid() for r in (axes if x.op is Ops.PAD else ind.src[1:])]
+-  return UOp.const(True).uprod(*gates).where(ret, UOp.const(x.dtype.const(0))) if any(g is not UOp.const(True) for g in gates) else ret
++  return UOp.const(True).uprod(*gates).where(ret, UOp.const(x.dtype.const(0), x.dtype if dtypes.is_complex(x.dtype) else None)) if any(g is not UOp.const(True) for g in gates) else ret
+ 
+ def fold_invalid_after(x:UOp, ind:UOp, e:UOp, i:UOp) -> UOp|None:
+   covered = all(r in UOp.sink(*ind.src[1:]).ranges for r in e.src[1:])
+diff --git a/tinygrad/dtype.py b/tinygrad/dtype.py
+index fea54ec..2883051 100644
+--- a/tinygrad/dtype.py
++++ b/tinygrad/dtype.py
+@@ -23,6 +23,24 @@ class ConstFloat(float):
+   def __repr__(self): return f"ConstFloat({float.__repr__(self)})"
+   def __str__(self): return float.__repr__(self)
+ 
++class ConstComplex(complex):
++  """Complex subclass that distinguishes -0.0 from 0.0 in either part and where nan == nan."""
++  __slots__ = ('bits',)
++  bits: bytes
++  def __new__(cls, real:complex|float=0.0, imag:float=0.0):
++    obj = super().__new__(cls, real, imag)
++    obj.bits = struct.pack('<2d', obj.real, obj.imag)
++    return obj
++  def __eq__(self, other):
++    if self is other: return True
++    if isinstance(other, ConstComplex): return self.bits == other.bits
++    return complex.__eq__(self, other)
++  def __ne__(self, other): return res if (res:=self.__eq__(other)) is NotImplemented else not res
++  def __hash__(self): return hash(self.bits)
++  def __getnewargs__(self): return (self.real, self.imag)
++  def __repr__(self): return f"ConstComplex({complex.__repr__(self)})"
++  def __str__(self): return complex.__repr__(self)
++
+ class InvalidType:
+   _instance: ClassVar[InvalidType|None] = None
+   def __new__(cls):
+@@ -34,7 +52,7 @@ class InvalidType:
+ 
+ Invalid = InvalidType()
+ 
+-PyConst = float|int|bool
++PyConst = float|int|bool|complex
+ ConstType = PyConst|InvalidType
+ 
+ FmtStr = Literal['?', 'b', 'B', 'h', 'H', 'i', 'I', 'q', 'Q', 'e', 'f', 'd']
+@@ -68,15 +86,20 @@ class DType(metaclass=DTypeMetaClass):
+   @functools.cached_property
+   def min(self):
+     if dtypes.is_int(self): return 0 if dtypes.is_unsigned(self) else -2**(self.bitsize-1)
+-    return -self.max if dtypes.is_float(self) else False
++    return -self.max if dtypes.is_float(self) or self in dtypes.complexes else False
+   @functools.cached_property
+   def max(self):
+     if dtypes.is_int(self): return 2**(self.bitsize)-1+self.min
+     # e4m3 and the fnuz fp8s have no inf: their largest value is the largest normal
+     if self in dtypes.fp8s and self is not dtypes.fp8e5m2: return fp8_to_float(_fp8_cfg[self][5], self)
+-    return float("inf") if dtypes.is_float(self) else True
++    return float("inf") if dtypes.is_float(self) or self in dtypes.complexes else True
+   def const(self, val: ConstType):
+     if isinstance(val, InvalidType): return val
++    if isinstance(val, complex) and self not in dtypes.complexes: val = complex(val).real  # a complex casts to its real part
++    if self in dtypes.complexes:
++      v = truncate[self](complex(val))
++      # NOTE: nan != nan, so we canonicalize the parts, and ConstComplex keeps -0.0 apart from 0.0
++      return ConstComplex(complex(math.nan if math.isnan(v.real) else v.real, math.nan if math.isnan(v.imag) else v.imag))
+     if self in dtypes.ints:
+       if isinstance(val, float) and not math.isfinite(val): val = 0 if math.isnan(val) else self.max if val > 0 else self.min
+       return truncate[self](int(val))
+@@ -93,6 +116,8 @@ class DTypes:
+   @staticmethod
+   @functools.cache
+   def is_float(x: DType) -> bool: return x in (dtypes.floats + (dtypes.weakfloat,))
++  @staticmethod
++  def is_complex(x: DType) -> bool: return x in dtypes.complexes
+   @staticmethod # static methods on top, or bool in the type info will refer to dtypes.bool
+   @functools.cache
+   def is_int(x: DType) -> bool: return x in dtypes.wints
+@@ -106,6 +131,7 @@ class DTypes:
+     # NOTE: isinstance(True, int) is True, so bool must be checked before int
+     if isinstance(x, (bool, InvalidType)): return dtypes.bool
+     if isinstance(x, float): return dtypes.weakfloat
++    if isinstance(x, complex): return dtypes.complex64
+     if isinstance(x, int): return dtypes.weakint
+     # put this in the last is faster because there are more items than lists/tuples to check
+     if isinstance(x, (list, tuple)):
+@@ -140,9 +166,11 @@ class DTypes:
+   bf16: Final[DType] = DType.new(13, 16, "bf16", None)
+   f32: Final[DType] = DType.new(14, 32, "f32", 'f')
+   f64: Final[DType] = DType.new(15, 64, "f64", 'd')
++  c64: Final[DType] = DType.new(16, 64, "complex64", None)
++  c128: Final[DType] = DType.new(17, 128, "complex128", None)
+ 
+   # legacy dtype aliases
+-  float16 = half = f16; bfloat16 = bf16; float32 = float = f32; float64 = double = f64 # noqa: E702
++  complex64 = c64; complex128 = c128; float16 = half = f16; bfloat16 = bf16; float32 = float = f32; float64 = double = f64 # noqa: E702
+   uint8 = uchar = u8; uint16 = ushort = u16; uint32 = uint = u32; uint64 = ulong = u64 # noqa: E702
+   int8 = char = i8; int16 = short = i16; int32 = int = i32; int64 = long = i64 # noqa: E702
+ 
+@@ -155,6 +183,7 @@ class DTypes:
+   fp8_fnuz = (fp8e4m3fnuz, fp8e5m2fnuz)
+   fp8s = fp8_ocp + fp8_fnuz
+   floats = fp8s + (float16, bfloat16, float32, float64)
++  complexes = (c64, c128)
+   int8s = (uint8, int8)
+   int16s = (uint16, int16)
+   int32s = (uint32, int32)
+@@ -190,24 +219,32 @@ promo_lattice = { dtypes.bool: [dtypes.weakint], dtypes.weakint: [dtypes.int8, d
+   dtypes.weakfloat: [dtypes.fp8e4m3, dtypes.fp8e5m2, dtypes.fp8e4m3fnuz, dtypes.fp8e5m2fnuz],
+   dtypes.fp8e4m3: [dtypes.float16, dtypes.bfloat16], dtypes.fp8e5m2: [dtypes.float16, dtypes.bfloat16],
+   dtypes.fp8e4m3fnuz: [dtypes.float16, dtypes.bfloat16], dtypes.fp8e5m2fnuz: [dtypes.float16, dtypes.bfloat16],
+-  dtypes.float16: [dtypes.float32], dtypes.bfloat16: [dtypes.float32], dtypes.float32: [dtypes.float64], }
++  dtypes.float16: [dtypes.float32], dtypes.bfloat16: [dtypes.float32], dtypes.float32: [dtypes.float64, dtypes.complex64],
++  dtypes.float64: [dtypes.complex128], dtypes.complex64: [dtypes.complex128], }
+ 
+ @functools.cache
+ def _get_recursive_parents(dtype:DType) -> set[DType]:
+-  return set.union(*[_get_recursive_parents(d) for d in promo_lattice[dtype]], {dtype}) if dtype != dtypes.float64 else {dtypes.float64}
++  return set.union(*[_get_recursive_parents(d) for d in promo_lattice[dtype]], {dtype}) if dtype != dtypes.complex128 else {dtypes.complex128}
+ @functools.cache
+ def least_upper_dtype(*ds:DType) -> DType:
+   return min(set.intersection(*[_get_recursive_parents(d) for d in ds]))
++def real_dtype(dt:DType) -> DType: return {dtypes.complex64: dtypes.float32, dtypes.complex128: dtypes.float64}[dt]
++def complex_dtype(dt:DType) -> DType:
++  return {dtypes.float32: dtypes.complex64, dtypes.float64: dtypes.complex128}.get(dt, least_upper_dtype(dt, dtypes.complex64))
+ def least_upper_float(dt:DType) -> DType:
+   return dtypes.weakfloat if dt is dtypes.weakint else dt if dtypes.is_float(dt) else least_upper_dtype(dt, dtypes.default_float)
+ 
+-DTYPES_DICT = {k: v for k, v in DTypes.__dict__.items() if isinstance(v, DType) and not k.startswith(("void", "weak", "_"))}
++# NOTE: the complex dtypes are not in here, the dtype tests that sweep it assume ordered dtypes
++DTYPES_DICT = {k: v for k, v in DTypes.__dict__.items()
++               if isinstance(v, DType) and not k.startswith(("void", "weak", "_")) and v not in dtypes.complexes}
+ 
+ @functools.cache
+ def can_lossless_cast(dt0:DType, dt1:DType) -> bool:
+   # return if dt1 preserves value of dt0
+   # similar to https://numpy.org/doc/stable/reference/generated/numpy.can_cast.html
+   if dt0 == dt1 or dt0 == dtypes.bool: return True
++  if dt0 in dtypes.complexes: return dt0 is dtypes.complex64 and dt1 is dtypes.complex128
++  if dt1 in dtypes.complexes: return can_lossless_cast(dt0, dtypes.float32 if dt1 is dtypes.complex64 else dtypes.float64)
+   if dtypes.is_int(dt1): return dtypes.is_int(dt0) and dt1.min <= dt0.min and dt0.max <= dt1.max
+   if dt1 not in dtypes.floats: return False
+   e1, m1 = dtypes.finfo(dt1)
+@@ -291,7 +328,11 @@ def from_storage_scalar(x, dtype:DType):
+   if dtype in dtypes.fp8s: return fp8_to_float(int(x), dtype)
+   return x
+ 
+-truncate: dict[DType, Callable] = {dtypes.bool: bool,
++def complex_to_c64(x) -> complex:
++  x = complex(x)
++  return complex(ctypes.c_float(x.real).value, ctypes.c_float(x.imag).value)
++
++truncate: dict[DType, Callable] = {dtypes.bool: bool, dtypes.complex64: complex_to_c64, dtypes.complex128: complex,
+   dtypes.float16: float_to_fp16, dtypes.bfloat16: lambda x: float_to_bf16(float(x)),
+   **{fp8: (lambda x, dtype=fp8: fp8_to_float(float_to_fp8(x, dtype), dtype)) for fp8 in dtypes.fp8s},
+   **{getattr(dtypes, n): (lambda x, c=getattr(ctypes, f'c_{n}'): c(x).value)
+@@ -308,10 +349,12 @@ def bitcast(x, in_dtype:DType, out_dtype:DType):
+ def _to_np_dtype(dtype:DType) -> type|None:
+   import numpy as np
+   if dtype in { dtypes.bfloat16, *dtypes.fp8s }: return np.float32
++  if dtype in dtypes.complexes: return np.dtype(dtype.name).type
+   return np.dtype(dtype.fmt).type if dtype.fmt is not None else None
+ def _from_np_dtype(npdtype:'np.dtype') -> DType:
+   import numpy as np
+-  return DTYPES_DICT[np.dtype(npdtype).name]
++  name = np.dtype(npdtype).name
++  return getattr(dtypes, name) if name in ("complex64", "complex128") else DTYPES_DICT[name]
+ 
+ @functools.cache
+ def _to_torch_dtype(dtype:DType) -> 'torch.dtype'|None:
+@@ -319,7 +362,9 @@ def _to_torch_dtype(dtype:DType) -> 'torch.dtype'|None:
+   dtype = strong_dtype(dtype)
+   if dtype == dtypes.bfloat16: return torch.bfloat16
+   if dtype in dtypes.fp8s: return torch.uint8
++  if dtype in dtypes.complexes: return getattr(torch, dtype.name)
+   return getattr(torch, np.dtype(dtype.fmt).name, None) if dtype.fmt is not None else None
+ @functools.cache
+ def _from_torch_dtype(torchdtype:'torch.dtype') -> DType:
+-  return DTYPES_DICT[str(torchdtype).split('.')[-1]]
++  name = str(torchdtype).split('.')[-1]
++  return getattr(dtypes, name) if name in ("complex64", "complex128") else DTYPES_DICT[name]
+diff --git a/tinygrad/mixin/complex.py b/tinygrad/mixin/complex.py
+new file mode 100644
+index 0000000..f2a5cc2
+--- /dev/null
++++ b/tinygrad/mixin/complex.py
+@@ -0,0 +1,95 @@
++# complex math composed from real arithmetic. a complex value is two floats, the C renderer stores it as `_Complex float|double`.
++# the formulas follow numpy's loops step by step (same operations, same order) so the results agree with numpy
++from typing import TypeVar
++from tinygrad.uop import Ops
++from tinygrad.dtype import dtypes, real_dtype
++
++T = TypeVar("T")
++
++def parts(z:T) -> tuple[T, T]: return z.cast(real_dtype(z.dtype)), z.alu(Ops.IMAG)  # type: ignore[attr-defined]
++def make(re:T, im:T) -> T: return re.alu(Ops.COMPLEX, im)  # type: ignore[attr-defined]
++def fdiv(a:T, b:T) -> T: return a.alu(Ops.FDIV, b)  # type: ignore[attr-defined]
++def fabs(x:T) -> T: return x.eq(0).where(_c(x, 0), (x < 0).where(-x, x))  # type: ignore[operator,attr-defined]
++def recip(x:T) -> T:
++  # an exact 1/x that the renderers' `a*(1/b) -> a/b` rewrite doesn't see: numpy rounds the reciprocal before it scales
++  return -fdiv(_c(x, -1), x)  # type: ignore[operator]
++def _c(x:T, v:float) -> T: return x.const_like(v)  # type: ignore[attr-defined]
++
++def div(a:T, b:T) -> T:
++  # numpy's complex division (Smith's algorithm), no overflow when a part is huge or tiny
++  (ar, ai), (br, bi) = parts(a), parts(b)
++  bra, bia = fabs(br), fabs(bi)
++  rat1 = fdiv(bi, br)
++  scl1 = recip(br + bi*rat1)
++  r1, i1 = (ar + ai*rat1)*scl1, (ai - ar*rat1)*scl1
++  rat2 = fdiv(br, bi)
++  scl2 = recip(bi + br*rat2)
++  r2, i2 = (ar*rat2 + ai)*scl2, (ai*rat2 - ar)*scl2
++  # a zero divisor gives a complex inf or nan
++  zero = bra.eq(0) & bia.eq(0)
++  r0, i0 = fdiv(ar, bra), fdiv(ai, bra)
++  first = (bia < bra) | bra.eq(bia)  # false for nan
++  return make(zero.where(r0, first.where(r1, r2)), zero.where(i0, first.where(i1, i2)))
++
++def reciprocal(z:T) -> T:
++  re, im = parts(z)
++  first = fabs(im) <= fabs(re)
++  rat1 = fdiv(im, re)
++  scl1 = recip(re + im*rat1)
++  rat2 = fdiv(re, im)
++  scl2 = recip(im + re*rat2)
++  return make(first.where(scl1, rat2*scl2), first.where(-rat1*scl1, -scl2))
++
++def _scale(m:T, dt) -> tuple[T, T, T]:
++  # exact power of two scales that keep the square of a magnitude m in range, their inverse and the square root of the inverse
++  big, small = (2.0**60, 2.0**-60) if dt == dtypes.float32 else (2.0**500, 2.0**-500)
++  k = 64 if dt == dtypes.float32 else 512
++  def pick(lo:float, hi:float) -> T: return (m > big).where(_c(m, lo), (m < small).where(_c(m, hi), _c(m, 1)))
++  return pick(2.0**-k, 2.0**k), pick(2.0**k, 2.0**-k), pick(2.0**(k//2), 2.0**-(k//2))
++
++def _maxabs(a:T, b:T) -> T:
++  aa, ab = fabs(a), fabs(b)
++  return (aa < ab).where(ab, aa)
++
++def hypot(a:T, b:T) -> T:
++  # a and b are real, the length of (a, b) without overflow or underflow
++  dt = a.dtype  # type: ignore[attr-defined]
++  if dt == dtypes.float32:
++    x, y = a.cast(dtypes.float64), b.cast(dtypes.float64)  # type: ignore[attr-defined]
++    r = (x*x + y*y).sqrt().cast(dt)  # type: ignore[attr-defined]
++  else:
++    k, kinv, _ = _scale(_maxabs(a, b), dt)
++    r = ((a*k)*(a*k) + (b*k)*(b*k)).sqrt() * kinv  # type: ignore[attr-defined]
++  inf = _c(a, float("inf"))
++  return (fabs(a).eq(inf) | fabs(b).eq(inf)).where(inf, r)
++
++def abs_(z:T) -> T:
++  re, im = parts(z)
++  return hypot(re, im)
++
++def _neg_sign(x:T) -> T: return (x < 0) | (x.eq(0) & (fdiv(_c(x, 1), x) < 0))  # the sign bit, -0.0 included
++
++def sqrt(z:T) -> T:
++  # the principal branch, glibc's csqrt
++  re, im = parts(z)
++  dt, inf, half = re.dtype, _c(re, float("inf")), _c(re, 0.5)  # type: ignore[attr-defined]
++  k, _, unk = _scale(_maxabs(re, im), dt)
++  sr, si = re*k, im*k
++  t = ((hypot(sr, si) + fabs(sr))*half).sqrt()
++  u = half*fdiv(si, t)
++  pos = sr > 0
++  a, b = pos.where(t, fabs(u)), pos.where(u, _neg_sign(si).where(-t, t))
++  # re == 0: both parts are sqrt(|im|/2), the origin is itself, an infinite imaginary part is an infinite root
++  diag = (fabs(si)*half).sqrt()
++  a, b = sr.eq(0).where(diag, a), sr.eq(0).where(_neg_sign(si).where(-diag, diag), b)
++  zero = sr.eq(0) & si.eq(0)
++  a, b = zero.where(_c(re, 0), a), zero.where(si, b)
++  a, b = a*unk, b*unk
++  iminf = fabs(im).eq(inf)
++  return make(iminf.where(inf, a), iminf.where(im, b))
++
++def exp(z:T) -> T:
++  re, im = parts(z)
++  e = re.exp()  # type: ignore[attr-defined]
++  # a zero imaginary part stays as is
++  return make(im.eq(0).where(e, e*im.cos()), im.eq(0).where(im, e*im.sin()))  # type: ignore[attr-defined]
+diff --git a/tinygrad/mixin/elementwise.py b/tinygrad/mixin/elementwise.py
+index 70a1338..b01315c 100644
+--- a/tinygrad/mixin/elementwise.py
++++ b/tinygrad/mixin/elementwise.py
+@@ -1,8 +1,9 @@
+ import math, functools, operator
+ from typing import TYPE_CHECKING, Literal, Self
+ from tinygrad.uop.ops import Ops, StageOpts
+-from tinygrad.dtype import dtypes, ConstType, DType, PyConst, least_upper_dtype, least_upper_float, weak_dtype
++from tinygrad.dtype import dtypes, ConstType, DType, PyConst, least_upper_dtype, least_upper_float, weak_dtype, real_dtype
+ from tinygrad.helpers import argfix, polyN
++from tinygrad.mixin import complex as cx
+ from tinygrad.mixin.creation import CreationMixin
+ 
+ if TYPE_CHECKING:
+@@ -28,6 +29,7 @@ class ElementwiseMixin(CreationMixin):
+   # great functions you get!
+   def ufix(self, x: 'Self|ConstType|UOp') -> Self:
+     # a python const or a bare UOp becomes Self, a Tensor (a mixin wrapping a UOp) passes through so it lifts self
++    if isinstance(x, complex): return self.const(x, least_upper_dtype(self.dtype, dtypes.complex64))  # a python complex never widens the precision
+     return x if isinstance(x, ElementwiseMixin) and x._uop is not x else self.const(x)  # type: ignore[return-value]
+ 
+   def _broadcasted(self, y: 'Self|ConstType|UOp', reverse: bool = False) -> tuple[Self, Self]:
+@@ -39,6 +41,7 @@ class ElementwiseMixin(CreationMixin):
+ 
+   def _binop(self, op: Ops, x: Self | ConstType, reverse: bool) -> Self:
+     lhs, rhs = self._broadcasted(x, reverse)
++    if op in (Ops.CMPLT, Ops.MAX) and dtypes.is_complex(lhs.dtype): raise TypeError("complex numbers are not ordered")
+     return lhs.alu(op, rhs)
+ 
+   def usum(self, *uops) -> Self: return functools.reduce(operator.add, argfix(*uops), self)
+@@ -83,6 +86,7 @@ class ElementwiseMixin(CreationMixin):
+     print(Tensor([-3., -2., -1., 0., 1., 2., 3.]).neg().numpy())
+     ```
+     """
++    if dtypes.is_complex(self.dtype): return self.alu(Ops.NEG)
+     return self.logical_not() if self.dtype == dtypes.bool else self * (-1)
+ 
+   def add(self, x: Self | ConstType, reverse: bool = False) -> Self:
+@@ -214,6 +218,9 @@ class ElementwiseMixin(CreationMixin):
+     ```
+     """
+     a, b = self._broadcasted(x, reverse)
++    if dtypes.is_complex(a.dtype):
++      if rounding_mode is not None: raise TypeError(f"complex numbers do not support {rounding_mode=}")
++      return cx.div(a, b)
+     if dtypes.is_int(a.dtype) and dtypes.is_int(b.dtype): return a.alu(Ops.MOD, b)
+     return a - a.div(b, rounding_mode="floor") * b
+ 
+@@ -251,6 +258,9 @@ class ElementwiseMixin(CreationMixin):
+     ```
+     """
+     a, b = self._broadcasted(x, reverse)
++    if dtypes.is_complex(a.dtype):
++      if rounding_mode is not None: raise TypeError(f"complex numbers do not support {rounding_mode=}")
++      return cx.div(a, b)
+     if dtypes.is_int(a.dtype) and dtypes.is_int(b.dtype):
+       if rounding_mode == "trunc": return a.alu(Ops.TRUNCDIV, b)
+       if rounding_mode == "floor": return a.alu(Ops.DIV, b)
+@@ -406,6 +416,7 @@ class ElementwiseMixin(CreationMixin):
+     ```
+     """
+     t, x = self._broadcasted(x)
++    if dtypes.is_complex(t.dtype): raise TypeError("complex numbers are not ordered")
+     # NOTE: the int inverse is done in python, since const has weak dtype without width
+     # TODO: clean this up once _broadcasted does not promote dtype
+     if dtypes.is_float(dt:=least_upper_dtype(t.dtype, x.dtype)): return -(-t).alu(Ops.MAX, -x)
+@@ -469,7 +480,7 @@ class ElementwiseMixin(CreationMixin):
+     print(Tensor([1., 2., 3., 4.]).reciprocal().numpy())
+     ```
+     """
+-    return self.alu(Ops.RECIP)
++    return cx.reciprocal(self) if dtypes.is_complex(self.dtype) else self.alu(Ops.RECIP)
+ 
+   def trunc(self) -> Self:
+     """
+@@ -489,7 +500,7 @@ class ElementwiseMixin(CreationMixin):
+     print(Tensor([1., 2., 3., 4.]).sqrt().numpy())
+     ```
+     """
+-    return self.alu(Ops.SQRT)
++    return cx.sqrt(self) if dtypes.is_complex(self.dtype) else self.alu(Ops.SQRT)
+ 
+   def sin(self) -> Self:
+     """
+@@ -523,6 +534,7 @@ class ElementwiseMixin(CreationMixin):
+     ```
+     """
+     self = self.cast(least_upper_float(self.dtype))
++    if dtypes.is_complex(self.dtype): return cx.exp(self)
+     return self.cast(least_upper_dtype(self.dtype, dtypes.float32)).mul(1/math.log(2)).exp2().cast(self.dtype)
+ 
+   def log2(self) -> Self:
+@@ -919,8 +931,31 @@ class ElementwiseMixin(CreationMixin):
+     print(Tensor([-3., -2., -1., 0., 1., 2., 3.]).abs().numpy())
+     ```
+     """
++    if dtypes.is_complex(self.dtype): return cx.abs_(self)
+     return self * self.sign()
+ 
++  @property
++  def real(self) -> Self:
++    """
++    The real part of the tensor, a float tensor of the same precision for a complex tensor.
++    """
++    return self.cast(real_dtype(self.dtype)) if dtypes.is_complex(self.dtype) else self
++
++  @property
++  def imag(self) -> Self:
++    """
++    The imaginary part of the tensor, a float tensor of the same precision for a complex tensor.
++    """
++    return self.alu(Ops.IMAG) if dtypes.is_complex(self.dtype) else self.const_like(0)
++
++  def conj(self) -> Self:
++    """
++    The complex conjugate of the tensor, element-wise. A real tensor is its own conjugate.
++    """
++    return cx.make(self.real, self.imag.alu(Ops.NEG)) if dtypes.is_complex(self.dtype) else self
++
++  conjugate = conj
++
+   def tan(self) -> Self:
+     """
+     Computes the tangent of the tensor element-wise.
+diff --git a/tinygrad/mixin/op.py b/tinygrad/mixin/op.py
+index b326301..b93bade 100644
+--- a/tinygrad/mixin/op.py
++++ b/tinygrad/mixin/op.py
+@@ -48,6 +48,7 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
+     """
+     # TODO: remove half once minimum python supports it
+     if self.dtype in (dtypes.half, dtypes.bfloat16, *dtypes.fp8s): return self.cast(dtypes.float32).tolist()
++    if self.dtype in dtypes.complexes and 0 not in self.shape: return self.numpy().tolist()
+     if 0 in self.shape:
+       assert all_int(self.shape), f"no data if shape is symbolic, {self.shape=}"
+       def _tolist(shape:tuple[int, ...]): return [_tolist(shape[1:]) for _ in range(shape[0])]
+@@ -537,7 +538,7 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
+     print(t.mean(axis=1).numpy())
+     ```
+     """
+-    output_dtype = self.dtype if dtypes.is_float(self.dtype) else dtypes.float32
++    output_dtype = self.dtype if dtypes.is_float(self.dtype) or dtypes.is_complex(self.dtype) else dtypes.float32
+     numerator = self.cast(sum_acc_dtype(self.commit_dtype())).sum(axis=axis, keepdim=keepdim)
+     denominator = prod([si for si, so in zip(self.shape, self.sum(axis=axis, keepdim=True).shape) if resolve(si != so)])
+     return numerator.div(denominator).cast(output_dtype)
+diff --git a/tinygrad/mixin/reduce.py b/tinygrad/mixin/reduce.py
+index 0f5ceb0..dc6caae 100644
+--- a/tinygrad/mixin/reduce.py
++++ b/tinygrad/mixin/reduce.py
+@@ -11,6 +11,7 @@ class ReduceMixin(MovementMixin):
+ 
+   def _reduce(self, op:Ops, axis:int|Sequence[int]|None=None, keepdim=False) -> Self:
+     self = self.cast(self.commit_dtype())
++    if op is Ops.MAX and dtypes.is_complex(self.dtype): raise TypeError("complex numbers are not ordered")
+     axis = tuple(self._resolve_dim(x) for x in (range(self.ndim) if axis is None else make_tuple(axis, 1)))
+     if self.ndim == 0: axis = ()
+     ret = self._rop(op, axis)
+diff --git a/tinygrad/renderer/cstyle.py b/tinygrad/renderer/cstyle.py
+index c2b93fc..1e4e04b 100644
+--- a/tinygrad/renderer/cstyle.py
++++ b/tinygrad/renderer/cstyle.py
+@@ -281,6 +281,28 @@ class CStyleLanguage(Renderer):
+               '\n'.join(inlines[b][1]) + "\n}" for b in bodies]
+     return self.render_kernel(*self._render(uops), uops+[u for b in inlines for u in b.src], prefix or None)
+ 
++def _c_float(v:float, dt:DType, ren) -> str:
++  # a finite value is its shortest round trip, the rest are builtins of the part's type
++  f32 = dt is dtypes.float32
++  if math.isnan(v): return ren.nan if f32 else '__builtin_nan("")'
++  if math.isinf(v): return f"{'' if v > 0 else '-'}{ren.infinity if f32 else '__builtin_inf()'}"
++  return f"{v!r}f" if f32 else repr(v)
++
++def _complex_helpers(uops:list[UOp]) -> list[str]:
++  # the product is the schoolbook one with every step rounded on its own, the way numpy computes it. the builtin would call into compiler-rt
++  ret = ["#pragma STDC FP_CONTRACT OFF"]
++  for name, ct, ft in (("f", "_Complex float", "float"), ("", "_Complex double", "double")):
++    if any(u.dtype is (dtypes.complex64 if name == "f" else dtypes.complex128) for u in uops):
++      ret.append(f"static inline {ct} tg_cmul{name}({ct} a, {ct} b) {{ {ft} ar = __real__ a, ai = __imag__ a, br = __real__ b, bi = __imag__ b; "
++                 f"{ft} t0 = ar*br, t1 = ai*bi, t2 = ar*bi, t3 = ai*br; return __builtin_complex(t0 - t1, t2 + t3); }}")
++  return ret if len(ret) > 1 else []
++
++pm_complex_const = PatternMatcher([
++  (UPat.cvar("c").cast(dtypes.complexes, name="x"), lambda ctx,x,c:
++   f"__builtin_complex({_c_float(c.val.real, (rt:=dtypes.float32 if x.dtype is dtypes.complex64 else dtypes.float64), ctx)}, "
++   f"{_c_float(c.val.imag, rt, ctx)})"),
++])
++
+ class ClangRenderer(CStyleLanguage):
+   float4 = "(float4)"
+   float4_style = ('{', '}')
+@@ -294,8 +316,11 @@ class ClangRenderer(CStyleLanguage):
+   # language options
+   barrier = "__atomic_thread_fence(__ATOMIC_SEQ_CST);"
+   buffer_suffix = " restrict"
+-  type_map = {**CStyleLanguage.type_map, dtypes.bool:"_Bool", dtypes.f16:"__fp16"}
++  type_map = {**CStyleLanguage.type_map, dtypes.bool:"_Bool", dtypes.f16:"__fp16", dtypes.c64:"_Complex float", dtypes.c128:"_Complex double"}
++  string_rewrite = pm_complex_const + base_rewrite
+   code_for_op = {**({k:v for k,v in CStyleLanguage.code_for_op.items() if k not in [Ops.EXP2, Ops.SIN, Ops.LOG2, Ops.RECIP]}),
++                 Ops.MUL: lambda a,b,dtype: f"tg_cmul{'f' if dtype is dtypes.c64 else ''}({a},{b})" if dtype in dtypes.complexes else f"({a}*{b})",
++                 Ops.IMAG: lambda x,dtype: f"(__imag__ {x})", Ops.COMPLEX: lambda a,b,dtype: f"__builtin_complex({a}, {b})",
+                  Ops.SQRT: lambda x,dtype: f"__builtin_sqrt({x})" if dtype == dtypes.float64 else f"__builtin_sqrtf({x})",
+                  Ops.TRUNC: lambda x,dtype: f"__builtin_trunc({x})" if dtype == dtypes.float64 else f"__builtin_truncf({x})",
+                  Ops.FDIV: lambda a,b,dtype: f"({a}/{b})"}
+@@ -310,7 +335,8 @@ class ClangRenderer(CStyleLanguage):
+     vec = self._render_dtype(dt, count, AddrSpace.REG)
+     return f"typedef {self.render_dtype(dt)} {vec} __attribute__((aligned({alignment}),ext_vector_type({count})));"
+ 
+-  def _render_defines(self, uops) -> list[str]: return [self.render_vector_prefix(dt, count) for dt, count in uops_to_dtypes(uops) if count > 1]
++  def _render_defines(self, uops) -> list[str]:
++    return _complex_helpers(uops) + [self.render_vector_prefix(dt, count) for dt, count in uops_to_dtypes(uops) if count > 1]
+   def _render_body(self, function_name, kernel, bufs, uops, pref=None) -> str: return super().render_kernel(function_name, kernel, bufs, uops, pref)
+   def _render_entry(self, function_name:str, bufs:list[tuple[str,tuple[UOp,bool]]]) -> str: return ""
+ 
+@@ -319,7 +345,8 @@ class ClangRenderer(CStyleLanguage):
+     return defines + "\n" + self._render_body(function_name, kernel, bufs, uops, prefix) + "\n" + self._render_entry(function_name, bufs)
+ 
+   def supported_dtypes(self):
+-    return {d for d in super().supported_dtypes() if (d != dtypes.bfloat16 or self.target.arch.startswith(("x86", "arm"))) and d not in dtypes.fp8s}
++    return {d for d in super().supported_dtypes() if (d != dtypes.bfloat16 or self.target.arch.startswith(("x86", "arm"))) and
++            d not in dtypes.fp8s} | set(dtypes.complexes)
+ 
+   def __init__(self, target:Target):
+     super().__init__(target)
+@@ -328,6 +355,7 @@ class ClangRenderer(CStyleLanguage):
+ 
+ class TCCRenderer(ClangRenderer):
+   supports_float4 = False
++  def supported_dtypes(self): return super().supported_dtypes() - set(dtypes.complexes)
+   string_rewrite = PatternMatcher([(UPat(Ops.BITCAST, name="x"), lambda ctx,x: None if x.addrspace in (AddrSpace.GLOBAL, AddrSpace.LOCAL) else
+     f"(union {{{ctx.render_type(x.src[0])} a; {ctx.render_type(x)} b;}}){{{ctx[x.src[0]]}}}.b")]) + base_rewrite
+   def __init__(self, target:Target):
+diff --git a/tinygrad/tensor.py b/tinygrad/tensor.py
+index 57effd1..407bb35 100644
+--- a/tinygrad/tensor.py
++++ b/tinygrad/tensor.py
+@@ -108,7 +108,7 @@ class Tensor(Mixin):
+     if data is None:
+       data = UOp.const(0.0, _dtype)
+     elif isinstance(data, ConstType):
+-      data = UOp.const(data, _dtype)
++      data = UOp.const(data, dtypes.complex64 if _dtype is None and isinstance(data, complex) else _dtype)
+     elif is_numpy_ndarray(data) and data.shape == ():
+       data = UOp.const(data.item(), _dtype or _from_np_dtype(data.dtype))
+     elif not isinstance(data, UOp):
+@@ -350,6 +350,9 @@ class Tensor(Mixin):
+     ```
+     """
+     if self.dtype in dtypes.weaks: return self.cast(self.commit_dtype()).data()
++    if self.dtype in dtypes.complexes:  # memoryview.cast has no complex formats, numpy supplies one
++      assert all_int(self.shape), f"no data if shape is symbolic, {self.shape=}"
++      return memoryview(self.numpy())
+     if 0 in self.shape: return memoryview(bytearray(0)).cast(self.dtype.fmt)  # type: ignore[arg-type,return-value]
+     assert all_int(self.shape), f"no data if shape is symbolic, {self.shape=}"
+     buf = self._buffer()
+diff --git a/tinygrad/uop/__init__.py b/tinygrad/uop/__init__.py
+index 5167e13..eeac69a 100644
+--- a/tinygrad/uop/__init__.py
++++ b/tinygrad/uop/__init__.py
+@@ -54,14 +54,14 @@ class Ops(FastEnum):
+ 
+   # UnaryOps
+   CAST = auto(); BITCAST = auto(); EXP2 = auto(); LOG2 = auto(); SIN = auto()
+-  SQRT = auto(); RECIP = auto(); NEG = auto(); TRUNC = auto()
++  SQRT = auto(); RECIP = auto(); NEG = auto(); TRUNC = auto(); IMAG = auto()
+ 
+   # BinaryOps
+   ADD = auto(); MUL = auto(); SHL = auto(); SHR = auto(); TRUNCDIV = auto(); MAX = auto(); TRUNCMOD = auto()
+   CMPLT = auto(); CMPNE = auto(); CMPEQ = auto()
+   XOR = auto(); OR = auto(); AND = auto()
+   THREEFRY = auto(); SUB = auto(); FDIV = auto(); POW = auto()
+-  DIV = auto(); MOD = auto()
++  DIV = auto(); MOD = auto(); COMPLEX = auto()
+ 
+   # TernaryOps
+   WHERE = auto(); MULACC = auto()
+@@ -95,9 +95,9 @@ class Ops(FastEnum):
+   PYLITERAL = auto()
+ 
+ class GroupOp:
+-  Unary = {Ops.EXP2, Ops.LOG2, Ops.SIN, Ops.SQRT, Ops.RECIP, Ops.NEG, Ops.TRUNC}
++  Unary = {Ops.EXP2, Ops.LOG2, Ops.SIN, Ops.SQRT, Ops.RECIP, Ops.NEG, Ops.TRUNC, Ops.IMAG}
+   Binary = {Ops.ADD, Ops.MUL, Ops.TRUNCDIV, Ops.MAX, Ops.TRUNCMOD, Ops.CMPLT, Ops.CMPNE, Ops.CMPEQ,
+-            Ops.XOR, Ops.SHL, Ops.SHR, Ops.OR, Ops.AND, Ops.THREEFRY, Ops.SUB, Ops.FDIV, Ops.POW, Ops.DIV, Ops.MOD}
++            Ops.XOR, Ops.SHL, Ops.SHR, Ops.OR, Ops.AND, Ops.THREEFRY, Ops.SUB, Ops.FDIV, Ops.POW, Ops.DIV, Ops.MOD, Ops.COMPLEX}
+   Ternary = {Ops.WHERE, Ops.MULACC}
+   ALU = set.union(Unary, Binary, Ternary)
+   Broadcastable = set.union(Binary, Ternary)
+@@ -134,6 +134,6 @@ class GroupOp:
+ 
+   # These can change the dtype to bool
+   Comparison = {Ops.CMPLT, Ops.CMPNE, Ops.CMPEQ}
+-  PromoteDType = Broadcastable - Comparison - {Ops.WHERE, Ops.THREEFRY, Ops.FDIV, Ops.SHL, Ops.SHR}
++  PromoteDType = Broadcastable - Comparison - {Ops.WHERE, Ops.THREEFRY, Ops.FDIV, Ops.SHL, Ops.SHR, Ops.COMPLEX}
+ 
+   All = set(Ops)
+diff --git a/tinygrad/uop/ops.py b/tinygrad/uop/ops.py
+index 6e9e1ac..5379b09 100644
+--- a/tinygrad/uop/ops.py
++++ b/tinygrad/uop/ops.py
+@@ -1,11 +1,11 @@
+ from __future__ import annotations
+ from typing import Any, Callable, cast, TYPE_CHECKING, Type, Sequence, Iterable, Final, Iterator
+-import sys, time, functools, itertools, math, operator, hashlib, os, types, pickle, pathlib, inspect, weakref, collections, struct
++import sys, ctypes, time, functools, itertools, math, operator, hashlib, os, types, pickle, pathlib, inspect, weakref, collections, struct
+ from dataclasses import dataclass, replace
+ from enum import Enum, auto
+ from tinygrad.uop import Ops, GroupOp
+ from tinygrad.dtype import ConstType, dtypes, DType, DTypeLike, truncate, least_upper_dtype, least_upper_float, Invalid, AddrSpace, strong_dtype
+-from tinygrad.dtype import PyConst, InvalidType, bitcast
++from tinygrad.dtype import PyConst, InvalidType, bitcast, real_dtype, complex_dtype
+ from tinygrad.helpers import ContextVar, all_int, prod, getenv, all_same, Context, partition, temp, unwrap, T, argfix, flatten
+ from tinygrad.helpers import PROFILE, dedup, cdiv, cmod, floordiv, floormod, diskcache_put, to_function_name, cpu_profile, TracingKey
+ from tinygrad.helpers import VIZ, SPEC, CAPTURE_PROCESS_REPLAY, DISALLOW_BROADCAST, get_shape, fully_flatten, to_tuple
+@@ -152,6 +152,10 @@ def dtype_from_uop(op:Ops, src:tuple[UOp,...], arg:Any) -> DType:
+       return b.dtype
+     case Ops.CMPLT | Ops.CMPNE | Ops.CMPEQ:
+       return dtypes.bool
++    case Ops.IMAG:
++      return real_dtype(src[0].dtype)
++    case Ops.COMPLEX:
++      return complex_dtype(promo_dtype(src))
+     case Ops.SIN | Ops.LOG2 | Ops.EXP2 | Ops.SQRT | Ops.RECIP:
+       return dtypes.bool if src[0].base.is_invalid else least_upper_float(src[0].dtype)
+     case Ops.WHERE:
+@@ -187,6 +191,7 @@ def dtype_from_uop(op:Ops, src:tuple[UOp,...], arg:Any) -> DType:
+       if isinstance(arg, bool): return dtypes.bool
+       if isinstance(arg, int): return dtypes.weakint
+       if isinstance(arg, float): return dtypes.weakfloat
++      if isinstance(arg, complex): return dtypes.complex128
+       raise TypeError(f"no dtype for CONST with arg {arg}")
+   raise RuntimeError(f"no dtype for {op} with arg {arg}")
+ 
+@@ -592,7 +597,8 @@ class UOp(Mixin, metaclass=UOpMetaClass):
+   @staticmethod
+   def const(b:ConstLike, dtype:DType|None=None):
+     if isinstance(b, UOp): return b if dtype is None else b.cast(dtype)
+-    if dtype is None or b is Invalid: dtype = dtypes.from_py(b)
++    # a bare python complex keeps its full precision like a weak float does, a Tensor makes it complex64 when nothing states the width
++    if dtype is None or b is Invalid: dtype = dtypes.complex128 if isinstance(b, complex) else dtypes.from_py(b)
+     # NOTE: it always has to be STACK now, even if they are all the same
+     if isinstance(b, tuple): return UOp.stack(*[UOp.const(c, dtype) for c in b])
+     # .cast folds away at exactly the dtypes a CONST derives (bool/weakint/weakfloat): bare there, the pair everywhere else
+@@ -826,9 +832,12 @@ class UOp(Mixin, metaclass=UOpMetaClass):
+     else:
+       # bfloat16 and fp8 have no struct format, so pack a float32 buffer and cast
+       bdtype = dtypes.float32 if dtype in [dtypes.bfloat16, *dtypes.fp8s] else dtype
+-      assert bdtype.fmt is not None, f"{bdtype=} has None fmt"
++      assert bdtype.fmt is not None or bdtype in dtypes.complexes, f"{bdtype=} has None fmt"
+       ret = UOp.new_buffer("PYTHON", prod(shape:=get_shape(x)), bdtype).reshape(shape)
+-      data = struct.pack(f"{prod(shape)}{bdtype.fmt}", *[truncate[bdtype](bdtype.const(xi)) for xi in fully_flatten(x)])
++      if bdtype in dtypes.complexes:  # a complex is stored as its real and imaginary part
++        vals = [bdtype.const(xi) for xi in fully_flatten(x)]
++        data = struct.pack(f"{2*len(vals)}{'f' if bdtype is dtypes.complex64 else 'd'}", *[p for v in vals for p in (v.real, v.imag)])
++      else: data = struct.pack(f"{prod(shape)}{bdtype.fmt}", *[truncate[bdtype](bdtype.const(xi)) for xi in fully_flatten(x)])
+     if not data: ret.buffer.allocate(memoryview(bytearray()))
+     else: (buf:=ret.buffer.ensure_allocated()).allocator._copyin(buf._buf, memoryview(data))
+     if ret.dtype != dtype: ret = ret.cast(dtype)
+@@ -1065,6 +1074,8 @@ class UOp(Mixin, metaclass=UOpMetaClass):
+   def vmax(self) -> PyConst: return self._min_max[1]
+   @functools.cached_property
+   def _min_max(self) -> tuple[PyConst, PyConst]:
++    # complex values are unordered, they bound nothing
++    if dtypes.is_complex(self.dtype): return -math.inf, math.inf
+     if self.op in GroupOp.Binary and not dtypes.is_float(self.dtype):
+       # operands are read at the dtype the op computes at (a comparison: their promotion), a weak const included
+       dt = promo_dtype(self.src) if self.op in GroupOp.Comparison else self.dtype
+@@ -1407,7 +1418,17 @@ def safe_pow(x, y):
+   except ZeroDivisionError: return math.inf
+   except ValueError: return math.inf if x > 0 else -math.inf
+ 
++def _round32(x:float) -> float: return ctypes.c_float(x).value
++def complex_mul(x:complex, y:complex, rnd:Callable=float) -> complex:
++  # the schoolbook product, each step rounded like the C kernel (and numpy) computes it
++  return complex(rnd(rnd(rnd(x.real*y.real) - rnd(x.imag*y.imag))), rnd(rnd(rnd(x.real*y.imag) + rnd(x.imag*y.real))))
++
++def safe_fdiv(x, y):
++  try: return x / y
++  except ZeroDivisionError: return math.nan if x == 0 or x != x else math.copysign(math.inf, x) * math.copysign(1, y)
++
+ python_alu: dict[Ops, Callable]  = {
++  Ops.FDIV: safe_fdiv,
+   Ops.LOG2: lambda x: math.log2(x) if x > 0 else -math.inf if x == 0 else math.nan, Ops.EXP2: safe_exp2,
+   Ops.SQRT: lambda x: math.sqrt(x) if x >= 0 else math.nan, Ops.RECIP: lambda x: 1/x if x != 0 else math.copysign(math.inf, x),
+   Ops.SIN: lambda x: math.sin(x) if not math.isinf(x) else math.nan, Ops.POW: safe_pow,
+@@ -1415,14 +1436,17 @@ python_alu: dict[Ops, Callable]  = {
+   Ops.NEG: operator.neg, Ops.ADD: operator.add, Ops.SUB: operator.sub, Ops.MUL: operator.mul, Ops.CMPNE: operator.ne, Ops.CMPLT: operator.lt,
+   Ops.XOR: operator.xor, Ops.OR: operator.or_, Ops.AND: operator.and_, Ops.SHR: operator.rshift, Ops.SHL: operator.lshift, Ops.MAX: max,
+   Ops.TRUNCMOD: cmod, Ops.TRUNCDIV: cdiv, Ops.DIV: floordiv, Ops.MOD: floormod,
+-  Ops.MULACC: lambda x,y,z: (x*y)+z, Ops.WHERE: lambda x,y,z: y if x else z, Ops.CMPEQ: operator.eq}
++  Ops.MULACC: lambda x,y,z: (x*y)+z, Ops.WHERE: lambda x,y,z: y if x else z, Ops.CMPEQ: operator.eq,
++  Ops.IMAG: lambda x: complex(x).imag, Ops.COMPLEX: lambda re,im: complex(re, im)}
+ 
+ def exec_alu(op:Ops, dtype:DType, operands):
+   if any(isinstance(x, tuple) for x in operands):
+     count = max(len(x) for x in operands if isinstance(x, tuple))
+     return tuple([exec_alu(op, dtype, [x[i] if isinstance(x, tuple) else x for x in operands]) for i in range(count)])
+   if op in GroupOp.Binary and Invalid in operands: return Invalid
+-  alu = python_alu[op](*operands)
++  if op is Ops.MUL and dtype in dtypes.complexes:
++    alu = complex_mul(*map(complex, operands), _round32 if dtype is dtypes.complex64 else float)
++  else: alu = python_alu[op](*operands)
+   return alu if alu is Invalid or (truncate_fxn:=truncate.get(dtype)) is None else truncate_fxn(alu)
+ 
+ # ***** pattern matcher *****
+diff --git a/tinygrad/uop/spec.py b/tinygrad/uop/spec.py
+index abcd89b..f177654 100644
+--- a/tinygrad/uop/spec.py
++++ b/tinygrad/uop/spec.py
+@@ -1,7 +1,7 @@
+ from tinygrad.uop.ops import PatternMatcher, UPat, GroupOp, Ops, UOp, AxisType, ParamArg, CallInfo, OPAQUE_CALL_BODIES, \
+   NativeInfo
+ from tinygrad.uop.uir import render_uir
+-from tinygrad.dtype import DType, dtypes, AddrSpace, Invalid, weak_dtype
++from tinygrad.dtype import DType, dtypes, AddrSpace, Invalid, weak_dtype, real_dtype
+ from tinygrad.helpers import DEBUG, Context, CHECK_OOB, all_same, is_image_shape, is_disk_device
+ 
+ # ***** uop helpers *****
+@@ -68,6 +68,8 @@ spec_shared = PatternMatcher([
+    matches_dtype(c, a.dtype) or c.dtype in (dtypes.uint, dtypes.weakint) or x.base.is_invalid),
+   (UPat((Ops.TRUNCDIV, Ops.TRUNCMOD, Ops.DIV, Ops.MOD), name="x"),
+    lambda x: None if dtypes.is_int(x.dtype) or any(s.base.is_invalid for s in x.src) else False),
++  (UPat(Ops.IMAG, name="x"), lambda x: dtypes.is_complex(x.src[0].dtype) and x.dtype == real_dtype(x.src[0].dtype)),
++  (UPat(Ops.COMPLEX, name="x"), lambda x: all(dtypes.is_float(y.dtype) for y in x.src) and len({y.dtype for y in x.src} - {dtypes.weakfloat}) <= 1),
+   (UPat(GroupOp.ALU, name="x"), lambda x: all(matches_dtype(y, x.dtype) or y.dtype == weak_dtype(x.dtype) for y in x.src)),
+ 
+   # CAST
+diff --git a/tinygrad/uop/symbolic.py b/tinygrad/uop/symbolic.py
+index d84e8ad..50e01bc 100644
+--- a/tinygrad/uop/symbolic.py
++++ b/tinygrad/uop/symbolic.py
+@@ -2,7 +2,7 @@
+ import math
+ from collections import defaultdict
+ from tinygrad.uop.ops import Ops, PatternMatcher, UPat, UOp, GroupOp, BottomUpGate, exec_alu, promo_dtype, identity_element
+-from tinygrad.dtype import PyConst, ConstFloat, dtypes, can_lossless_cast, Invalid, bitcast, truncate
++from tinygrad.dtype import PyConst, ConstFloat, ConstComplex, dtypes, can_lossless_cast, Invalid, bitcast, truncate
+ from tinygrad.helpers import partition, all_same, prod, flatten, IMAGE, dedup, ceildiv
+ from tinygrad.uop.divandmod import div_and_mod_symbolic
+ from tinygrad.uop.movement import mop_cleanup
+@@ -72,7 +72,7 @@ bare_const = UPat.any(UPat(Ops.CONST), UPat(Ops.STACK, src=UPat(Ops.CONST)))
+ casted_const = UPat.any(p:=UPat(Ops.CAST, src=(UPat(Ops.CONST),)), UPat(Ops.STACK, src=UPat.any(p, UPat(Ops.CONST, arg=Invalid))))
+ def const_arg(u:UOp):
+   if u.op is Ops.STACK: return tuple(const_arg(s) for s in u.src)
+-  return float(u.val) if isinstance(u.val, ConstFloat) else u.val
++  return float(u.val) if isinstance(u.val, ConstFloat) else complex(u.val) if isinstance(u.val, ConstComplex) else u.val
+ 
+ def lift_reduce_gate(red:UOp, cond:UOp, x:UOp, i:UOp) -> UOp|None:
+   # a REDUCE moves inside the gate clauses without its ranges: they invalidate every lane at once, so that gate lifts out
+@@ -152,9 +152,9 @@ sym_simple = pm_data_invalid + PatternMatcher([
+    lambda x: x.const_like(True, dtypes.bool)), # x == x -> True (only ints)
+   # ** constant folding **
+   # canonicalize casted CONST
+-  (UPat(Ops.CAST, dtypes.all, name="root", src=(UPat.cvar("c"),)), lambda root, c: root.const_like(c.val)),
++  (UPat(Ops.CAST, dtypes.all+dtypes.complexes, name="root", src=(UPat.cvar("c"),)), lambda root, c: root.const_like(c.val)),
+   # collapse committed const conversions
+-  (UPat(Ops.CAST, dtypes.all, name="root", src=(UPat(Ops.CAST, dtypes.all, src=(UPat(Ops.CONST, name="c"),)),)),
++  (UPat(Ops.CAST, dtypes.all+dtypes.complexes, name="root", src=(UPat(Ops.CAST, dtypes.all+dtypes.complexes, src=(UPat(Ops.CONST, name="c"),)),)),
+    lambda root,c: root.const_like(c.val)),
+   # one rule per spelling: bare has no width, a pair evaluates at its stated width, mixed commits to the promotion
+   # NOTE: THREEFRY(const,const) folds via its decomposition

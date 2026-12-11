@@ -1,0 +1,7 @@
+Cho phép giá trị func của Go đi sang Python trong các module do gopy sinh ra. Ví dụ, với `func Counter() func() int` trả về một closure đếm số lần gọi, `c = m.Counter()` ở Python phải cho ra một đối tượng gọi được, và lần gọi `c()` thứ hai trả về 2.
+
+Mọi chỗ một giá trị func đi từ Go sang Python đều phải cho ra đối tượng gọi được như vậy: kết quả của hàm và method (kể cả khi đi kèm `error`), field của struct, biến cấp package, phần tử của slice và array, giá trị của map, và tham số mà Go truyền cho một callback Python. Gọi đối tượng đó thì tham số và kết quả được chuyển đổi giống như khi gọi một hàm Go đã bind: `error` khác nil thì raise exception, con trỏ tới struct thành đối tượng bọc của gopy. Nếu kiểu func có tên và có method thì đối tượng đó cũng có các method ấy. Func nil thành `None`, và `None` thành func nil.
+
+Khi đối tượng đó được đưa ngược về Go, làm tham số func hoặc gán vào field, biến, phần tử slice hay map, Go phải nhận lại đúng giá trị func ban đầu chứ không phải một callback Python. Vì vậy Go giữ nó lại rồi gọi về sau, kể cả từ goroutine khác, vẫn cho kết quả đúng. Closure giữ trạng thái giữa các lần gọi và còn sống chừng nào Python còn giữ tham chiếu tới nó. Việc gán giữa func không tên và kiểu func có tên cùng chữ ký theo đúng luật gán của Go.
+
+Mọi điều trên phải đúng như nhau với mọi backend chọn bằng `GOPY_BACKEND` (`pybindgen`, `capi`, `cffi`, `pybind11`, `nanobind`): cùng một chương trình Python cho cùng output trên mọi backend, và output đó giống output của chương trình Go tương đương.

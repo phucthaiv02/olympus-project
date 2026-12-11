@@ -1,0 +1,3020 @@
+ cl/_testgo/bitfield/expect.txt         |  25 ++
+ cl/_testgo/bitfield/in.go              | 152 +++++++++++
+ cl/_testlibc/bitfield/expect.txt       |   9 +
+ cl/_testlibc/bitfield/in.go            | 312 +++++++++++++++++++++++
+ cl/_testlibc/bitfield/local/_wrap/bf.c | 179 +++++++++++++
+ cl/_testlibc/bitfield/local/decl.go    |  94 +++++++
+ cl/bitfield.go                         | 114 +++++++++
+ cl/compile.go                          |   1 +
+ cl/import.go                           |   3 +
+ doc/Type-Mapping-between-C-and-Go.md   |  39 +++
+ runtime/abi/field.go                   |  90 +++++++
+ runtime/abi/field_test.go              |  46 ++++
+ runtime/internal/lib/reflect/type.go   |   6 +-
+ runtime/internal/lib/reflect/value.go  |  56 +++-
+ runtime/internal/runtime/alg.go        |  42 ++-
+ ssa/abi/type.go                        |  33 ++-
+ ssa/abitype.go                         |  13 +-
+ ssa/bitfield.go                        | 453 +++++++++++++++++++++++++++++++++
+ ssa/bitfield_layout.go                 | 235 +++++++++++++++++
+ ssa/bitfield_layout_test.go            | 173 +++++++++++++
+ ssa/bitfield_source.go                 | 220 ++++++++++++++++
+ ssa/bitfield_test.go                   | 173 +++++++++++++
+ ssa/datastruct.go                      |   6 +
+ ssa/globals.go                         |   3 +
+ ssa/memory.go                          |  18 ++
+ ssa/package.go                         |   5 +
+ ssa/package_syntax.go                  |   3 +
+ ssa/type.go                            |  12 +
+ ssa/type_layout.go                     |   4 +
+ 29 files changed, 2505 insertions(+), 14 deletions(-)
+diff --git a/cl/_testgo/bitfield/expect.txt b/cl/_testgo/bitfield/expect.txt
+new file mode 100644
+index 0000000..e88d84f
+--- /dev/null
++++ b/cl/_testgo/bitfield/expect.txt
+@@ -0,0 +1,25 @@
++12 4 8
++16 8 8
++56 4 16 24 40
++{1 1 -2 0 6 5} [{1 0 0 0 0 0} {0 7 7 0 0 0} {0 0 0 0 63 -1}]
++{-3 true 511 31 -123456789012 200}
++{A:-3 B:false C:1 D:30 E:-15432098627 F:200}
++{0 {1 2 -2 0 6 5} 0 {-4 false 1 30 -15432098627 200} }
++2 1 1 2
++true 6 -2 -15432098627
++{1 7 -4 0 7 5} {1 7 -4 0 7 77}
++17 7
++7 7 -4 5
++[{0 0 0 0 0 0} {0 0 0 0 33 0} {0 0 0 0 0 0} {0 0 0 0 1 0}]
++{3 100} 2 3 100
++{1 2 -1 0 5 9} {1 2 -1 0 5 9}
++6 7 -4 false
++{1 1 -5 0 7 5}
++Ready uint32 bits:"1" 0
++Mode uint32 bits:"3" 0
++Delta int32 bits:"4" 0
++_ uint32 bits:"0" 4
++Level uint32 bits:"6" 4
++ID int32  8
++6 true false
++true false
+diff --git a/cl/_testgo/bitfield/in.go b/cl/_testgo/bitfield/in.go
+new file mode 100644
+index 0000000..04d778c
+--- /dev/null
++++ b/cl/_testgo/bitfield/in.go
+@@ -0,0 +1,152 @@
++// LITTEST darwin/arm64 linux/amd64 linux/arm64 windows/amd64 linux/386
++package main
++
++import (
++	"fmt"
++	"reflect"
++	"unsafe"
++)
++
++// Flags is struct { unsigned ready : 1, mode : 3; int delta : 4;
++// unsigned : 0; unsigned level : 6; int id; } in C.
++type Flags struct {
++	Ready uint32 `bits:"1"`
++	Mode  uint32 `bits:"3"`
++	Delta int32  `bits:"4"`
++	_     uint32 `bits:"0"`
++	Level uint32 `bits:"6"`
++	ID    int32
++}
++
++type Small struct {
++	A int8   `bits:"3"`
++	B bool   `bits:"1"`
++	C uint16 `bits:"9"`
++	D uint8  `bits:"5"`
++	E int64  `bits:"40"`
++	F uint8
++}
++
++type Wrap struct {
++	X  int8
++	F  Flags
++	Y  int16
++	S  Small
++	Zs string
++}
++
++type Plain struct {
++	Ready uint32
++	Mode  uint32
++	Delta int32
++	_     uint32
++	Level uint32
++	ID    int32
++}
++
++type Totaler interface{ Total() int32 }
++
++func (f Flags) Total() int32 { return int32(f.Ready+f.Mode+f.Level) + f.Delta + f.ID }
++func (f *Flags) Bump()       { f.Level++; f.Mode += 2 }
++func gen[T any](x T) T       { return x }
++func pass(f Flags) Flags     { f.Level++; return f }
++func sum[T ~uint32](x ...T) T {
++	var s T
++	for _, v := range x {
++		s += v
++	}
++	return s
++}
++
++var G = Flags{Ready: 1, Mode: 9, Delta: -2, Level: 70, ID: 5}
++var GA = [3]Flags{{Ready: 1}, {Mode: 7, Delta: 7}, {Level: 63, ID: -1}}
++
++// A bit-field load is a load of the bytes holding it, followed by a shift
++// and a mask; a store keeps the neighbouring bits.
++// CHECK-LABEL: define i32 @main.level(ptr %0){{.*}} {
++// CHECK: load i{{[0-9]+}}, ptr %{{[0-9]+}}, align 1
++// CHECK: ret i32
++func level(f *Flags) uint32 { return f.Level }
++
++// CHECK-LABEL: define void @main.setMode(ptr %0, i32 %1){{.*}} {
++// CHECK: load i{{[0-9]+}}, ptr %{{[0-9]+}}, align 1
++// CHECK: and i{{[0-9]+}}
++// CHECK: store i{{[0-9]+}} %{{[0-9]+}}, ptr %{{[0-9]+}}, align 1
++func setMode(f *Flags, m uint32) { f.Mode = m }
++
++func main() {
++	var w Wrap
++	fmt.Println(unsafe.Sizeof(Flags{}), unsafe.Alignof(Flags{}), unsafe.Offsetof(Flags{}.ID))
++	fmt.Println(unsafe.Sizeof(Small{}), unsafe.Alignof(Small{}), unsafe.Offsetof(Small{}.F))
++	fmt.Println(unsafe.Sizeof(w), unsafe.Offsetof(w.F), unsafe.Offsetof(w.Y), unsafe.Offsetof(w.S), unsafe.Offsetof(w.Zs))
++	fmt.Println(G, GA)
++
++	var s Small
++	s.A = -3
++	s.B = true
++	s.C = 511
++	s.D = 31
++	s.E = -123456789012
++	s.F = 200
++	fmt.Println(s)
++	s.A = 5
++	s.C += 2
++	s.D <<= 1
++	s.E >>= 3
++	s.B = !s.B
++	fmt.Printf("%+v\n", s)
++	w.F = G
++	w.S = s
++	w.F.Mode = 2
++	w.S.A--
++	fmt.Println(w)
++
++	m := map[Flags]int{}
++	m[G] = 1
++	k := G
++	k.ID = 77
++	m[k] = 2
++	fmt.Println(len(m), m[G], m[Flags{Ready: 1, Mode: 1, Delta: -2, Level: 6, ID: 5}], m[k])
++	var i any = G
++	fmt.Println(i == any(G), i.(Flags).Level, gen(G).Delta, gen(s).E)
++
++	ps := []*Flags{&G, &k}
++	for _, p := range ps {
++		p.Mode |= 4
++		p.Delta *= 2
++		p.Bump()
++	}
++	fmt.Println(G, k)
++	var t Totaler = pass(G)
++	fmt.Println(t.Total(), level(&G))
++	setMode(&G, 0xff)
++	fmt.Println(G.Mode, G.Level, G.Delta, G.ID)
++
++	sl := make([]Flags, 3)
++	sl[1].Level = 33
++	sl = append(sl, Flags{Level: 1})
++	fmt.Println(sl)
++
++	type Local struct {
++		a uint8 `bits:"2"`
++		b uint8 `bits:"7"`
++	}
++	l := Local{3, 100}
++	fmt.Println(l, unsafe.Sizeof(l), l.a, l.b)
++
++	p := Plain(Flags{Ready: 1, Mode: 2, Delta: -1, Level: 5, ID: 9})
++	fmt.Println(p, Flags(p))
++
++	rv := reflect.ValueOf(&G).Elem()
++	fmt.Println(rv.NumField(), rv.Field(1).Uint(), rv.Field(2).Int(), rv.Field(0).CanAddr())
++	rv.Field(2).SetInt(-5)
++	rv.Field(1).SetUint(33)
++	fmt.Println(G)
++	rt := rv.Type()
++	for i := 0; i < rt.NumField(); i++ {
++		f := rt.Field(i)
++		fmt.Println(f.Name, f.Type, f.Tag, f.Offset)
++	}
++	fmt.Println(sum(uint32(1), 2, 3), reflect.DeepEqual(GA, GA), reflect.DeepEqual(G, k))
++	fmt.Println(GA == [3]Flags{{Ready: 1}, {Mode: 7, Delta: 7}, {Level: 63, ID: -1}}, GA[0] == GA[1])
++}
+diff --git a/cl/_testlibc/bitfield/expect.txt b/cl/_testlibc/bitfield/expect.txt
+new file mode 100644
+index 0000000..11d80d1
+--- /dev/null
++++ b/cl/_testlibc/bitfield/expect.txt
+@@ -0,0 +1,9 @@
++true true true
++true true true
++true true true true true
++12 16 32
++[true false false false true false false false true true true true] [true true true true true true true true true false false false false false false false]
++mismatches: 0
++{0 4 -1 0 18 217} {-3 true 89 23 346179692021 52}
++{-39 287955 5 223 18446744073703440560 8.18921571464551e+18 82 0 89 189 104}
++{1 7 -6 0 48 434} {-1 false 389 16 -60972551718 53}
+diff --git a/cl/_testlibc/bitfield/in.go b/cl/_testlibc/bitfield/in.go
+new file mode 100644
+index 0000000..3f8d265
+--- /dev/null
++++ b/cl/_testlibc/bitfield/in.go
+@@ -0,0 +1,312 @@
++// LITTEST
++// Scope: common
++package main
++
++import (
++	"fmt"
++	"unsafe"
++
++	"github.com/xgo-dev/llgo/cl/_testlibc/bitfield/local"
++)
++
++type rng uint64
++
++func (r *rng) next() int64 {
++	x := uint64(*r)
++	x ^= x << 13
++	x ^= x >> 7
++	x ^= x << 17
++	*r = rng(x)
++	return int64(x)
++}
++
++func b2i(b bool) int64 {
++	if b {
++		return 1
++	}
++	return 0
++}
++
++func bytesOf[T any](p *T) []byte {
++	return unsafe.Slice((*byte)(unsafe.Pointer(p)), unsafe.Sizeof(*p))
++}
++
++// Padding bytes of a struct are not part of its value and do not survive
++// a copy. A mask lists the bytes that hold fields; C tells where they are.
++func maskOf[T any](n int, set func(p *T, i int32, v int64)) []bool {
++	var z T
++	b := bytesOf(&z)
++	mask := make([]bool, len(b))
++	for i := int32(0); i < int32(n); i++ {
++		for j := range b {
++			b[j] = 0
++		}
++		set(&z, i, -1)
++		for j := range b {
++			if b[j] != 0 {
++				mask[j] = true
++			}
++		}
++	}
++	return mask
++}
++
++var masks = map[string][]bool{}
++
++func same[T any](what string, a, b *T) int {
++	x, y := bytesOf(a), bytesOf(b)
++	mask := masks[what]
++	for i := range x {
++		if mask != nil && !mask[i] {
++			continue
++		}
++		if x[i] != y[i] {
++			fmt.Printf("%s: byte %d differs: Go %#x, C %#x\n", what, i, x[i], y[i])
++			return 1
++		}
++	}
++	return 0
++}
++
++func flagsSet(f *local.Flags, i int, v int64) {
++	switch i {
++	case 0:
++		f.Ready = uint32(v)
++	case 1:
++		f.Mode = uint32(v)
++	case 2:
++		f.Delta = int32(v)
++	case 3:
++		f.Level = uint32(v)
++	case 4:
++		f.ID = int32(v)
++	}
++}
++
++func flagsGet(f *local.Flags, i int) int64 {
++	switch i {
++	case 0:
++		return int64(f.Ready)
++	case 1:
++		return int64(f.Mode)
++	case 2:
++		return int64(f.Delta)
++	case 3:
++		return int64(f.Level)
++	}
++	return int64(f.ID)
++}
++
++func smallSet(s *local.Small, i int, v int64) {
++	switch i {
++	case 0:
++		s.A = int8(v)
++	case 1:
++		s.B = v != 0
++	case 2:
++		s.C = uint16(v)
++	case 3:
++		s.D = uint8(v)
++	case 4:
++		s.E = v
++	case 5:
++		s.F = uint8(v)
++	}
++}
++
++func smallGet(s *local.Small, i int) int64 {
++	switch i {
++	case 0:
++		return int64(s.A)
++	case 1:
++		return b2i(s.B)
++	case 2:
++		return int64(s.C)
++	case 3:
++		return int64(s.D)
++	case 4:
++		return s.E
++	}
++	return int64(s.F)
++}
++
++func mixSet(m *local.Mix, i int, v int64) {
++	switch i {
++	case 0:
++		m.Tag = int8(v)
++	case 1:
++		m.X = int32(v)
++	case 2:
++		m.Y = uint8(v)
++	case 3:
++		m.Z = int16(v)
++	case 4:
++		m.W = uint64(v)
++	case 5:
++		m.D = float64(v)
++	case 6:
++		m.U = uint32(v)
++	case 7:
++		m.V = uint32(v)
++	case 8:
++		m.Q = v
++	case 9:
++		m.Last = uint8(v)
++	}
++}
++
++func mixGet(m *local.Mix, i int) int64 {
++	switch i {
++	case 0:
++		return int64(m.Tag)
++	case 1:
++		return int64(m.X)
++	case 2:
++		return int64(m.Y)
++	case 3:
++		return int64(m.Z)
++	case 4:
++		return int64(m.W)
++	case 5:
++		return int64(m.D)
++	case 6:
++		return int64(m.U)
++	case 7:
++		return int64(m.V)
++	case 8:
++		return m.Q
++	}
++	return int64(m.Last)
++}
++
++func flagsNext(f local.Flags) local.Flags {
++	f.Ready ^= 1
++	f.Mode += 3
++	f.Delta -= 5
++	f.Level += 30
++	f.ID *= 2
++	return f
++}
++
++func smallNext(s local.Small) local.Small {
++	s.A += 2
++	s.B = !s.B
++	s.C += 300
++	s.D -= 7
++	s.E = s.E*3 - 5
++	s.F++
++	return s
++}
++
++func mixNext(m local.Mix) local.Mix {
++	m.Tag++
++	m.X -= 12345
++	m.Y += 5
++	m.Z *= 3
++	m.W = m.W*3 + 1
++	m.D += 0.5
++	m.U += 100
++	m.V += 400
++	m.Q = -m.Q
++	m.Last += 9
++	return m
++}
++
++// CHECK-LABEL: define void @main.main(){{.*}} {
++func main() {
++	var f local.Flags
++	var s local.Small
++	var m local.Mix
++	fmt.Println(unsafe.Sizeof(f) == local.Sizeof(0), unsafe.Alignof(f) == local.Alignof(0), unsafe.Offsetof(f.ID) == local.Offsetof(0, 0))
++	fmt.Println(unsafe.Sizeof(s) == local.Sizeof(1), unsafe.Alignof(s) == local.Alignof(1), unsafe.Offsetof(s.F) == local.Offsetof(1, 0))
++	fmt.Println(unsafe.Sizeof(m) == local.Sizeof(2), unsafe.Alignof(m) == local.Alignof(2),
++		unsafe.Offsetof(m.Tag) == local.Offsetof(2, 0), unsafe.Offsetof(m.D) == local.Offsetof(2, 1), unsafe.Offsetof(m.Last) == local.Offsetof(2, 2))
++	fmt.Println(unsafe.Sizeof(f), unsafe.Sizeof(s), unsafe.Sizeof(m))
++
++	masks["flags"] = maskOf(5, local.FlagsSet)
++	masks["small"] = maskOf(6, local.SmallSet)
++	masks["mix"] = maskOf(10, local.MixSet)
++	fmt.Println(masks["flags"], masks["small"])
++
++	bad := 0
++	r := rng(0x9e3779b97f4a7c15)
++	var cf, cs, cm = f, s, m
++	for step := 0; step < 3000; step++ {
++		v := r.next()
++		switch r.next() & 3 {
++		case 0:
++			v &= 0xff
++		case 1:
++			v >>= 40
++		}
++		i := int(uint64(r.next()) % 5)
++		flagsSet(&f, i, v)
++		local.FlagsSet(&cf, int32(i), v)
++		bad += same("flags", &f, &cf)
++		for j := 0; j < 5; j++ {
++			if flagsGet(&f, j) != local.FlagsGet(&cf, int32(j)) {
++				bad++
++			}
++		}
++		i = int(uint64(r.next()) % 6)
++		smallSet(&s, i, v)
++		local.SmallSet(&cs, int32(i), v)
++		bad += same("small", &s, &cs)
++		for j := 0; j < 6; j++ {
++			if smallGet(&s, j) != local.SmallGet(&cs, int32(j)) {
++				bad++
++			}
++		}
++		i = int(uint64(r.next()) % 10)
++		mixSet(&m, i, v)
++		local.MixSet(&cm, int32(i), v)
++		bad += same("mix", &m, &cm)
++		for j := 0; j < 10; j++ {
++			if mixGet(&m, j) != local.MixGet(&cm, int32(j)) {
++				bad++
++			}
++		}
++		if step%100 == 0 {
++			// Structs travel by value in both directions.
++			// Padding bits of a struct copied by C are unspecified: compare
++			// the named fields only.
++			bad += differ("flags next", flagsNext(f), local.FlagsNext(f))
++			bad += differ("small next", smallNext(s), local.SmallNext(s))
++			bad += differ("mix next", mixNext(m), local.MixNext(m))
++			if flagsTotalGo(f) != local.FlagsTotal(f) {
++				bad++
++			}
++			if smallTotalGo(&s) != local.SmallTotal(&s) {
++				bad++
++			}
++			// ... and through pointers.
++			f2, s2, m2 := f, s, m
++			local.FlagsBump(&f2)
++			local.SmallBump(&s2)
++			local.MixBump(&m2)
++			bad += differ("flags bump", f2, flagsNext(f))
++			bad += differ("small bump", s2, smallNext(s))
++			bad += differ("mix bump", m2, mixNext(m))
++		}
++	}
++	fmt.Println("mismatches:", bad)
++	fmt.Println(f, s)
++	fmt.Println(m)
++	fmt.Println(local.FlagsNext(f), local.SmallNext(s))
++}
++
++func differ[T comparable](what string, a, b T) int {
++	if a != b {
++		fmt.Printf("%s: %v != %v\n", what, a, b)
++		return 1
++	}
++	return 0
++}
++
++func flagsTotalGo(f local.Flags) int32 {
++	return int32(f.Ready) + int32(f.Mode) + f.Delta + int32(f.Level) + f.ID
++}
++
++func smallTotalGo(s *local.Small) int64 {
++	return int64(s.A) + b2i(s.B) + int64(s.C) + int64(s.D) + s.E + int64(s.F)
++}
+diff --git a/cl/_testlibc/bitfield/local/_wrap/bf.c b/cl/_testlibc/bitfield/local/_wrap/bf.c
+new file mode 100644
+index 0000000..6effd7a
+--- /dev/null
++++ b/cl/_testlibc/bitfield/local/_wrap/bf.c
+@@ -0,0 +1,179 @@
++#include <stddef.h>
++#include <string.h>
++
++struct Flags {
++	unsigned ready : 1, mode : 3;
++	int delta : 4;
++	unsigned : 0;
++	unsigned level : 6;
++	int id;
++};
++
++struct Small {
++	signed char a : 3;
++	_Bool b : 1;
++	unsigned short c : 9;
++	unsigned char d : 5;
++	long long e : 40;
++	unsigned char f;
++};
++
++struct Mix {
++	char tag;
++	int x : 20;
++	unsigned char y : 3;
++	short z : 9;
++	unsigned long long w : 64;
++	double d;
++	unsigned u : 7;
++	unsigned : 5;
++	unsigned v : 9;
++	long long q : 33;
++	unsigned char last;
++};
++
++size_t bf_sizeof(int t) {
++	switch (t) {
++	case 0: return sizeof(struct Flags);
++	case 1: return sizeof(struct Small);
++	case 2: return sizeof(struct Mix);
++	}
++	return 0;
++}
++
++size_t bf_alignof(int t) {
++	switch (t) {
++	case 0: return _Alignof(struct Flags);
++	case 1: return _Alignof(struct Small);
++	case 2: return _Alignof(struct Mix);
++	}
++	return 0;
++}
++
++size_t bf_offsetof(int t, int i) {
++	switch (t * 16 + i) {
++	case 0 * 16 + 0: return offsetof(struct Flags, id);
++	case 1 * 16 + 0: return offsetof(struct Small, f);
++	case 2 * 16 + 0: return offsetof(struct Mix, tag);
++	case 2 * 16 + 1: return offsetof(struct Mix, d);
++	case 2 * 16 + 2: return offsetof(struct Mix, last);
++	}
++	return 0;
++}
++
++void flags_set(struct Flags *s, int i, long long v) {
++	switch (i) {
++	case 0: s->ready = v; break;
++	case 1: s->mode = v; break;
++	case 2: s->delta = v; break;
++	case 3: s->level = v; break;
++	case 4: s->id = v; break;
++	}
++}
++
++long long flags_get(const struct Flags *s, int i) {
++	switch (i) {
++	case 0: return s->ready;
++	case 1: return s->mode;
++	case 2: return s->delta;
++	case 3: return s->level;
++	case 4: return s->id;
++	}
++	return 0;
++}
++
++void small_set(struct Small *s, int i, long long v) {
++	switch (i) {
++	case 0: s->a = v; break;
++	case 1: s->b = v; break;
++	case 2: s->c = v; break;
++	case 3: s->d = v; break;
++	case 4: s->e = v; break;
++	case 5: s->f = v; break;
++	}
++}
++
++long long small_get(const struct Small *s, int i) {
++	switch (i) {
++	case 0: return s->a;
++	case 1: return s->b;
++	case 2: return s->c;
++	case 3: return s->d;
++	case 4: return s->e;
++	case 5: return s->f;
++	}
++	return 0;
++}
++
++void mix_set(struct Mix *s, int i, long long v) {
++	switch (i) {
++	case 0: s->tag = v; break;
++	case 1: s->x = v; break;
++	case 2: s->y = v; break;
++	case 3: s->z = v; break;
++	case 4: s->w = v; break;
++	case 5: s->d = v; break;
++	case 6: s->u = v; break;
++	case 7: s->v = v; break;
++	case 8: s->q = v; break;
++	case 9: s->last = v; break;
++	}
++}
++
++long long mix_get(const struct Mix *s, int i) {
++	switch (i) {
++	case 0: return s->tag;
++	case 1: return s->x;
++	case 2: return s->y;
++	case 3: return s->z;
++	case 4: return (long long)s->w;
++	case 5: return (long long)s->d;
++	case 6: return s->u;
++	case 7: return s->v;
++	case 8: return s->q;
++	case 9: return s->last;
++	}
++	return 0;
++}
++
++/* By value in, by value out: the result differs from the argument. */
++struct Flags flags_next(struct Flags f) {
++	f.ready ^= 1;
++	f.mode += 3;
++	f.delta -= 5;
++	f.level += 30;
++	f.id *= 2;
++	return f;
++}
++
++struct Small small_next(struct Small s) {
++	s.a += 2;
++	s.b = !s.b;
++	s.c += 300;
++	s.d -= 7;
++	s.e = s.e * 3 - 5;
++	s.f += 1;
++	return s;
++}
++
++struct Mix mix_next(struct Mix m) {
++	m.tag += 1;
++	m.x -= 12345;
++	m.y += 5;
++	m.z *= 3;
++	m.w = m.w * 3 + 1;
++	m.d += 0.5;
++	m.u += 100;
++	m.v += 400;
++	m.q = -m.q;
++	m.last += 9;
++	return m;
++}
++
++/* Through a pointer. */
++void flags_bump(struct Flags *f) { *f = flags_next(*f); }
++void small_bump(struct Small *s) { *s = small_next(*s); }
++void mix_bump(struct Mix *m) { *m = mix_next(*m); }
++
++int flags_total(struct Flags f) { return f.ready + f.mode + f.delta + f.level + f.id; }
++long long small_total(const struct Small *s) { return s->a + s->b + s->c + s->d + s->e + s->f; }
+diff --git a/cl/_testlibc/bitfield/local/decl.go b/cl/_testlibc/bitfield/local/decl.go
+new file mode 100644
+index 0000000..efd87a6
+--- /dev/null
++++ b/cl/_testlibc/bitfield/local/decl.go
+@@ -0,0 +1,94 @@
++package local
++
++import _ "unsafe"
++
++const (
++	LLGoFiles   = "_wrap/bf.c"
++	LLGoPackage = "link"
++)
++
++// struct Flags { unsigned ready : 1, mode : 3; int delta : 4; unsigned : 0;
++//
++//	unsigned level : 6; int id; };
++type Flags struct {
++	Ready uint32 `bits:"1"`
++	Mode  uint32 `bits:"3"`
++	Delta int32  `bits:"4"`
++	_     uint32 `bits:"0"`
++	Level uint32 `bits:"6"`
++	ID    int32
++}
++
++type Small struct {
++	A int8   `bits:"3"`
++	B bool   `bits:"1"`
++	C uint16 `bits:"9"`
++	D uint8  `bits:"5"`
++	E int64  `bits:"40"`
++	F uint8
++}
++
++type Mix struct {
++	Tag  int8
++	X    int32  `bits:"20"`
++	Y    uint8  `bits:"3"`
++	Z    int16  `bits:"9"`
++	W    uint64 `bits:"64"`
++	D    float64
++	U    uint32 `bits:"7"`
++	_    uint32 `bits:"5"`
++	V    uint32 `bits:"9"`
++	Q    int64  `bits:"33"`
++	Last uint8
++}
++
++//go:linkname Sizeof C.bf_sizeof
++func Sizeof(t int32) uintptr
++
++//go:linkname Alignof C.bf_alignof
++func Alignof(t int32) uintptr
++
++//go:linkname Offsetof C.bf_offsetof
++func Offsetof(t, i int32) uintptr
++
++//go:linkname FlagsSet C.flags_set
++func FlagsSet(s *Flags, i int32, v int64)
++
++//go:linkname FlagsGet C.flags_get
++func FlagsGet(s *Flags, i int32) int64
++
++//go:linkname SmallSet C.small_set
++func SmallSet(s *Small, i int32, v int64)
++
++//go:linkname SmallGet C.small_get
++func SmallGet(s *Small, i int32) int64
++
++//go:linkname MixSet C.mix_set
++func MixSet(s *Mix, i int32, v int64)
++
++//go:linkname MixGet C.mix_get
++func MixGet(s *Mix, i int32) int64
++
++//go:linkname FlagsNext C.flags_next
++func FlagsNext(f Flags) Flags
++
++//go:linkname SmallNext C.small_next
++func SmallNext(s Small) Small
++
++//go:linkname MixNext C.mix_next
++func MixNext(m Mix) Mix
++
++//go:linkname FlagsBump C.flags_bump
++func FlagsBump(f *Flags)
++
++//go:linkname SmallBump C.small_bump
++func SmallBump(s *Small)
++
++//go:linkname MixBump C.mix_bump
++func MixBump(m *Mix)
++
++//go:linkname FlagsTotal C.flags_total
++func FlagsTotal(f Flags) int32
++
++//go:linkname SmallTotal C.small_total
++func SmallTotal(s *Small) int64
+diff --git a/cl/bitfield.go b/cl/bitfield.go
+new file mode 100644
+index 0000000..5fa98bd
+--- /dev/null
++++ b/cl/bitfield.go
+@@ -0,0 +1,114 @@
++/*
++ * Copyright (c) 2026 The XGo Authors (xgo.dev). All rights reserved.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package cl
++
++import (
++	"fmt"
++	"go/ast"
++	"go/token"
++	"reflect"
++	"strconv"
++	"strings"
++
++	llssa "github.com/xgo-dev/llgo/ssa"
++	"golang.org/x/tools/go/ssa"
++)
++
++// collectBitfieldStructs registers the structs declaring C bit-fields
++// (fields tagged `bits:"N"`). The type checker asks types.Sizes for struct
++// offsets with field lists only, so the widths must be known beforehand.
++func collectBitfieldStructs(prog llssa.Program, fset *token.FileSet, files []*ast.File) error {
++	var err error
++	for _, file := range files {
++		ast.Inspect(file, func(n ast.Node) bool {
++			st, ok := n.(*ast.StructType)
++			if !ok || st.Fields == nil || err != nil {
++				return err == nil
++			}
++			var bits []int
++			var first token.Pos
++			found := false
++			for _, field := range st.Fields.List {
++				w := -1
++				if field.Tag != nil && strings.Contains(field.Tag.Value, "bits:") {
++					if tag, uerr := strconv.Unquote(field.Tag.Value); uerr == nil {
++						if v, has := reflect.StructTag(tag).Lookup("bits"); has {
++							n, aerr := strconv.Atoi(v)
++							if aerr != nil || n < 0 {
++								err = fmt.Errorf("%s: invalid bit-field width %q", fset.Position(field.Tag.Pos()), v)
++								return false
++							}
++							w = n
++							found = true
++						}
++					}
++				}
++				count := len(field.Names)
++				if count == 0 {
++					count = 1
++					if !first.IsValid() {
++						first = embeddedStructFieldPos(field.Type)
++					}
++				} else if !first.IsValid() {
++					first = field.Names[0].Pos()
++				}
++				if w == 0 {
++					for _, name := range field.Names {
++						if name.Name != "_" {
++							err = fmt.Errorf("%s: zero-width bit-field %s must be blank", fset.Position(name.Pos()), name.Name)
++							return false
++						}
++					}
++				}
++				for i := 0; i < count; i++ {
++					bits = append(bits, w)
++				}
++			}
++			if found {
++				prog.SetBitfieldStruct(first, bits)
++			}
++			return true
++		})
++	}
++	return err
++}
++
++// checkBitfieldAddr rejects uses of the address of a bit-field: it has none.
++// FieldAddr of a bit-field may only feed loads and stores.
++func (p *context) checkBitfieldAddr(v *ssa.FieldAddr) {
++	_, st, ok := fieldAddrStruct(v)
++	if !ok || !llssa.IsBitfield(st, v.Field) {
++		return
++	}
++	if refs := v.Referrers(); refs != nil {
++		for _, ref := range *refs {
++			switch ref := ref.(type) {
++			case *ssa.DebugRef:
++				continue
++			case *ssa.UnOp:
++				if ref.Op == token.MUL && ref.X == v {
++					continue
++				}
++			case *ssa.Store:
++				if ref.Addr == v && ref.Val != v {
++					continue
++				}
++			}
++			panic(fmt.Sprintf("%v: cannot take the address of bit-field %s", p.fset.Position(v.Pos()), st.Field(v.Field).Name()))
++		}
++	}
++}
+diff --git a/cl/compile.go b/cl/compile.go
+index 029dd76..942ce8f 100644
+--- a/cl/compile.go
++++ b/cl/compile.go
+@@ -2124,6 +2124,7 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue
+ 			ret = b.ConvertEx(p.type_(t, llssa.GoDecl), x, !p.stackStorage(v))
+ 		}
+ 	case *ssa.FieldAddr:
++		p.checkBitfieldAddr(v)
+ 		x := p.compileValue(b, v.X)
+ 		p.recordPanicSite(b, v.Pos())
+ 		if p.isAddressOfFieldAddr(v) {
+diff --git a/cl/import.go b/cl/import.go
+index 4b18792..0426d71 100644
+--- a/cl/import.go
++++ b/cl/import.go
+@@ -1040,6 +1040,9 @@ func ParsePkgSyntaxWithOptions(prog llssa.Program, fset *token.FileSet, pkg *typ
+ 	if err := validateInternalDirectives(fset, pkg.Path(), files, options.AllowInternalDirectives); err != nil {
+ 		return err
+ 	}
++	if err := collectBitfieldStructs(prog, fset, files); err != nil {
++		return err
++	}
+ 	ctx := &context{prog: prog, options: options}
+ 	pkgPath := llssa.PathOf(pkg)
+ 	cPkg := IsCPackage(pkg.Name())
+diff --git a/doc/Type-Mapping-between-C-and-Go.md b/doc/Type-Mapping-between-C-and-Go.md
+index e19e186..e453fa4 100644
+--- a/doc/Type-Mapping-between-C-and-Go.md
++++ b/doc/Type-Mapping-between-C-and-Go.md
+@@ -27,6 +27,45 @@ Type Mapping between C and Go
+ | func ptr (in parameter) | func | LLGo knows `func ptr` in C function parameters is `func ptr` not `closure` |
+ | func ptr (in struct) | c.Pointer | C `func ptr` not Go `func()` |
+ | struct | struct | |
++| bit-field `T x : N` | field `x T` with tag `bits:"N"` | see [Bit-fields](#bit-fields) |
++
++## Bit-fields
++
++A Go struct field tagged `bits:"N"` is a C bit-field of N bits. The field type
++must be a signed or unsigned integer type or `bool`, and N ranges from 1 to
++the number of bits of the type. A blank field `_` tagged `bits:"0"` is a
++zero-width bit-field: it makes the next bit-field start a new storage unit.
++A blank field with a nonzero width is an unnamed bit-field.
++
++```go
++// struct { unsigned ready : 1, mode : 3; int delta : 4; unsigned : 0;
++//          unsigned level : 6; int id; };
++type Flags struct {
++	Ready uint32 `bits:"1"`
++	Mode  uint32 `bits:"3"`
++	Delta int32  `bits:"4"`
++	_     uint32 `bits:"0"`
++	Level uint32 `bits:"6"`
++	ID    int32
++}
++```
++
++The struct is laid out as clang lays out the C struct on the target: the size
++and alignment of the struct and the offsets of ordinary fields match C, so it
++can be passed to and returned from C functions, by value or by pointer. Reading
++a signed bit-field sign-extends it. Writing a bit-field keeps its low N bits and
++leaves the other bits of the storage unit unchanged.
++
++Otherwise a struct with bit-fields is an ordinary Go type. Two values are equal,
++and hash to the same map key, if and only if their named fields are equal;
++padding and unnamed bits are ignored. Notes:
++
++- A bit-field has no address: taking it with `&` is not supported.
++- `reflect` reads and writes a bit-field through `Value.Field`; such a
++  `Value` reports `CanAddr() == false`, and `StructField.Offset` is the offset of
++  the first byte holding the bits.
++- `unsafe.Offsetof` of a bit-field yields the offset of its first byte.
++- Only little-endian targets are supported.
+ 
+ ## Reflection of native callback slices
+ 
+diff --git a/runtime/abi/field.go b/runtime/abi/field.go
+index cc806a2..282f33c 100644
+--- a/runtime/abi/field.go
++++ b/runtime/abi/field.go
+@@ -120,3 +120,93 @@ func (f *StructField) Exported() bool {
+ func (f *StructField) Blank() bool {
+ 	return *f.Name_>>fieldNameShift == 1 && *(*byte)(unsafe.Add(unsafe.Pointer(f.Name_), 1)) == '_'
+ }
++
++// A bit-field (a struct field tagged `bits:"N"`) has no address of its own.
++// Its descriptor keeps, in place of the byte offset, the offset of the first
++// byte holding its bits together with the position of the bits:
++//
++//	bits 0..19   byte offset of the first byte holding the bits
++//	bits 20..22  bit offset in that byte
++//	bits 23..29  width in bits
++//	bit  30      the field is signed
++//	top bit      marks a bit-field
++const (
++	bitfieldFlag   = uintptr(1) << (unsafe.Sizeof(uintptr(0))*8 - 1)
++	bitfieldOffMax = 1 << 20
++)
++
++// BitfieldOffset encodes the descriptor offset of a bit-field for a target
++// whose uintptr has ptrBits bits.
++func BitfieldOffset(ptrBits uint, byteOffset uint64, shift, width uint, signed bool) uint64 {
++	if byteOffset >= bitfieldOffMax {
++		panic("bit-field struct is too large")
++	}
++	off := uint64(1)<<(ptrBits-1) | byteOffset | uint64(shift)<<20 | uint64(width)<<23
++	if signed {
++		off |= 1 << 30
++	}
++	return off
++}
++
++// IsBitfield reports whether the field is a bit-field.
++func (f *StructField) IsBitfield() bool {
++	return f.Offset&bitfieldFlag != 0
++}
++
++// ByteOffset returns the byte offset of the field. For a bit-field this is
++// the offset of the first byte holding its bits.
++func (f *StructField) ByteOffset() uintptr {
++	if f.Offset&bitfieldFlag == 0 {
++		return f.Offset
++	}
++	return f.Offset & (bitfieldOffMax - 1)
++}
++
++// Bitfield returns the position of the bits of a bit-field.
++func (f *StructField) Bitfield() (shift, width uint, signed bool) {
++	return uint(f.Offset>>20) & 7, uint(f.Offset>>23) & 127, f.Offset&(1<<30) != 0
++}
++
++// bitfieldSpan returns the number of bytes holding the bits.
++func bitfieldSpan(shift, width uint) uintptr {
++	return uintptr(shift+width+7) / 8
++}
++
++// LoadBitfield reads a bit-field whose first byte is at p. The result is
++// sign-extended for a signed field.
++func LoadBitfield(p unsafe.Pointer, shift, width uint, signed bool) uint64 {
++	if width == 0 {
++		return 0
++	}
++	var x uint64
++	n := bitfieldSpan(shift, width)
++	for i := uintptr(0); i < n; i++ {
++		x |= uint64(*(*byte)(unsafe.Add(p, i))) << (8 * i)
++	}
++	x >>= shift
++	if width < 64 {
++		x &= 1<<width - 1
++		if signed && x&(1<<(width-1)) != 0 {
++			x |= ^uint64(0) << width
++		}
++	}
++	return x
++}
++
++// StoreBitfield writes the low width bits of v to a bit-field whose first
++// byte is at p, leaving the neighbouring bits untouched.
++func StoreBitfield(p unsafe.Pointer, shift, width uint, v uint64) {
++	if width == 0 {
++		return
++	}
++	mask := ^uint64(0)
++	if width < 64 {
++		mask = 1<<width - 1
++	}
++	n := bitfieldSpan(shift, width)
++	for i := uintptr(0); i < n; i++ {
++		bp := (*byte)(unsafe.Add(p, i))
++		m := byte((mask << shift) >> (8 * i))
++		*bp = *bp&^m | byte((v<<shift)>>(8*i))&m
++	}
++}
+diff --git a/runtime/abi/field_test.go b/runtime/abi/field_test.go
+index 7ac4e0f..d1eb009 100644
+--- a/runtime/abi/field_test.go
++++ b/runtime/abi/field_test.go
+@@ -3,6 +3,7 @@ package abi
+ import (
+ 	"strings"
+ 	"testing"
++	"unsafe"
+ )
+ 
+ func TestStructFieldNameEncoding(t *testing.T) {
+@@ -24,3 +25,48 @@ func TestStructFieldNameEncoding(t *testing.T) {
+ 		t.Fatal("blank field with tag did not round trip")
+ 	}
+ }
++
++func TestBitfieldOffset(t *testing.T) {
++	const ptrBits = uint(unsafe.Sizeof(uintptr(0)) * 8)
++	f := StructField{Offset: uintptr(BitfieldOffset(ptrBits, 5, 3, 6, true))}
++	if !f.IsBitfield() || f.ByteOffset() != 5 {
++		t.Fatalf("IsBitfield=%v ByteOffset=%d", f.IsBitfield(), f.ByteOffset())
++	}
++	if shift, width, signed := f.Bitfield(); shift != 3 || width != 6 || !signed {
++		t.Fatalf("Bitfield = %d, %d, %v", shift, width, signed)
++	}
++	o := StructField{Offset: 1 << 22}
++	if o.IsBitfield() || o.ByteOffset() != 1<<22 {
++		t.Fatal("an ordinary offset is not a bit-field")
++	}
++}
++
++func TestLoadStoreBitfield(t *testing.T) {
++	var b [9]byte
++	p := unsafe.Pointer(&b[0])
++	// A signed 5-bit field at bit 6 of the first byte, spanning two bytes.
++	StoreBitfield(p, 6, 5, 0x1d)
++	if got := LoadBitfield(p, 6, 5, false); got != 0x1d {
++		t.Fatalf("unsigned = %#x", got)
++	}
++	if got := int64(LoadBitfield(p, 6, 5, true)); got != -3 {
++		t.Fatalf("signed = %d", got)
++	}
++	if b[0] != 0x40 || b[1] != 0x07 {
++		t.Fatalf("bytes = %#x %#x", b[0], b[1])
++	}
++	// Neighbouring bits stay put.
++	b[0], b[1] = 0xff, 0xff
++	StoreBitfield(p, 6, 5, 0)
++	if b[0] != 0x3f || b[1] != 0xf8 {
++		t.Fatalf("bytes = %#x %#x", b[0], b[1])
++	}
++	// A full 64-bit field.
++	StoreBitfield(p, 0, 64, ^uint64(0)-1)
++	if got := LoadBitfield(p, 0, 64, true); got != ^uint64(0)-1 {
++		t.Fatalf("64 bits = %#x", got)
++	}
++	if LoadBitfield(p, 3, 0, true) != 0 {
++		t.Fatal("zero-width field must read as 0")
++	}
++}
+diff --git a/runtime/internal/lib/reflect/type.go b/runtime/internal/lib/reflect/type.go
+index 29e1f54..176275a 100644
+--- a/runtime/internal/lib/reflect/type.go
++++ b/runtime/internal/lib/reflect/type.go
+@@ -696,7 +696,7 @@ func (t *structType) field(i int) (f StructField) {
+ 	if tag := p.Tag(); tag != "" {
+ 		f.Tag = StructTag(tag)
+ 	}
+-	f.Offset = p.Offset
++	f.Offset = p.ByteOffset()
+ 
+ 	return
+ }
+@@ -2458,7 +2458,7 @@ func addTypeBits(bv *bitVector, offset uintptr, t *abi.Type) {
+ 		tt := (*structType)(unsafe.Pointer(t))
+ 		for i := range tt.Fields {
+ 			f := &tt.Fields[i]
+-			addTypeBits(bv, offset+f.Offset, f.Typ)
++			addTypeBits(bv, offset+f.ByteOffset(), f.Typ)
+ 		}
+ 	}
+ }
+@@ -2482,7 +2482,7 @@ func typeptrdata(t *abi.Type) uintptr {
+ 			return 0
+ 		}
+ 		f := st.Fields[field]
+-		return f.Offset + f.Typ.PtrBytes
++		return f.ByteOffset() + f.Typ.PtrBytes
+ 
+ 	default:
+ 		panic("reflect.typeptrdata: unexpected type, " + stringFor(t))
+diff --git a/runtime/internal/lib/reflect/value.go b/runtime/internal/lib/reflect/value.go
+index 53a796a..0708a18 100644
+--- a/runtime/internal/lib/reflect/value.go
++++ b/runtime/internal/lib/reflect/value.go
+@@ -99,7 +99,8 @@ const (
+ 	flagNarrowCallback flag = 1 << 10 // storage in a native record or array
+ 	flagWideCallback   flag = 1 << 11 // storage known to have full-width Go slots
+ 	flagCallbackSlot        = flagNarrowCallback | flagWideCallback
+-	flagMethodShift         = 12
++	flagBitfield       flag = 1 << 12 // snapshot of a C bit-field, see bitfieldProxy
++	flagMethodShift         = 13
+ 	flagRO             flag = flagStickyRO | flagEmbedRO
+ )
+ 
+@@ -509,7 +510,7 @@ func (v Value) Equal(u Value) bool {
+ // or slice element in order to call a method that requires a
+ // pointer receiver.
+ func (v Value) Addr() Value {
+-	if v.flag&flagAddr == 0 {
++	if v.flag&flagAddr == 0 || v.flag&flagBitfield != 0 {
+ 		panic("reflect.Value.Addr of unaddressable value")
+ 	}
+ 	// Preserve flagRO instead of using v.flag.ro() so that
+@@ -587,7 +588,7 @@ func (v Value) runes() []rune {
+ // a field of an addressable struct, or the result of dereferencing a pointer.
+ // If CanAddr returns false, calling Addr will panic.
+ func (v Value) CanAddr() bool {
+-	return v.flag&flagAddr != 0
++	return v.flag&(flagAddr|flagBitfield) == flagAddr
+ }
+ 
+ // CanSet reports whether the value of v can be changed.
+@@ -749,10 +750,44 @@ func (v Value) Field(i int) Value {
+ 	// In the former case, we want v.ptr + offset.
+ 	// In the latter case, we must have field.offset = 0,
+ 	// so v.ptr + field.offset is still the correct address.
++	if field.IsBitfield() {
++		return v.bitfieldField(field, typ, fl)
++	}
+ 	ptr := add(v.ptr, field.Offset, "same as non-reflect &v.field")
+ 	return Value{typ, ptr, fl}
+ }
+ 
++// bitfieldProxy stands for a C bit-field, which has no address. val is a
++// snapshot of the field, laid out like a value of the field's integer or bool
++// type, so that Value can read it as it reads any other value. A setter
++// writes val and stores it back to the bits in src.
++type bitfieldProxy struct {
++	val   uint64
++	src   unsafe.Pointer
++	shift uint8
++	width uint8
++}
++
++func (v Value) bitfieldField(field *structField, typ *abi.Type, fl flag) Value {
++	shift, width, signed := field.Bitfield()
++	p := &bitfieldProxy{
++		src:   add(v.ptr, field.ByteOffset(), "bit-field storage"),
++		shift: uint8(shift),
++		width: uint8(width),
++	}
++	p.val = abi.LoadBitfield(p.src, shift, width, signed)
++	if typ.Kind() == abi.Bool && p.val != 0 {
++		p.val = 1
++	}
++	return Value{typ, unsafe.Pointer(p), fl | flagIndir | flagBitfield}
++}
++
++// syncBitfield stores the snapshot back to the bits it was taken from.
++func (v Value) syncBitfield() {
++	p := (*bitfieldProxy)(v.ptr)
++	abi.StoreBitfield(p.src, uint(p.shift), uint(p.width), p.val)
++}
++
+ // FieldByIndex returns the nested field corresponding to index.
+ // It panics if evaluation requires stepping through a nil
+ // pointer or a field that is not a struct.
+@@ -1168,6 +1203,9 @@ func (v Value) IsZero() bool {
+ // It panics if CanSet returns false.
+ func (v Value) SetZero() {
+ 	v.mustBeAssignable()
++	if v.flag&flagBitfield != 0 {
++		defer v.syncBitfield()
++	}
+ 	switch v.kind() {
+ 	case Bool:
+ 		*(*bool)(v.ptr) = false
+@@ -1418,6 +1456,9 @@ func (v Value) send(x Value, nb bool) (selected bool) {
+ // must not be derived from an unexported field.
+ func (v Value) Set(x Value) {
+ 	v.mustBeAssignable()
++	if v.flag&flagBitfield != 0 {
++		defer v.syncBitfield()
++	}
+ 	x.mustBeExported() // do not let unexported x leak
+ 	if wideGoCallbackSlots && v.kind() == Array && x.kind() == Array &&
+ 		directlyAssignable(v.typ(), x.typ()) && v.setCallbackArray(x) {
+@@ -1485,6 +1526,9 @@ func (v Value) setCallbackArray(x Value) bool {
+ // It panics if v's Kind is not Bool or if CanSet() is false.
+ func (v Value) SetBool(x bool) {
+ 	v.mustBeAssignable()
++	if v.flag&flagBitfield != 0 {
++		defer v.syncBitfield()
++	}
+ 	v.mustBe(Bool)
+ 	*(*bool)(v.ptr) = x
+ }
+@@ -1543,6 +1587,9 @@ func (v Value) SetFloat(x float64) {
+ // It panics if v's Kind is not Int, Int8, Int16, Int32, or Int64, or if CanSet() is false.
+ func (v Value) SetInt(x int64) {
+ 	v.mustBeAssignable()
++	if v.flag&flagBitfield != 0 {
++		defer v.syncBitfield()
++	}
+ 	switch k := v.kind(); k {
+ 	default:
+ 		panic(&ValueError{"reflect.Value.SetInt", v.kind()})
+@@ -1641,6 +1688,9 @@ func (v Value) SetMapIndex(key, elem Value) {
+ // It panics if v's Kind is not Uint, Uintptr, Uint8, Uint16, Uint32, or Uint64, or if CanSet() is false.
+ func (v Value) SetUint(x uint64) {
+ 	v.mustBeAssignable()
++	if v.flag&flagBitfield != 0 {
++		defer v.syncBitfield()
++	}
+ 	switch k := v.kind(); k {
+ 	default:
+ 		panic(&ValueError{"reflect.Value.SetUint", v.kind()})
+diff --git a/runtime/internal/runtime/alg.go b/runtime/internal/runtime/alg.go
+index d841bab..02bd4c1 100644
+--- a/runtime/internal/runtime/alg.go
++++ b/runtime/internal/runtime/alg.go
+@@ -185,10 +185,16 @@ func typehashImpl(t *_type, p unsafe.Pointer, h uintptr) uintptr {
+ 		return h
+ 	case abi.Struct:
+ 		s := (*structtype)(unsafe.Pointer(t))
+-		for _, f := range s.Fields {
++		for i := range s.Fields {
++			f := &s.Fields[i]
+ 			if f.Blank() {
+ 				continue
+ 			}
++			if f.IsBitfield() {
++				v := bitfieldValue(f, p)
++				h = typehashImpl(f.Typ, unsafe.Pointer(&v), h)
++				continue
++			}
+ 			h = typehashImpl(f.Typ, add(p, f.Offset), h)
+ 		}
+ 		return h
+@@ -290,11 +296,29 @@ func ifaceeq(tab *itab, x, y unsafe.Pointer) bool {
+ 	return efaceeq(tab._type, x, y)
+ }
+ 
++// bitfieldValue reads the bit-field f of the struct at p. The value is
++// sign-extended for a signed field and normalized to 0 or 1 for a bool.
++func bitfieldValue(f *structfield, p unsafe.Pointer) uint64 {
++	shift, width, signed := f.Bitfield()
++	v := abi.LoadBitfield(add(p, f.ByteOffset()), shift, width, signed)
++	if f.Typ.Kind() == abi.Bool && v != 0 {
++		v = 1
++	}
++	return v
++}
++
+ func structFieldsHaveCheapMismatch(fields []structfield, p, q unsafe.Pointer) bool {
+-	for _, ft := range fields {
++	for i := range fields {
++		ft := &fields[i]
+ 		if ft.Blank() {
+ 			continue
+ 		}
++		if ft.IsBitfield() {
++			if bitfieldValue(ft, p) != bitfieldValue(ft, q) {
++				return true
++			}
++			continue
++		}
+ 		pi := add(p, ft.Offset)
+ 		qi := add(q, ft.Offset)
+ 		if typeHasCheapMismatch(ft.Typ, pi, qi) {
+@@ -366,8 +390,18 @@ func structequal(p, q unsafe.Pointer) bool {
+ 		if end < len(fields) {
+ 			end++
+ 		}
+-		for _, ft := range fields[:end] {
+-			if !ft.Blank() && !ft.Typ.Equal(add(p, ft.Offset), add(q, ft.Offset)) {
++		for i := range fields[:end] {
++			ft := &fields[i]
++			if ft.Blank() {
++				continue
++			}
++			if ft.IsBitfield() {
++				if bitfieldValue(ft, p) != bitfieldValue(ft, q) {
++					return false
++				}
++				continue
++			}
++			if !ft.Typ.Equal(add(p, ft.Offset), add(q, ft.Offset)) {
+ 				return false
+ 			}
+ 		}
+diff --git a/ssa/abi/type.go b/ssa/abi/type.go
+index 986193e..7c7bc2f 100644
+--- a/ssa/abi/type.go
++++ b/ssa/abi/type.go
+@@ -2,6 +2,7 @@ package abi
+ 
+ import (
+ 	"go/types"
++	"reflect"
+ 	"strconv"
+ 	"strings"
+ 
+@@ -284,6 +285,11 @@ func (b *Builder) IsRegularMemory(t types.Type) bool {
+ 	case *types.Interface:
+ 		return false
+ 	case *types.Struct:
++		if hasBitfields(t) {
++			// Padding bits and unnamed bit-fields never take part in
++			// equality: compare field by field.
++			return false
++		}
+ 		switch n := t.NumFields(); n {
+ 		case 0:
+ 			return true
+@@ -298,7 +304,7 @@ func (b *Builder) IsRegularMemory(t types.Type) bool {
+ 			for i := 0; i < n; i++ {
+ 				fields[i] = t.Field(i)
+ 			}
+-			offsets := b.Sizes.Offsetsof(fields)
++			offsets := b.structOffsets(t, fields)
+ 			end := b.Size(t)
+ 			for i := 0; i < n; i++ {
+ 				f := fields[i]
+@@ -421,7 +427,7 @@ func (b *Builder) PtrBytes(t types.Type) uintptr {
+ 		if field == -1 {
+ 			return 0
+ 		}
+-		return uintptr(b.Sizes.Offsetsof(fields)[field]) + bytes
++		return uintptr(b.structOffsets(t, fields)[field]) + bytes
+ 	case *types.Map:
+ 		return b.PtrSize
+ 	case *types.Array:
+@@ -587,3 +593,26 @@ func (b *Builder) EqualName(t types.Type) string {
+ 	}
+ 	panic("unsupported equal: " + t.String())
+ }
++
++// structOffsets returns the field offsets of t. A sizes implementation that
++// can see struct tags is asked first, because bit-fields are declared by tags.
++func (b *Builder) structOffsets(t *types.Struct, fields []*types.Var) []int64 {
++	if s, ok := b.Sizes.(interface {
++		StructOffsetsof(*types.Struct) []int64
++	}); ok {
++		return s.StructOffsetsof(t)
++	}
++	return b.Sizes.Offsetsof(fields)
++}
++
++// hasBitfields reports whether the struct declares C bit-fields (`bits:"N"`).
++func hasBitfields(t *types.Struct) bool {
++	for i, n := 0, t.NumFields(); i < n; i++ {
++		if tag := t.Tag(i); tag != "" && strings.Contains(tag, "bits:") {
++			if _, ok := reflect.StructTag(tag).Lookup("bits"); ok {
++				return true
++			}
++		}
++	}
++	return false
++}
+diff --git a/ssa/abitype.go b/ssa/abitype.go
+index 410de68..56283cf 100644
+--- a/ssa/abitype.go
++++ b/ssa/abitype.go
+@@ -238,7 +238,7 @@ func (p Package) regularMemoryHash(size uint64) Expr {
+ // The generated code ignores padding and blank fields.
+ func (p Program) useScalarStructAlgorithm(t types.Type) bool {
+ 	strct, ok := t.Underlying().(*types.Struct)
+-	if !ok || p.target.effectiveGOARCH() == "wasm" || p.GoWordSize() != 8 ||
++	if !ok || hasBitfields(strct) || p.target.effectiveGOARCH() == "wasm" || p.GoWordSize() != 8 ||
+ 		strct.NumFields() < 2 || !CanInlineStructEqual(strct, uint64(p.abi.Size(t)), p.GoWordSize()) ||
+ 		p.abi.IsRegularMemory(t) || p.hasLegacyNativeTypeLayout(t) || p.hasNativeTypeDirective(t) {
+ 		return false
+@@ -393,6 +393,7 @@ func (b Builder) abiStructFields(t *types.Struct, name string) llvm.Value {
+ 	if g == nil {
+ 		ft := prog.rtType("structfield")
+ 		offsets := b.abiStructFieldOffsets(t)
++		bitfields := (*goProgram)(prog).StructBitfields(t)
+ 		fields := make([]llvm.Value, n)
+ 		for i := 0; i < n; i++ {
+ 			f := t.Field(i)
+@@ -402,7 +403,12 @@ func (b Builder) abiStructFields(t *types.Struct, name string) llvm.Value {
+ 			// Keep the storage descriptor for Go closures. Reflect exposes the
+ 			// signature when the field's public type is requested.
+ 			values = append(values, b.abiType(f.Type()).impl)
+-			values = append(values, prog.IntVal(uint64(offsets[i]), prog.Uintptr()).impl)
++			offset := uint64(offsets[i])
++			if bitfields != nil && bitfields[i] != nil {
++				bf := bitfields[i]
++				offset = rabi.BitfieldOffset(uint(prog.Uintptr().ll.IntTypeWidth()), uint64(bf.ByteOffset), uint(bf.Shift), uint(bf.Width), bf.Signed)
++			}
++			values = append(values, prog.IntVal(offset, prog.Uintptr()).impl)
+ 			fields[i] = prog.constStructValue(ft, values)
+ 		}
+ 		atyp := prog.rawType(types.NewArray(ft.RawType(), int64(n)))
+@@ -421,6 +427,9 @@ func (b Builder) abiStructFields(t *types.Struct, name string) llvm.Value {
+ }
+ 
+ func (b Builder) abiStructFieldOffsets(t *types.Struct) []int64 {
++	if bf := (*goProgram)(b.Prog).StructBitfields(t); bf != nil {
++		return (*goProgram)(b.Prog).StructOffsetsof(t)
++	}
+ 	fields := make([]*types.Var, t.NumFields())
+ 	for i := range fields {
+ 		fields[i] = t.Field(i)
+diff --git a/ssa/bitfield.go b/ssa/bitfield.go
+new file mode 100644
+index 0000000..2be59d4
+--- /dev/null
++++ b/ssa/bitfield.go
+@@ -0,0 +1,453 @@
++/*
++ * Copyright (c) 2026 The XGo Authors (xgo.dev). All rights reserved.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package ssa
++
++import (
++	"fmt"
++	"go/types"
++
++	"github.com/xgo-dev/llvm"
++)
++
++// An LLVM struct with bit-fields keeps one LLVM element per Go field, so that
++// Go field indexes are also LLVM element indexes. An ordinary field has its
++// own type. The first field of a run of consecutive bit-fields owns the bytes
++// of the whole run, as an [n x i8] array placed exactly where clang places
++// them; the other bit-fields of the run are empty [0 x i8] elements.
++
++// bfField is the placement of a bit-field.
++type bfField struct {
++	idx     int
++	width   int
++	byteOff int64 // offset of the first byte holding bits of the field
++	shift   uint  // bit offset in that byte
++	span    uint  // number of bytes holding bits of the field
++	head    int   // index of the first bit-field of the run
++	signed  bool
++	isBool  bool
++}
++
++type bfStruct struct {
++	layout bfLayout
++	fields []*bfField // nil for ordinary fields
++	start  []int64    // for run heads: offset of the run's first byte
++	end    []int64    // for run heads: offset after the run's last byte
++}
++
++type bfAccess struct {
++	*bfField
++	typ Type // type of the field
++}
++
++type bfPtrKey struct {
++	st  Type
++	idx int
++}
++
++// bitfieldStruct returns the bit-field description of a struct type.
++func (p Program) bitfieldStruct(t Type) *bfStruct {
++	if !p.hasBitfields {
++		return nil
++	}
++	layout, ok := p.structLayout(t)
++	if !ok {
++		return nil
++	}
++	return layout.bf
++}
++
++func (p Program) bitfieldAccess(t Type) *bfAccess {
++	if !p.hasBitfields {
++		return nil
++	}
++	return p.bfAccess[t]
++}
++
++// toLLVMBitfieldBody builds the LLVM body of a struct with bit-fields.
++func (p Program) toLLVMBitfieldBody(raw *types.Struct, bits []int) ([]llvm.Type, *structLayout) {
++	if p.sizes == nil {
++		p.sizes = &types.StdSizes{WordSize: int64(p.GoWordSize()), MaxAlign: int64(p.GoWordSize())}
++	}
++	n := raw.NumFields()
++	layout := (*goProgram)(p).bitfieldStructLayout(structVars(raw), bits)
++	ordinary := p.toLLVMFields(raw, false)
++	bf := &bfStruct{
++		layout: layout,
++		fields: make([]*bfField, n),
++		start:  make([]int64, n),
++		end:    make([]int64, n),
++	}
++	body := make([]llvm.Type, n)
++	prev := int64(0)
++	head := -1
++	for i := 0; i < n; i++ {
++		pl := layout.places[i]
++		if pl.bits < 0 {
++			body[i] = ordinary[i]
++			prev = pl.end
++			head = -1
++			continue
++		}
++		if head < 0 {
++			head = i
++			bf.start[i] = prev
++			end := pl.end
++			for j := i + 1; j < n && layout.places[j].bits >= 0; j++ {
++				end = layout.places[j].end
++			}
++			bf.end[i] = end
++			body[i] = llvm.ArrayType(p.tyInt8(), int(end-prev))
++			prev = end
++		} else {
++			body[i] = llvm.ArrayType(p.tyInt8(), 0)
++		}
++		basic, _ := bitfieldBasic(raw.Field(i).Type())
++		f := &bfField{
++			idx:     i,
++			width:   pl.bits,
++			byteOff: pl.off / 8,
++			shift:   uint(pl.off % 8),
++			head:    head,
++			isBool:  basic.Info()&types.IsBoolean != 0,
++		}
++		f.signed = !f.isBool && basic.Info()&types.IsUnsigned == 0
++		if pl.bits > 0 {
++			f.span = (f.shift + uint(pl.bits) + 7) / 8
++		}
++		bf.fields[i] = f
++	}
++	probe := p.ctx.StructType(body, false)
++	if int64(p.td.ABITypeAlignment(probe)) < layout.align {
++		alignType := p.ctx.IntType(int(layout.align * 8))
++		if layout.align > int64(p.GoWordSize()) {
++			alignType = llvm.VectorType(p.tyInt8(), int(layout.align))
++		}
++		body = append(body, llvm.ArrayType(alignType, 0))
++		probe = p.ctx.StructType(body, false)
++	}
++	if got := int64(p.td.TypeAllocSize(probe)); got != layout.size {
++		panic(fmt.Sprintf("bit-field struct %v: LLVM size %d differs from C size %d", raw, got, layout.size))
++	}
++	for i, pl := range layout.places {
++		if pl.bits >= 0 {
++			continue
++		}
++		if got := int64(p.td.ElementOffset(probe, i)); got != pl.off {
++			panic(fmt.Sprintf("bit-field struct %v: LLVM offset %d of field %d differs from C offset %d", raw, got, i, pl.off))
++		}
++	}
++	p.hasBitfields = true
++	return body, &structLayout{bf: bf}
++}
++
++// bitfieldPtrType returns the pointer type FieldAddr yields for a bit-field.
++func (p Program) bitfieldPtrType(st Type, bf *bfStruct, idx int) Type {
++	key := bfPtrKey{st, idx}
++	if t, ok := p.bfPtrs[key]; ok {
++		return t
++	}
++	if p.bfPtrs == nil {
++		p.bfPtrs = make(map[bfPtrKey]Type)
++		p.bfAccess = make(map[Type]*bfAccess)
++	}
++	ftyp := p.Field(st, idx)
++	ptr := *p.Pointer(ftyp)
++	t := &ptr
++	p.bfPtrs[key] = t
++	p.bfAccess[t] = &bfAccess{bf.fields[idx], ftyp}
++	return t
++}
++
++func (b Builder) bfAddr(base llvm.Value, off int64) llvm.Value {
++	if off == 0 {
++		return base
++	}
++	idx := llvm.ConstInt(b.Prog.tyInt32(), uint64(off), false)
++	return llvm.CreateGEP(b.impl, b.Prog.tyInt8(), base, []llvm.Value{idx})
++}
++
++// bitfieldFieldAddr is FieldAddr for a bit-field: it yields the address of the
++// first byte holding the field's bits, with a pointer type that carries the
++// bit position.
++func (b Builder) bitfieldFieldAddr(x Expr, tstruc Type, bf *bfStruct, idx int) Expr {
++	pt := b.Prog.bitfieldPtrType(tstruc, bf, idx)
++	return Expr{b.bfAddr(x.impl, bf.fields[idx].byteOff), pt}
++}
++
++func (a *bfAccess) intType(p Program) llvm.Type {
++	return p.ctx.IntType(int(a.span) * 8)
++}
++
++func (a *bfAccess) mask() uint64 {
++	if a.width >= 64 {
++		return ^uint64(0)
++	}
++	return uint64(1)<<a.width - 1
++}
++
++// bitfieldLoad reads a bit-field through the address of its first byte.
++func (b Builder) bitfieldLoad(a *bfAccess, ptr llvm.Value) Expr {
++	if a.width == 0 {
++		return b.Prog.Zero(a.typ)
++	}
++	ld := llvm.CreateLoad(b.impl, a.intType(b.Prog), ptr)
++	ld.SetAlignment(1)
++	return Expr{b.bfDecode(a, ld), a.typ}
++}
++
++// bfDecode extracts a field from the integer holding its bytes.
++func (b Builder) bfDecode(a *bfAccess, x llvm.Value) llvm.Value {
++	W := a.span * 8
++	it := x.Type()
++	var v llvm.Value
++	if a.signed {
++		v = x
++		if sh := W - a.shift - uint(a.width); sh != 0 {
++			v = b.impl.CreateShl(v, llvm.ConstInt(it, uint64(sh), false), "")
++		}
++		if sh := W - uint(a.width); sh != 0 {
++			v = b.impl.CreateAShr(v, llvm.ConstInt(it, uint64(sh), false), "")
++		}
++	} else {
++		v = x
++		if a.shift != 0 {
++			v = b.impl.CreateLShr(v, llvm.ConstInt(it, uint64(a.shift), false), "")
++		}
++		if uint(a.width) != W {
++			v = b.impl.CreateAnd(v, llvm.ConstInt(it, a.mask(), false), "")
++		}
++	}
++	if a.isBool {
++		return b.impl.CreateICmp(llvm.IntNE, v, llvm.ConstInt(it, 0, false), "")
++	}
++	tt := a.typ.ll
++	switch tw := tt.IntTypeWidth(); {
++	case tw < int(W):
++		v = b.impl.CreateTrunc(v, tt, "")
++	case tw > int(W):
++		if a.signed {
++			v = b.impl.CreateSExt(v, tt, "")
++		} else {
++			v = b.impl.CreateZExt(v, tt, "")
++		}
++	}
++	return v
++}
++
++// bfShifted converts a field value to its bits, in place within the integer
++// holding the field's bytes.
++func (b Builder) bfShifted(a *bfAccess, val llvm.Value) llvm.Value {
++	it := a.intType(b.Prog)
++	W := int(a.span) * 8
++	if val.Type().IntTypeWidth() < W {
++		val = b.impl.CreateZExt(val, it, "")
++	} else if val.Type().IntTypeWidth() > W {
++		val = b.impl.CreateTrunc(val, it, "")
++	}
++	if a.shift != 0 {
++		val = b.impl.CreateShl(val, llvm.ConstInt(it, uint64(a.shift), false), "")
++	}
++	return b.impl.CreateAnd(val, llvm.ConstInt(it, a.mask()<<a.shift, false), "")
++}
++
++// bitfieldStore writes a bit-field through the address of its first byte.
++func (b Builder) bitfieldStore(a *bfAccess, ptr llvm.Value, val llvm.Value) llvm.Value {
++	if a.width == 0 {
++		return llvm.Value{}
++	}
++	it := a.intType(b.Prog)
++	old := llvm.CreateLoad(b.impl, it, ptr)
++	old.SetAlignment(1)
++	keep := b.impl.CreateAnd(old, llvm.ConstInt(it, ^(a.mask()<<a.shift), false), "")
++	nv := b.impl.CreateOr(keep, b.bfShifted(a, val), "")
++	st := b.impl.CreateStore(nv, ptr)
++	st.SetAlignment(1)
++	return st
++}
++
++// bfRunBytes builds the bytes of every run of bit-fields from field values.
++func (b Builder) bfRunBytes(t Type, bf *bfStruct, flds []llvm.Value) map[int][]llvm.Value {
++	i8 := b.Prog.tyInt8()
++	runs := make(map[int][]llvm.Value)
++	for i, f := range bf.fields {
++		if f == nil {
++			continue
++		}
++		bytes, ok := runs[f.head]
++		if !ok {
++			bytes = make([]llvm.Value, bf.end[f.head]-bf.start[f.head])
++			for j := range bytes {
++				bytes[j] = llvm.ConstInt(i8, 0, false)
++			}
++			runs[f.head] = bytes
++		}
++		if i >= len(flds) || f.width == 0 {
++			continue
++		}
++		a := &bfAccess{f, b.Prog.Field(t, i)}
++		val := flds[i]
++		if a.isBool {
++			val = b.impl.CreateZExt(val, i8, "")
++		}
++		sh := b.bfShifted(a, val)
++		rel := int(f.byteOff - bf.start[f.head])
++		for k := 0; k < int(f.span); k++ {
++			part := sh
++			if k != 0 {
++				part = b.impl.CreateLShr(part, llvm.ConstInt(sh.Type(), uint64(8*k), false), "")
++			}
++			if sh.Type() != i8 {
++				part = b.impl.CreateTrunc(part, i8, "")
++			}
++			bytes[rel+k] = b.impl.CreateOr(bytes[rel+k], part, "")
++		}
++	}
++	return runs
++}
++
++func (b Builder) bfRunValue(bf *bfStruct, head int, bytes []llvm.Value) llvm.Value {
++	arr := llvm.Undef(llvm.ArrayType(b.Prog.tyInt8(), len(bytes)))
++	for i, v := range bytes {
++		arr = b.impl.CreateInsertValue(arr, v, i, "")
++	}
++	return arr
++}
++
++// bfAggregateValue builds a struct value from its field values.
++func (b Builder) bfAggregateValue(t Type, bf *bfStruct, flds []llvm.Value) Expr {
++	agg := llvm.Undef(t.ll)
++	runs := b.bfRunBytes(t, bf, flds)
++	for i := range bf.fields {
++		if f := bf.fields[i]; f != nil {
++			if f.head == i {
++				agg = b.impl.CreateInsertValue(agg, b.bfRunValue(bf, i, runs[i]), i, "")
++			} else {
++				agg = b.impl.CreateInsertValue(agg, llvm.ConstNull(t.ll.StructElementTypes()[i]), i, "")
++			}
++		} else if i < len(flds) {
++			agg = b.impl.CreateInsertValue(agg, b.wrapStructField(t, i, flds[i]), i, "")
++		}
++	}
++	return Expr{agg, t}
++}
++
++// bfAggregateInit stores the fields of a struct to memory.
++func (b Builder) bfAggregateInit(ptr llvm.Value, t Type, bf *bfStruct, volatile bool, flds []llvm.Value) {
++	runs := b.bfRunBytes(t, bf, flds)
++	for i := range bf.fields {
++		var val llvm.Value
++		if f := bf.fields[i]; f != nil {
++			if f.head != i {
++				continue
++			}
++			val = b.bfRunValue(bf, i, runs[i])
++		} else if i < len(flds) {
++			if volatile && b.Prog.SizeOf(b.Prog.Field(t, i)) == 0 {
++				continue
++			}
++			val = b.wrapStructField(t, i, flds[i])
++		} else {
++			continue
++		}
++		st := b.impl.CreateStore(val, llvm.CreateStructGEP(b.impl, t.ll, ptr, i))
++		if volatile {
++			st.SetVolatile(true)
++		}
++	}
++}
++
++// bfGetField reads a bit-field from a struct value.
++func (b Builder) bfGetField(x Expr, bf *bfStruct, idx int) Expr {
++	f := bf.fields[idx]
++	a := &bfAccess{f, b.Prog.Field(x.Type, idx)}
++	if f.width == 0 {
++		return b.Prog.Zero(a.typ)
++	}
++	run := b.impl.CreateExtractValue(x.impl, f.head, "")
++	rel := int(f.byteOff - bf.start[f.head])
++	it := a.intType(b.Prog)
++	var acc llvm.Value
++	for k := 0; k < int(f.span); k++ {
++		by := b.impl.CreateExtractValue(run, rel+k, "")
++		if it != by.Type() {
++			by = b.impl.CreateZExt(by, it, "")
++		}
++		if k != 0 {
++			by = b.impl.CreateShl(by, llvm.ConstInt(it, uint64(8*k), false), "")
++			by = b.impl.CreateOr(acc, by, "")
++		}
++		acc = by
++	}
++	return Expr{b.bfDecode(a, acc), a.typ}
++}
++
++// bfConstStruct builds a constant struct with bit-fields from constant field values.
++func (prog Program) bfConstStruct(t Type, structType llvm.Type, bf *bfStruct, values []llvm.Value) llvm.Value {
++	elements := structType.StructElementTypes()
++	fields := make([]llvm.Value, len(elements))
++	i8 := prog.tyInt8()
++	runs := make(map[int][]byte)
++	for i, f := range bf.fields {
++		if f == nil {
++			continue
++		}
++		bytes, ok := runs[f.head]
++		if !ok {
++			bytes = make([]byte, bf.end[f.head]-bf.start[f.head])
++			runs[f.head] = bytes
++		}
++		if i >= len(values) || f.width == 0 {
++			continue
++		}
++		var v uint64
++		if ci := values[i].IsAConstantInt(); !ci.IsNil() {
++			v = ci.ZExtValue()
++		} else if !values[i].IsNull() {
++			panic("ssa: bit-field initializer is not an integer constant")
++		}
++		a := &bfAccess{f, prog.Field(t, i)}
++		v = (v & a.mask()) << f.shift
++		rel := int(f.byteOff - bf.start[f.head])
++		for k := 0; k < int(f.span); k++ {
++			bytes[rel+k] |= byte(v >> (8 * k))
++		}
++	}
++	for i := range fields {
++		switch f := (*bfField)(nil); {
++		case i < len(bf.fields) && bf.fields[i] != nil:
++			f = bf.fields[i]
++			if f.head != i {
++				fields[i] = llvm.ConstNull(elements[i])
++				continue
++			}
++			bytes := runs[i]
++			vals := make([]llvm.Value, len(bytes))
++			for j, by := range bytes {
++				vals[j] = llvm.ConstInt(i8, uint64(by), false)
++			}
++			fields[i] = llvm.ConstArray(i8, vals)
++		case i < len(values):
++			fields[i] = prog.wrapStructConstantAs(t, structType, i, values[i])
++		default:
++			fields[i] = llvm.ConstNull(elements[i])
++		}
++	}
++	if structType.StructName() != "" {
++		return llvm.ConstNamedStruct(structType, fields)
++	}
++	return prog.ctx.ConstStruct(fields, structType.IsStructPacked())
++}
+diff --git a/ssa/bitfield_layout.go b/ssa/bitfield_layout.go
+new file mode 100644
+index 0000000..6d749b9
+--- /dev/null
++++ b/ssa/bitfield_layout.go
+@@ -0,0 +1,235 @@
++/*
++ * Copyright (c) 2026 The XGo Authors (xgo.dev). All rights reserved.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package ssa
++
++import (
++	"fmt"
++	"go/types"
++	"reflect"
++	"strconv"
++	"strings"
++)
++
++// A Go struct field tagged `bits:"N"` is a C bit-field. The layout engine
++// below reproduces clang's Itanium record layout for such structs: the
++// offsets of ordinary fields, the size and the alignment of the struct match
++// the equivalent C declaration.
++
++// bfSpec describes one Go struct field to the layout engine.
++type bfSpec struct {
++	bits  int   // < 0 for an ordinary field, otherwise the declared bit width
++	named bool  // false for blank fields
++	size  int64 // size in bytes of the field type
++	align int64 // alignment in bytes of the field type
++}
++
++// bfPlace is the place of one field in a struct.
++type bfPlace struct {
++	bits int // copy of bfSpec.bits
++	// off is the byte offset of an ordinary field, or the bit offset
++	// from the start of the struct of a bit-field.
++	off int64
++	// end is the byte offset just after the field's storage. For a bit-field
++	// it is the offset of the first byte after the last bit placed so far.
++	end int64
++}
++
++type bfLayout struct {
++	places []bfPlace
++	size   int64
++	align  int64
++}
++
++// layoutBitfields lays out a struct like clang does for Itanium-style C ABIs.
++// unnamedAligns is true for targets where unnamed (and zero-width)
++// bit-fields contribute their type's alignment to the struct, such as
++// AAPCS on Linux.
++func layoutBitfields(specs []bfSpec, unnamedAligns bool) bfLayout {
++	return layoutBitfieldsABI(specs, unnamedAligns, false)
++}
++
++// layoutBitfieldsABI is layoutBitfields for either the Itanium-style rules or,
++// if ms is set, the Microsoft rules used on Windows.
++func layoutBitfieldsABI(specs []bfSpec, unnamedAligns, ms bool) bfLayout {
++	if ms {
++		return layoutBitfieldsMS(specs)
++	}
++	l := bfLayout{places: make([]bfPlace, len(specs)), align: 1}
++	pos := int64(0) // first free bit
++	for i, s := range specs {
++		pl := &l.places[i]
++		pl.bits = s.bits
++		if s.bits < 0 {
++			off := alignUp((pos+7)/8, s.align)
++			pl.off = off
++			pl.end = off + s.size
++			pos = pl.end * 8
++			l.align = max(l.align, s.align)
++			continue
++		}
++		unit := s.align * 8
++		w := int64(s.bits)
++		if w == 0 || pos%unit+w > s.size*8 {
++			pos = alignUp(pos, unit)
++		}
++		pl.off = pos
++		pos += w
++		pl.end = (pos + 7) / 8
++		if s.named || unnamedAligns {
++			l.align = max(l.align, s.align)
++		}
++	}
++	l.size = alignUp((pos+7)/8, l.align)
++	return l
++}
++
++// layoutBitfieldsMS follows clang's Microsoft record layout: a bit-field lives
++// in a storage unit of its declared type, and consecutive bit-fields share a
++// unit only if their types have the same size.
++func layoutBitfieldsMS(specs []bfSpec) bfLayout {
++	l := bfLayout{places: make([]bfPlace, len(specs)), align: 1}
++	dataSize := int64(0)  // bytes
++	remaining := int64(0) // free bits in the current unit
++	unitSize := int64(0)
++	inUnit := false // the last field is a non-zero-width bit-field
++	for i, s := range specs {
++		pl := &l.places[i]
++		pl.bits = s.bits
++		switch {
++		case s.bits < 0:
++			off := alignUp(dataSize, s.align)
++			pl.off, pl.end = off, off+s.size
++			dataSize = pl.end
++			inUnit = false
++			l.align = max(l.align, s.align)
++		case s.bits == 0:
++			if inUnit {
++				inUnit = false
++				dataSize = alignUp(dataSize, s.align)
++				l.align = max(l.align, s.align)
++			}
++			pl.off, pl.end = dataSize*8, dataSize
++		default:
++			w := int64(s.bits)
++			if inUnit && unitSize == s.size && w <= remaining {
++				pl.off = dataSize*8 - remaining
++				remaining -= w
++			} else {
++				inUnit = true
++				unitSize = s.size
++				off := alignUp(dataSize, s.align)
++				pl.off = off * 8
++				dataSize = off + s.size
++				remaining = s.size*8 - w
++				l.align = max(l.align, s.align)
++			}
++			pl.end = dataSize
++		}
++	}
++	l.size = alignUp(dataSize, l.align)
++	return l
++}
++
++func alignUp(x, a int64) int64 {
++	if a <= 1 {
++		return x
++	}
++	return (x + a - 1) / a * a
++}
++
++// bitfieldTag returns the width of a bit-field tag. ok is false if the tag has
++// no bits key.
++func bitfieldTag(tag string) (n int, ok bool) {
++	if !strings.Contains(tag, "bits:") {
++		return 0, false
++	}
++	v, found := reflect.StructTag(tag).Lookup("bits")
++	if !found {
++		return 0, false
++	}
++	n, err := strconv.Atoi(v)
++	if err != nil || n < 0 {
++		panic(fmt.Sprintf("invalid bit-field tag bits:%q", v))
++	}
++	return n, true
++}
++
++// structBitfields returns the declared widths of the fields (-1 for ordinary
++// fields) and whether any field is a bit-field.
++func structBitfields(t *types.Struct) (bits []int, ok bool) {
++	n := t.NumFields()
++	for i := 0; i < n; i++ {
++		if tag := t.Tag(i); tag != "" {
++			if _, has := bitfieldTag(tag); has {
++				ok = true
++				break
++			}
++		}
++	}
++	if !ok {
++		return nil, false
++	}
++	bits = make([]int, n)
++	for i := range bits {
++		bits[i] = -1
++		if w, has := bitfieldTag(t.Tag(i)); has {
++			bits[i] = w
++		}
++	}
++	return
++}
++
++// hasBitfields reports whether the struct itself declares bit-fields.
++func hasBitfields(t *types.Struct) bool {
++	_, ok := structBitfields(t)
++	return ok
++}
++
++// containsBitfields reports whether t is, or is made of, a struct that
++// declares bit-fields.
++func containsBitfields(t types.Type) bool {
++	switch u := types.Unalias(t).Underlying().(type) {
++	case *types.Struct:
++		for i := 0; i < u.NumFields(); i++ {
++			if tag := u.Tag(i); tag != "" {
++				if _, has := bitfieldTag(tag); has {
++					return true
++				}
++			}
++		}
++		for i := 0; i < u.NumFields(); i++ {
++			if containsBitfields(u.Field(i).Type()) {
++				return true
++			}
++		}
++	case *types.Array:
++		return containsBitfields(u.Elem())
++	}
++	return false
++}
++
++// bitfieldKind classifies the type of a bit-field.
++func bitfieldBasic(t types.Type) (*types.Basic, bool) {
++	b, ok := types.Unalias(t).Underlying().(*types.Basic)
++	if !ok {
++		return nil, false
++	}
++	if b.Info()&(types.IsInteger|types.IsBoolean) == 0 {
++		return nil, false
++	}
++	return b, true
++}
+diff --git a/ssa/bitfield_layout_test.go b/ssa/bitfield_layout_test.go
+new file mode 100644
+index 0000000..cb58bd1
+--- /dev/null
++++ b/ssa/bitfield_layout_test.go
+@@ -0,0 +1,173 @@
++/*
++ * Copyright (c) 2026 The XGo Authors (xgo.dev). All rights reserved.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package ssa
++
++import (
++	"fmt"
++	"math/rand"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"regexp"
++	"strconv"
++	"strings"
++	"testing"
++)
++
++type cType struct {
++	name        string
++	size, align int64
++}
++
++func TestLayoutBitfieldsExample(t *testing.T) {
++	// struct { unsigned ready : 1, mode : 3; int delta : 4; unsigned : 0;
++	//          unsigned level : 6; int id; }
++	l := layoutBitfields([]bfSpec{
++		{1, true, 4, 4}, {3, true, 4, 4}, {4, true, 4, 4}, {0, false, 4, 4}, {6, true, 4, 4}, {-1, true, 4, 4},
++	}, false)
++	want := []int64{0, 1, 4, 32, 32, 8}
++	if l.size != 12 || l.align != 4 {
++		t.Fatalf("size=%d align=%d, want 12, 4", l.size, l.align)
++	}
++	for i, pl := range l.places {
++		if pl.off != want[i] {
++			t.Errorf("field %d: offset %d, want %d", i, pl.off, want[i])
++		}
++	}
++}
++
++// TestLayoutBitfieldsClang compares the layout engine with clang's record
++// layouts of random structs.
++func TestLayoutBitfieldsClang(t *testing.T) {
++	clang, err := exec.LookPath("clang")
++	if err != nil {
++		t.Skip("clang not found")
++	}
++	targets := []struct {
++		triple        string
++		align64       int64 // alignment of 64-bit integers and doubles
++		ptr           int64
++		unnamedAligns bool
++		ms            bool
++	}{
++		{"x86_64-linux-gnu", 8, 8, false, false},
++		{"aarch64-linux-gnu", 8, 8, true, false},
++		{"arm64-apple-darwin", 8, 8, false, false},
++		{"riscv64-linux-gnu", 8, 8, false, false},
++		{"i386-linux-gnu", 4, 4, false, false},
++		{"armv7-linux-gnueabihf", 8, 4, true, false},
++		{"wasm32-unknown-unknown", 8, 4, false, false},
++		{"x86_64-pc-windows-msvc", 8, 8, false, true},
++		{"x86_64-w64-mingw32", 8, 8, false, true},
++		{"aarch64-pc-windows-msvc", 8, 8, false, true},
++		{"i686-pc-windows-msvc", 8, 4, false, true},
++	}
++	for _, tt := range targets {
++		t.Run(tt.triple, func(t *testing.T) {
++			ctypes := []cType{
++				{"char", 1, 1}, {"short", 2, 2}, {"int", 4, 4}, {"long long", 8, tt.align64},
++			}
++			ordinary := append([]cType{{"double", 8, tt.align64}, {"void *", tt.ptr, tt.ptr}}, ctypes...)
++			rng := rand.New(rand.NewSource(1))
++			const nstructs = 400
++			type structCase struct {
++				specs []bfSpec
++			}
++			var src strings.Builder
++			cases := make([]structCase, nstructs)
++			for k := range cases {
++				n := 1 + rng.Intn(7)
++				var specs []bfSpec
++				fmt.Fprintf(&src, "struct S%d {\n", k)
++				for i := 0; i < n; i++ {
++					if rng.Intn(3) == 0 {
++						ct := ordinary[rng.Intn(len(ordinary))]
++						specs = append(specs, bfSpec{-1, true, ct.size, ct.align})
++						fmt.Fprintf(&src, "  %s f%d;\n", ct.name, i)
++						continue
++					}
++					ct := ctypes[rng.Intn(len(ctypes))]
++					w := rng.Intn(int(ct.size)*8 + 1)
++					named := rng.Intn(4) != 0
++					if w == 0 {
++						named = false
++					}
++					specs = append(specs, bfSpec{w, named, ct.size, ct.align})
++					if named {
++						fmt.Fprintf(&src, "  %s f%d : %d;\n", ct.name, i, w)
++					} else {
++						fmt.Fprintf(&src, "  %s : %d;\n", ct.name, w)
++					}
++				}
++				fmt.Fprintf(&src, "};\nstruct S%d g%d;\n", k, k)
++				cases[k].specs = specs
++			}
++			dir := t.TempDir()
++			file := filepath.Join(dir, "t.c")
++			if err := os.WriteFile(file, []byte(src.String()), 0o644); err != nil {
++				t.Fatal(err)
++			}
++			out, err := exec.Command(clang, "-target", tt.triple, "-c", "-emit-llvm", "-o", os.DevNull,
++				"-Xclang", "-fdump-record-layouts-simple", file).CombinedOutput()
++			if err != nil {
++				t.Skipf("clang cannot compile for %s: %v\n%s", tt.triple, err, out)
++			}
++			re := regexp.MustCompile(`(?s)Type: struct S(\d+)\s+Layout: <ASTRecordLayout\s+Size:(\d+)\s+(?:DataSize:\d+\s+)?Alignment:(\d+)\s+FieldOffsets: \[([^\]]*)\]`)
++			ms := re.FindAllStringSubmatch(string(out), -1)
++			if len(ms) != nstructs {
++				t.Fatalf("clang dumped %d structs, want %d", len(ms), nstructs)
++			}
++			for _, m := range ms {
++				k, _ := strconv.Atoi(m[1])
++				size, _ := strconv.ParseInt(m[2], 10, 64)
++				alignBits, _ := strconv.ParseInt(m[3], 10, 64)
++				var offs []int64
++				for _, s := range strings.Split(m[4], ",") {
++					v, _ := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
++					offs = append(offs, v)
++				}
++				if strings.Contains(tt.triple, "msvc") && onlyZeroWidth(cases[k].specs) {
++					continue // MSVC gives such a struct a size of its own
++				}
++				l := layoutBitfieldsABI(cases[k].specs, tt.unnamedAligns, tt.ms)
++				if l.size*8 != size || l.align*8 != alignBits {
++					t.Errorf("struct S%d: size/align = %d/%d, clang %d/%d\n%v", k, l.size*8, l.align*8, size, alignBits, cases[k].specs)
++					continue
++				}
++				for i, pl := range l.places {
++					off := pl.off
++					if pl.bits < 0 {
++						off *= 8
++					}
++					if off != offs[i] {
++						t.Errorf("struct S%d field %d: offset %d, clang %d\n%v", k, i, off, offs[i], cases[k].specs)
++						break
++					}
++				}
++			}
++		})
++	}
++}
++
++func onlyZeroWidth(specs []bfSpec) bool {
++	for _, s := range specs {
++		if s.bits != 0 {
++			return false
++		}
++	}
++	return true
++}
+diff --git a/ssa/bitfield_source.go b/ssa/bitfield_source.go
+new file mode 100644
+index 0000000..9230452
+--- /dev/null
++++ b/ssa/bitfield_source.go
+@@ -0,0 +1,220 @@
++/*
++ * Copyright (c) 2026 The XGo Authors (xgo.dev). All rights reserved.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package ssa
++
++import (
++	"fmt"
++	"go/token"
++	"go/types"
++
++	"github.com/xgo-dev/llvm"
++)
++
++// SetBitfieldStruct records the declared bit widths (-1 for an ordinary
++// field) of the struct whose first field is declared at pos. types.Sizes only
++// receives the fields of a struct, never its tags, so the source loader
++// registers tagged structs before type checking.
++func (p Program) SetBitfieldStruct(pos token.Pos, bits []int) {
++	if !pos.IsValid() {
++		return
++	}
++	p.packageSyntax.mu.Lock()
++	p.packageSyntax.bitfieldStructs[pos] = bits
++	p.packageSyntax.mu.Unlock()
++	p.packageSyntax.hasBitfieldStructs.Store(true)
++}
++
++func (p Program) registeredBitfields(fields []*types.Var) []int {
++	if len(fields) == 0 || !p.packageSyntax.hasBitfieldStructs.Load() {
++		return nil
++	}
++	p.packageSyntax.mu.RLock()
++	bits := p.packageSyntax.bitfieldStructs[fields[0].Pos()]
++	p.packageSyntax.mu.RUnlock()
++	if len(bits) != len(fields) {
++		return nil
++	}
++	return bits
++}
++
++// bitfieldUnnamedAligns reports whether unnamed bit-fields contribute their
++// type's alignment to the enclosing struct (AAPCS on non-Apple targets).
++func (p Program) bitfieldUnnamedAligns() bool {
++	arch := p.target.effectiveGOARCH()
++	if arch != "arm" && arch != "arm64" {
++		return false
++	}
++	switch p.target.effectiveGOOS() {
++	case "darwin", "ios", "windows":
++		return false
++	}
++	return true
++}
++
++func structVars(t *types.Struct) []*types.Var {
++	fields := make([]*types.Var, t.NumFields())
++	for i := range fields {
++		fields[i] = t.Field(i)
++	}
++	return fields
++}
++
++// bitfieldStructLayout lays out fields, of which bits[i] >= 0 are bit-fields.
++func (p *goProgram) bitfieldStructLayout(fields []*types.Var, bits []int) bfLayout {
++	prog := Program(p)
++	if prog.td.ByteOrder() == llvm.BigEndian {
++		panic("bit-fields are only supported on little-endian targets")
++	}
++	specs := make([]bfSpec, len(fields))
++	for i, f := range fields {
++		s := bfSpec{bits: -1, named: f.Name() != "_"}
++		if bits != nil && bits[i] >= 0 {
++			basic, ok := bitfieldBasic(f.Type())
++			if !ok {
++				panic(fmt.Sprintf("bit-field %s must have a boolean or integer type, not %v", f.Name(), f.Type()))
++			}
++			l := prog.hostBasicLayouts[basic.Kind()]
++			if l.size == 0 || int64(bits[i]) > l.size*8 {
++				panic(fmt.Sprintf("bit-field %s: width %d exceeds the %d bits of %v", f.Name(), bits[i], l.size*8, f.Type()))
++			}
++			if bits[i] == 0 && f.Name() != "_" {
++				panic(fmt.Sprintf("bit-field %s: only a blank field may have zero width", f.Name()))
++			}
++			s.bits, s.size, s.align = bits[i], l.size, l.align
++		} else {
++			s.size, s.align = p.Sizeof(f.Type()), p.Alignof(f.Type())
++		}
++		specs[i] = s
++	}
++	return layoutBitfieldsABI(specs, prog.bitfieldUnnamedAligns(), prog.target.effectiveGOOS() == "windows")
++}
++
++func bitfieldOffsets(l bfLayout) []int64 {
++	offs := make([]int64, len(l.places))
++	for i, pl := range l.places {
++		offs[i] = pl.off
++		if pl.bits >= 0 {
++			offs[i] = pl.off / 8
++		}
++	}
++	return offs
++}
++
++// bitfieldSourceLayout returns the layout of a type that is, or contains, a
++// struct with bit-fields.
++func (p *goProgram) bitfieldSourceLayout(t types.Type) (sourceLayout, bool) {
++	switch u := types.Unalias(t).Underlying().(type) {
++	case *types.Struct:
++		if bits, ok := structBitfields(u); ok {
++			l := p.bitfieldStructLayout(structVars(u), bits)
++			return sourceLayout{l.size, l.align}, true
++		}
++		if !containsBitfields(u) {
++			return sourceLayout{}, false
++		}
++		l, _ := aggregateSourceLayout(u.NumFields(), func(i int) sourceLayout {
++			ft := u.Field(i).Type()
++			return sourceLayout{p.Sizeof(ft), p.Alignof(ft)}
++		}, true)
++		return l, true
++	case *types.Array:
++		if !containsBitfields(u.Elem()) {
++			return sourceLayout{}, false
++		}
++		elem := sourceLayout{p.Sizeof(u.Elem()), p.Alignof(u.Elem())}
++		return arraySourceLayout(elem, u.Len()), true
++	}
++	return sourceLayout{}, false
++}
++
++// bitfieldFieldOffsets handles Offsetsof for structs with bit-fields (found
++// through the registry) or containing them.
++func (p *goProgram) bitfieldFieldOffsets(fields []*types.Var) ([]int64, bool) {
++	prog := Program(p)
++	if bits := prog.registeredBitfields(fields); bits != nil {
++		return bitfieldOffsets(p.bitfieldStructLayout(fields, bits)), true
++	}
++	for _, f := range fields {
++		if containsBitfields(f.Type()) {
++			_, offs := aggregateSourceLayout(len(fields), func(i int) sourceLayout {
++				ft := fields[i].Type()
++				return sourceLayout{p.Sizeof(ft), p.Alignof(ft)}
++			}, true)
++			return offs, true
++		}
++	}
++	return nil, false
++}
++
++// StructOffsetsof returns the byte offsets of the fields of t. Unlike
++// Offsetsof it can see struct tags and therefore bit-fields. The offset of a
++// bit-field is the offset of the first byte holding its bits.
++func (p *goProgram) StructOffsetsof(t *types.Struct) []int64 {
++	if bits, ok := structBitfields(t); ok {
++		return bitfieldOffsets(p.bitfieldStructLayout(structVars(t), bits))
++	}
++	return p.Offsetsof(structVars(t))
++}
++
++// BitfieldInfo describes the placement of a bit-field of a struct.
++type BitfieldInfo struct {
++	ByteOffset int64 // offset of the first byte holding the field's bits
++	Shift      int   // bit offset in that byte
++	Width      int
++	Signed     bool
++}
++
++// StructBitfields returns the bit-field placement of every field of t, or nil
++// if t declares no bit-field. Ordinary fields have a nil entry. Zero-width
++// fields have Width == 0.
++func (p *goProgram) StructBitfields(t *types.Struct) []*BitfieldInfo {
++	bits, ok := structBitfields(t)
++	if !ok {
++		return nil
++	}
++	l := p.bitfieldStructLayout(structVars(t), bits)
++	ret := make([]*BitfieldInfo, len(bits))
++	for i, pl := range l.places {
++		if pl.bits < 0 {
++			continue
++		}
++		basic, _ := bitfieldBasic(t.Field(i).Type())
++		ret[i] = &BitfieldInfo{
++			ByteOffset: pl.off / 8,
++			Shift:      int(pl.off % 8),
++			Width:      pl.bits,
++			Signed:     basic.Info()&types.IsUnsigned == 0 && basic.Info()&types.IsBoolean == 0,
++		}
++	}
++	return ret
++}
++
++// HasBitfields reports whether t is, or contains, a struct with bit-fields.
++func HasBitfields(t types.Type) bool { return containsBitfields(t) }
++
++// StructHasBitfields reports whether the struct itself declares bit-fields.
++func StructHasBitfields(t *types.Struct) bool { return hasBitfields(t) }
++
++// IsBitfield reports whether field i of t is a bit-field.
++func IsBitfield(t *types.Struct, i int) bool {
++	tag := t.Tag(i)
++	if tag == "" {
++		return false
++	}
++	_, ok := bitfieldTag(tag)
++	return ok
++}
+diff --git a/ssa/bitfield_test.go b/ssa/bitfield_test.go
+new file mode 100644
+index 0000000..3ffba57
+--- /dev/null
++++ b/ssa/bitfield_test.go
+@@ -0,0 +1,173 @@
++/*
++ * Copyright (c) 2026 The XGo Authors (xgo.dev). All rights reserved.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package ssa
++
++import (
++	"go/ast"
++	"go/importer"
++	"go/parser"
++	"go/token"
++	"go/types"
++	"strconv"
++	"testing"
++)
++
++const bitfieldTestSource = `package bf
++import "unsafe"
++type Flags struct {
++	Ready uint32 ` + "`bits:\"1\"`" + `
++	Mode  uint32 ` + "`bits:\"3\"`" + `
++	Delta int32  ` + "`bits:\"4\"`" + `
++	_     uint32 ` + "`bits:\"0\"`" + `
++	Level uint32 ` + "`bits:\"6\"`" + `
++	ID    int32
++}
++type Small struct {
++	A int8   ` + "`bits:\"3\"`" + `
++	B bool   ` + "`bits:\"1\"`" + `
++	C uint16 ` + "`bits:\"9\"`" + `
++	D uint8  ` + "`bits:\"5\"`" + `
++	E int64  ` + "`bits:\"40\"`" + `
++	F uint8
++}
++type Outer struct { X byte; F Flags; Y byte; S [2]Small }
++const FlagsSize = unsafe.Sizeof(Flags{})
++const IDOffset = unsafe.Offsetof(Flags{}.ID)
++const SmallSize = unsafe.Sizeof(Small{})
++const FOffset = unsafe.Offsetof(Small{}.F)
++const OuterSize = unsafe.Sizeof(Outer{})
++const SOffset = unsafe.Offsetof(Outer{}.S)
++`
++
++// registerBitfields is what the source loader does before type checking.
++func registerBitfields(prog Program, file *ast.File) {
++	ast.Inspect(file, func(n ast.Node) bool {
++		st, ok := n.(*ast.StructType)
++		if !ok {
++			return true
++		}
++		var bits []int
++		var first token.Pos
++		found := false
++		for _, field := range st.Fields.List {
++			w := -1
++			if field.Tag != nil {
++				tag, _ := strconv.Unquote(field.Tag.Value)
++				if v, ok := bitfieldTag(tag); ok {
++					w, found = v, true
++				}
++			}
++			for _, name := range field.Names {
++				if !first.IsValid() {
++					first = name.Pos()
++				}
++				bits = append(bits, w)
++			}
++		}
++		if found {
++			prog.SetBitfieldStruct(first, bits)
++		}
++		return true
++	})
++}
++
++func TestBitfieldStructLayout(t *testing.T) {
++	Initialize(InitAll)
++	for _, tc := range []struct {
++		os, arch, profile string
++		smallSize         int64
++		smallAlign        int64
++		fOffset           int64
++	}{
++		{"linux", "amd64", "", 16, 8, 8},
++		{"darwin", "arm64", "", 16, 8, 8},
++		{"linux", "arm64", "", 16, 8, 8},
++		{"linux", "386", "", 12, 4, 8},
++		{"linux", "arm", "", 16, 8, 8},
++		{"windows", "amd64", "", 24, 8, 16},
++	} {
++		t.Run(tc.os+"/"+tc.arch, func(t *testing.T) {
++			prog := NewProgram(&Target{GOOS: tc.os, GOARCH: tc.arch, WasmProfile: tc.profile})
++			defer prog.Dispose()
++			sizes := prog.TypeSizes(types.SizesFor("gc", tc.arch))
++			setTestRuntime(t, prog)
++			fset := token.NewFileSet()
++			file, err := parser.ParseFile(fset, "bf.go", bitfieldTestSource, 0)
++			if err != nil {
++				t.Fatal(err)
++			}
++			registerBitfields(prog, file)
++			conf := types.Config{Importer: importer.Default(), Sizes: sizes}
++			pkg, err := conf.Check("bf", fset, []*ast.File{file}, nil)
++			if err != nil {
++				t.Fatal(err)
++			}
++			constant := func(name string) int64 {
++				v, err := strconv.ParseInt(pkg.Scope().Lookup(name).(*types.Const).Val().ExactString(), 10, 64)
++				if err != nil {
++					t.Fatal(err)
++				}
++				return v
++			}
++			for name, want := range map[string]int64{
++				"FlagsSize": 12, "IDOffset": 8, "SmallSize": tc.smallSize, "FOffset": tc.fOffset,
++			} {
++				if got := constant(name); got != want {
++					t.Errorf("%s = %d, want %d", name, got, want)
++				}
++			}
++
++			flags := pkg.Scope().Lookup("Flags").Type()
++			small := pkg.Scope().Lookup("Small").Type()
++			outer := pkg.Scope().Lookup("Outer").Type()
++			for _, c := range []struct {
++				typ         types.Type
++				size, align int64
++			}{
++				{flags, 12, 4},
++				{small, tc.smallSize, tc.smallAlign},
++				{outer, constant("OuterSize"), max(4, tc.smallAlign)},
++			} {
++				lowered := prog.Type(c.typ, GoDecl)
++				if got := sizes.Sizeof(c.typ); got != c.size {
++					t.Errorf("%v checker size = %d, want %d", c.typ, got, c.size)
++				}
++				if got := sizes.Alignof(c.typ); got != c.align {
++					t.Errorf("%v checker align = %d, want %d", c.typ, got, c.align)
++				}
++				if got := prog.SizeOf(lowered); got != uint64(c.size) {
++					t.Errorf("%v LLVM size = %d, want %d: %v", c.typ, got, c.size, lowered.ll)
++				}
++				if got := prog.AlignOf(lowered); got != uint64(c.align) {
++					t.Errorf("%v LLVM align = %d, want %d", c.typ, got, c.align)
++				}
++			}
++			if got := prog.OffsetOf(prog.Type(flags, GoDecl), 5); got != 8 {
++				t.Errorf("Flags.ID LLVM offset = %d, want 8", got)
++			}
++			if got := prog.OffsetOf(prog.Type(small, GoDecl), 5); got != uint64(tc.fOffset) {
++				t.Errorf("Small.F LLVM offset = %d, want %d", got, tc.fOffset)
++			}
++			if got := prog.OffsetOf(prog.Type(outer, GoDecl), 3); got != uint64(constant("SOffset")) {
++				t.Errorf("Outer.S LLVM offset = %d, want %d", got, constant("SOffset"))
++			}
++			if prog.IsRegularMemory(flags) || prog.IsRegularMemory(outer) {
++				t.Error("a struct with bit-fields must not be compared as memory")
++			}
++		})
++	}
++}
+diff --git a/ssa/datastruct.go b/ssa/datastruct.go
+index b40002d..540038c 100644
+--- a/ssa/datastruct.go
++++ b/ssa/datastruct.go
+@@ -49,6 +49,9 @@ func (b Builder) FieldAddr(x Expr, idx int) Expr {
+ 	prog := b.Prog
+ 	b.assertStaticNilDeref(x)
+ 	tstruc := prog.Elem(x.Type)
++	if bf := prog.bitfieldStruct(tstruc); bf != nil && bf.fields[idx] != nil {
++		return b.bitfieldFieldAddr(x, tstruc, bf, idx)
++	}
+ 	telem := prog.Field(tstruc, idx)
+ 	pt := prog.Pointer(telem)
+ 	return Expr{llvm.CreateStructGEP(b.impl, prog.storageType(tstruc), x.impl, idx), pt}
+@@ -65,6 +68,9 @@ func (b Builder) getField(x Expr, idx int) Expr {
+ 		storage := b.Prog.rawType(x.RawType().Underlying())
+ 		return b.getField(Expr{b.simdToStorage(x.impl, x.Type), storage}, idx)
+ 	}
++	if bf := b.Prog.bitfieldStruct(x.Type); bf != nil && bf.fields[idx] != nil {
++		return b.bfGetField(x, bf, idx)
++	}
+ 	tfld := b.Prog.Field(x.Type, idx)
+ 	fld := llvm.CreateExtractValue(b.impl, x.impl, idx)
+ 	fld = b.unwrapStructField(x.Type, idx, fld)
+diff --git a/ssa/globals.go b/ssa/globals.go
+index 65ef013..b29ad88 100644
+--- a/ssa/globals.go
++++ b/ssa/globals.go
+@@ -108,6 +108,9 @@ func (prog Program) constStructValue(t Type, values []llvm.Value) llvm.Value {
+ // struct while linking modules, so global initializers must not use a second
+ // Type instance merely because it has the same Go shape.
+ func (prog Program) constStructValueAs(t Type, structType llvm.Type, values []llvm.Value) llvm.Value {
++	if bf := prog.bitfieldStruct(t); bf != nil {
++		return prog.bfConstStruct(t, structType, bf, values)
++	}
+ 	elements := structType.StructElementTypes()
+ 	fields := make([]llvm.Value, len(elements))
+ 	for i, value := range values {
+diff --git a/ssa/memory.go b/ssa/memory.go
+index 703c54a..c4a50a3 100644
+--- a/ssa/memory.go
++++ b/ssa/memory.go
+@@ -67,6 +67,9 @@ func (b Builder) aggregateValue(t Type, flds ...llvm.Value) Expr {
+ 		stored := b.aggregateValue(b.Prog.rawType(t.RawType().Underlying()), flds...)
+ 		return Expr{b.simdFromStorage(stored.impl, t), t}
+ 	}
++	if bf := b.Prog.bitfieldStruct(t); bf != nil {
++		return b.bfAggregateValue(t, bf, flds)
++	}
+ 	agg := llvm.Undef(t.ll)
+ 	for i, fld := range flds {
+ 		agg = b.impl.CreateInsertValue(agg, b.wrapStructField(t, i, fld), i, "")
+@@ -79,6 +82,10 @@ func (b Builder) aggregateInit(ptr llvm.Value, t Type, flds ...llvm.Value) {
+ }
+ 
+ func (b Builder) aggregateInitEx(ptr llvm.Value, t Type, volatile bool, flds ...llvm.Value) {
++	if bf := b.Prog.bitfieldStruct(t); bf != nil {
++		b.bfAggregateInit(ptr, t, bf, volatile, flds)
++		return
++	}
+ 	for i, fld := range flds {
+ 		if volatile && b.Prog.SizeOf(b.Prog.Field(t, i)) == 0 {
+ 			continue
+@@ -92,6 +99,9 @@ func (b Builder) aggregateInitEx(ptr llvm.Value, t Type, volatile bool, flds ...
+ }
+ 
+ func (b Builder) loadAggregateField(ptr llvm.Value, t Type, idx int, volatile bool) Expr {
++	if bf := b.Prog.bitfieldStruct(t); bf != nil && bf.fields[idx] != nil {
++		return b.bitfieldLoad(&bfAccess{bf.fields[idx], b.Prog.Field(t, idx)}, b.bfAddr(ptr, bf.fields[idx].byteOff))
++	}
+ 	tfld := b.Prog.Field(t, idx)
+ 	if b.Prog.SizeOf(tfld) == 0 {
+ 		return b.Prog.Zero(tfld)
+@@ -563,6 +573,9 @@ func (b Builder) Load(ptr Expr) Expr {
+ 		return b.pyLoad(ptr)
+ 	}
+ 	b.assertStaticNilDeref(ptr)
++	if a := b.Prog.bitfieldAccess(ptr.Type); a != nil {
++		return b.bitfieldLoad(a, ptr.impl)
++	}
+ 	storageType := b.Prog.Elem(ptr.Type)
+ 	telem := b.Prog.withoutNativeStorage(storageType)
+ 	if b.Prog.SizeOf(storageType) == 0 {
+@@ -585,6 +598,11 @@ func (b Builder) Load(ptr Expr) Expr {
+ func (b Builder) Store(ptr, val Expr) Expr {
+ 	raw := ptr.raw.Type
+ 	dbgInstrf("Store %v, %v, %v\n", raw, ptr.impl, val.impl)
++	if a := b.Prog.bitfieldAccess(ptr.Type); a != nil {
++		val = checkExpr(val, raw.(*types.Pointer).Elem(), b)
++		b.assertStaticNilDeref(ptr)
++		return Expr{b.bitfieldStore(a, ptr.impl, val.impl), b.Prog.Void()}
++	}
+ 	storageType := b.Prog.Elem(ptr.Type)
+ 	if storageType.kind == vkFuncPtr && val.kind == vkClosure {
+ 		// The raw signature alone does not distinguish a C pointer slot from
+diff --git a/ssa/package.go b/ssa/package.go
+index 54fbb8d..c8f6333 100644
+--- a/ssa/package.go
++++ b/ssa/package.go
+@@ -145,6 +145,11 @@ type aProgram struct {
+ 	// LLVM type is not a safe identity for this metadata.
+ 	structLayouts    typeutil.Map
+ 	hasStructLayouts bool
++	// Bit-field (`bits:"N"` tagged) struct support: pointer types produced by
++	// FieldAddr on a bit-field and the access information they carry.
++	hasBitfields bool
++	bfPtrs       map[bfPtrKey]Type
++	bfAccess     map[Type]*bfAccess
+ 	// Canonical types and their native slot-width views map to the same view.
+ 	nativeStorage map[Type]Type
+ 	goWordSize    int
+diff --git a/ssa/package_syntax.go b/ssa/package_syntax.go
+index 9ffd846..7f456a3 100644
+--- a/ssa/package_syntax.go
++++ b/ssa/package_syntax.go
+@@ -40,6 +40,8 @@ type packageSyntaxData struct {
+ 	nativeTypes           []nativeTypeDecl
+ 	nativeStructFields    map[token.Pos]bool
+ 	nativeStructVars      map[*types.Var]bool
++	hasBitfieldStructs    atomic.Bool
++	bitfieldStructs       map[token.Pos][]int
+ }
+ 
+ func newPackageSyntaxData() *packageSyntaxData {
+@@ -53,6 +55,7 @@ func newPackageSyntaxData() *packageSyntaxData {
+ 		typeCallConvs:        make(map[string]CallConv),
+ 		nativeStructFields:   make(map[token.Pos]bool),
+ 		nativeStructVars:     make(map[*types.Var]bool),
++		bitfieldStructs:      make(map[token.Pos][]int),
+ 	}
+ }
+ 
+diff --git a/ssa/type.go b/ssa/type.go
+index 5500e30..4cebb88 100644
+--- a/ssa/type.go
++++ b/ssa/type.go
+@@ -100,6 +100,9 @@ func (p *goProgram) Alignof(T types.Type) int64 {
+ }
+ 
+ func (p *goProgram) goAlignof(T types.Type) int64 {
++	if layout, ok := p.bitfieldSourceLayout(T); ok {
++		return layout.align
++	}
+ 	if layout, ok := p.hostLayout(T); ok {
+ 		return layout.align
+ 	}
+@@ -114,6 +117,9 @@ func (p *goProgram) goAlignof(T types.Type) int64 {
+ // A negative entry in the result indicates that the struct is too large.
+ func (p *goProgram) Offsetsof(fields []*types.Var) (ret []int64) {
+ 	prog := Program(p)
++	if offsets, ok := p.bitfieldFieldOffsets(fields); ok {
++		return offsets
++	}
+ 	native := prog.nativeFields(fields)
+ 	if prog.usesWideGoStorage() {
+ 		if native {
+@@ -159,6 +165,9 @@ func (p *goProgram) Sizeof(T types.Type) int64 {
+ }
+ 
+ func (p *goProgram) goSizeof(T types.Type) int64 {
++	if layout, ok := p.bitfieldSourceLayout(T); ok {
++		return layout.size
++	}
+ 	if layout, ok := p.hostLayout(T); ok {
+ 		return layout.size
+ 	}
+@@ -264,6 +273,9 @@ func (p Program) AlignOf(typ Type) uint64 {
+ 
+ // OffsetOf returns the offset of a field in a struct.
+ func (p Program) OffsetOf(typ Type, i int) uint64 {
++	if bf := p.bitfieldStruct(typ); bf != nil && bf.fields[i] != nil {
++		return uint64(bf.fields[i].byteOff)
++	}
+ 	return p.td.ElementOffset(p.storageType(typ), i)
+ }
+ 
+diff --git a/ssa/type_layout.go b/ssa/type_layout.go
+index 8d7b8f3..e9efa1a 100644
+--- a/ssa/type_layout.go
++++ b/ssa/type_layout.go
+@@ -25,6 +25,7 @@ import (
+ 
+ type structLayout struct {
+ 	wrapped []bool
++	bf      *bfStruct
+ }
+ 
+ func (p Program) hasNativeStructLayout(raw *types.Named) bool {
+@@ -71,6 +72,9 @@ func (p Program) structLayout(typ Type) (structLayout, bool) {
+ // removing zero-sized tail protection. When the desired layout differs from
+ // LLVM's natural layout, wrap only affected fields and preserve Go field indices.
+ func (p Program) toLLVMStructBody(raw *types.Struct, native bool) ([]llvm.Type, *structLayout) {
++	if bits, ok := structBitfields(raw); ok {
++		return p.toLLVMBitfieldBody(raw, bits)
++	}
+ 	host := hasHostLayout(raw)
+ 	fields := p.toLLVMFields(raw, native)
+ 	goarch := p.target.effectiveGOARCH()

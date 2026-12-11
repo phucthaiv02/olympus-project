@@ -1,0 +1,2530 @@
+diff --git a/cl/compile.go b/cl/compile.go
+index 754e53c37..9b806acb4 100644
+--- a/cl/compile.go
++++ b/cl/compile.go
+@@ -292,6 +292,16 @@ func (p *context) initStaticByteArrayGlobal(define bool, gbl *ssa.Global, g llss
+ 	if !ok || (basic.Kind() != types.Byte && basic.Kind() != types.Uint8) {
+ 		return false
+ 	}
++	// An element type linked to a 128-bit primitive is declared over uint8
++	// but is not byte storage.
++	if elem := p.type_(arr.Elem(), llssa.GoDecl); elem.IsInt128() {
++		values := make([]llssa.Expr, len(data))
++		for i, b := range data {
++			values[i], _ = p.prog.Int128Const(constant.MakeUint64(uint64(b)), elem)
++		}
++		g.Init(p.prog.ConstArray(p.type_(ptr.Elem(), llssa.GoDecl), values))
++		return true
++	}
+ 	g.Init(p.prog.ConstByteArray(p.type_(ptr.Elem(), llssa.GoDecl), data))
+ 	return true
+ }
+@@ -1720,9 +1730,13 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue
+ 			b.DeferStackDrain()
+ 		}
+ 	case *ssa.BinOp:
+-		if value, ok := foldConstComparison(v); ok {
+-			ret = p.prog.BoolVal(value)
+-			break
++		// Constants of a 128-bit type carry the sign of the declared
++		// underlying type, so their comparison is left to the primitive.
++		if _, wide := p.prog.Int128Of(v.X.Type()); !wide {
++			if value, ok := foldConstComparison(v); ok {
++				ret = p.prog.BoolVal(value)
++				break
++			}
+ 		}
+ 		if isUntypedNilConst(v.X) && isUntypedNilConst(v.Y) {
+ 			switch v.Op {
+@@ -3135,6 +3149,9 @@ func newPackageEx(prog llssa.Program, ct *CallerTracking, patches Patches, rewri
+ 			return nil, nil, err
+ 		}
+ 	}
++	if err = validateTypeLinks(pkgProg.Fset, pkgTypes, files); err != nil {
++		return nil, nil, err
++	}
+ 	if err = prog.ValidateLocalitiesFor(pkgTypes); err != nil {
+ 		return nil, nil, err
+ 	}
+@@ -3418,6 +3435,9 @@ func (p *context) patchLocalGenericNamed(t *types.Named) (*types.Named, bool) {
+ 	// Keep this detached object positionless so ABI naming does not append a
+ 	// loader-relative token.Pos that changes between package-cache processes.
+ 	obj := types.NewTypeName(token.NoPos, t.Obj().Pkg(), p.localNamedName(t, false), nil)
++	if p.prog != nil { // contexts built without a program (unit tests) have no 128-bit types
++		p.prog.CopyInt128Type(t, obj)
++	}
+ 	return types.NewNamed(obj, t.Underlying(), nil), true
+ }
+ 
+diff --git a/cl/import.go b/cl/import.go
+index 5f88183c6..dc08f76c7 100644
+--- a/cl/import.go
++++ b/cl/import.go
+@@ -1046,6 +1046,15 @@ func ParsePkgSyntaxWithOptions(prog llssa.Program, fset *token.FileSet, pkg *typ
+ 	syms := make(map[string]string)
+ 	linkDocs := make(map[*ast.CommentGroup]bool)
+ 	for _, file := range files {
++		decls, local := typeDecls(file)
++		for i, decl := range decls {
++			if local[i] {
++				if err := handleTypeLinks(prog, fset, pkg, decl, true); err != nil {
++					return err
++				}
++				markTypeLinkDocs(decl, linkDocs)
++			}
++		}
+ 		for _, decl := range file.Decls {
+ 			switch decl := decl.(type) {
+ 			case *ast.FuncDecl:
+@@ -1110,6 +1119,7 @@ func ParsePkgSyntaxWithOptions(prog llssa.Program, fset *token.FileSet, pkg *typ
+ 					if err := handleTypeDecl(prog, fset, pkg, decl); err != nil {
+ 						return err
+ 					}
++					markTypeLinkDocs(decl, linkDocs)
+ 				}
+ 			}
+ 		}
+@@ -1139,6 +1149,9 @@ func validateInternalDirectives(fset *token.FileSet, pkgPath string, files []*as
+ }
+ 
+ func handleTypeDecl(prog llssa.Program, fset *token.FileSet, pkg *types.Package, decl *ast.GenDecl) error {
++	if err := handleTypeLinks(prog, fset, pkg, decl, false); err != nil {
++		return err
++	}
+ 	cc, err := typeCallConv(fset, decl.Doc)
+ 	if err != nil {
+ 		return err
+diff --git a/cl/static_init.go b/cl/static_init.go
+index 4089bbe2d..2ebf9d470 100644
+--- a/cl/static_init.go
++++ b/cl/static_init.go
+@@ -1055,8 +1055,11 @@ func (p *context) buildStaticInitExprNamed(typ types.Type, node *staticInitNode,
+ 		if !staticInitArraySizeAllowed(u) {
+ 			return llssa.Expr{}, false
+ 		}
+-		if value, ok := staticInitByteArray(node, u); ok {
+-			return p.prog.ConstByteArray(lltyp, value), true
++		// A 128-bit element type declared over uint8 is not byte storage.
++		if !p.prog.Type(u.Elem(), llssa.GoDecl).IsInt128() {
++			if value, ok := staticInitByteArray(node, u); ok {
++				return p.prog.ConstByteArray(lltyp, value), true
++			}
+ 		}
+ 		n := int(u.Len())
+ 		values := make([]llssa.Expr, n)
+@@ -1142,6 +1145,9 @@ func (p *context) staticConstExpr(c *ssa.Const, typ llssa.Type) (llssa.Expr, boo
+ 	if !ok {
+ 		return llssa.Expr{}, false
+ 	}
++	if typ.IsInt128() {
++		return p.prog.Int128Const(c.Value, typ)
++	}
+ 	switch kind := basic.Kind(); {
+ 	case kind == types.Bool:
+ 		return p.prog.BoolVal(constant.BoolVal(c.Value)), true
+diff --git a/cl/type_link.go b/cl/type_link.go
+new file mode 100644
+index 000000000..81f60be67
+--- /dev/null
++++ b/cl/type_link.go
+@@ -0,0 +1,453 @@
++/*
++ * Copyright (c) 2026 The XGo Authors (xgo.dev). All rights reserved.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package cl
++
++import (
++	"fmt"
++	"go/ast"
++	"go/constant"
++	"go/token"
++	"go/types"
++
++	"github.com/xgo-dev/llgo/internal/directive"
++	llssa "github.com/xgo-dev/llgo/ssa"
++)
++
++// typeLink is a //llgo:link directive attached to a type declaration.
++type typeLink struct {
++	spec   *ast.TypeSpec
++	item   directive.Directive
++	local  string
++	target string
++}
++
++// typeLinks returns the //llgo:link directives that apply to the specs of a
++// type declaration. A directive in the doc of a declaration applies to its only
++// spec; inside a group it must document the spec it names.
++func typeLinks(decl *ast.GenDecl) (links []typeLink) {
++	for _, spec := range decl.Specs {
++		ts, ok := spec.(*ast.TypeSpec)
++		if !ok {
++			continue
++		}
++		var docs []*ast.CommentGroup
++		if len(decl.Specs) == 1 {
++			docs = append(docs, decl.Doc)
++		}
++		docs = append(docs, ts.Doc)
++		for _, doc := range docs {
++			for _, item := range directive.ParseGroup(doc) {
++				if item.Name != "llgo:link" {
++					continue
++				}
++				local, target := directive.ParseLinknameArgs(item.Args)
++				links = append(links, typeLink{ts, item, local, target})
++			}
++		}
++	}
++	return
++}
++
++// markTypeLinkDocs records the comment groups consumed by type links, so the
++// package-wide scan for misplaced //llgo:link directives accepts them.
++func markTypeLinkDocs(decl *ast.GenDecl, linkDocs map[*ast.CommentGroup]bool) {
++	if decl.Doc != nil && len(decl.Specs) == 1 {
++		linkDocs[decl.Doc] = true
++	}
++	for _, spec := range decl.Specs {
++		if ts, ok := spec.(*ast.TypeSpec); ok && ts.Doc != nil {
++			linkDocs[ts.Doc] = true
++		}
++	}
++}
++
++// int128Signedness maps an llgo.i128 / llgo.u128 link target to signedness.
++func int128Signedness(target string) (signed, ok bool) {
++	switch target {
++	case llssa.Int128Link:
++		return true, true
++	case llssa.Uint128Link:
++		return false, true
++	}
++	return false, false
++}
++
++// typeDecls returns the type declarations of file: those at package level,
++// then those inside function bodies (local reports which). A local linked type
++// is identified by the position of its name only.
++func typeDecls(file *ast.File) (decls []*ast.GenDecl, local []bool) {
++	top := make(map[*ast.GenDecl]bool)
++	for _, d := range file.Decls {
++		if decl, ok := d.(*ast.GenDecl); ok && decl.Tok == token.TYPE {
++			top[decl] = true
++			decls = append(decls, decl)
++			local = append(local, false)
++		}
++	}
++	ast.Inspect(file, func(n ast.Node) bool {
++		decl, ok := n.(*ast.GenDecl)
++		if !ok || decl.Tok != token.TYPE || top[decl] {
++			return true
++		}
++		decls = append(decls, decl)
++		local = append(local, true)
++		return true
++	})
++	return
++}
++
++// CollectTypeLinks records the 128-bit integer types declared in file, and the
++// types defined from other named types, which may be 128-bit integer types. It
++// needs no type information, so a loader can call it as it parses each file:
++// the type checker asks for sizes and alignments while it checks the declaring
++// package, before declaration syntax is otherwise processed. Invalid directives
++// are ignored here and diagnosed by ParsePkgSyntax.
++func CollectTypeLinks(prog llssa.Program, file *ast.File) {
++	decls, _ := typeDecls(file)
++	for _, decl := range decls {
++		for _, link := range typeLinks(decl) {
++			if link.local != link.spec.Name.Name || link.spec.Assign.IsValid() {
++				continue
++			}
++			if signed, ok := int128Signedness(link.target); ok {
++				prog.SetInt128Type("", signed, link.spec.Name.Pos())
++			}
++		}
++	}
++	ast.Inspect(file, func(n ast.Node) bool {
++		decl, ok := n.(*ast.GenDecl)
++		if !ok || decl.Tok != token.TYPE {
++			return true
++		}
++		for _, spec := range decl.Specs {
++			if ts, ok := spec.(*ast.TypeSpec); ok {
++				collectDefinedFrom(prog, ts)
++			}
++		}
++		return false
++	})
++}
++
++// collectDefinedFrom records a type definition whose right-hand side names
++// another type, such as "type Money Int128" or "type Money lib.Int128".
++func collectDefinedFrom(prog llssa.Program, spec *ast.TypeSpec) {
++	if spec.Assign.IsValid() {
++		return
++	}
++	x := ast.Unparen(spec.Type)
++	switch e := x.(type) {
++	case *ast.IndexExpr:
++		x = e.X
++	case *ast.IndexListExpr:
++		x = e.X
++	}
++	switch e := x.(type) {
++	case *ast.Ident:
++		if types.Universe.Lookup(e.Name) != nil || isTypeParam(spec, e.Name) {
++			return
++		}
++		prog.SetDefinedFrom(spec.Name.Pos(), "", e.Name)
++	case *ast.SelectorExpr:
++		if pkg, ok := e.X.(*ast.Ident); ok {
++			prog.SetDefinedFrom(spec.Name.Pos(), pkg.Name, e.Sel.Name)
++		}
++	}
++}
++
++func isTypeParam(spec *ast.TypeSpec, name string) bool {
++	if spec.TypeParams == nil {
++		return false
++	}
++	for _, field := range spec.TypeParams.List {
++		for _, id := range field.Names {
++			if id.Name == name {
++				return true
++			}
++		}
++	}
++	return false
++}
++
++// handleTypeLinks records the type links of a declaration. It runs before the
++// package is type-checked, so only syntax is available; validateTypeLinks
++// completes the checks once types exist.
++// A local declaration (inside a function body) is recorded by position only.
++func handleTypeLinks(prog llssa.Program, fset *token.FileSet, pkg *types.Package, decl *ast.GenDecl, local bool) error {
++	for _, link := range typeLinks(decl) {
++		pos := fset.Position(link.item.Pos)
++		name := link.spec.Name.Name
++		if link.target == "" {
++			return fmt.Errorf("%s: //llgo:link requires a local name and a target", pos)
++		}
++		if link.local != name {
++			return fmt.Errorf("%s: //llgo:link local name %q does not match declaration %q", pos, link.local, name)
++		}
++		signed, ok := int128Signedness(link.target)
++		if !ok {
++			return fmt.Errorf("%s: //llgo:link on type %s: unsupported target %q (want %s or %s)", pos, name, link.target, llssa.Int128Link, llssa.Uint128Link)
++		}
++		if link.spec.Assign.IsValid() {
++			return fmt.Errorf("%s: //llgo:link %s cannot be applied to the type alias %s", pos, link.target, name)
++		}
++		if link.spec.TypeParams != nil {
++			return fmt.Errorf("%s: //llgo:link %s cannot be applied to the generic type %s", pos, link.target, name)
++		}
++		if err := prog.Int128TargetError(); err != nil {
++			return fmt.Errorf("%s: %w", pos, err)
++		}
++		fullName := pkg.Path() + "." + name
++		if local {
++			fullName = ""
++		}
++		prog.SetInt128Type(fullName, signed, link.spec.Name.Pos())
++	}
++	return nil
++}
++
++// validateTypeLinks checks that each linked type declares an integer underlying
++// type, which the type checker needs for operators and untyped constants.
++func validateTypeLinks(fset *token.FileSet, pkg *types.Package, files []*ast.File) error {
++	for _, file := range files {
++		decls, _ := typeDecls(file)
++		for _, decl := range decls {
++			for _, link := range typeLinks(decl) {
++				if _, ok := int128Signedness(link.target); !ok {
++					continue
++				}
++				name := link.spec.Name.Name
++				var obj *types.TypeName
++				if scope := pkg.Scope().Innermost(link.spec.Name.Pos()); scope != nil {
++					_, found := scope.LookupParent(name, token.NoPos)
++					obj, _ = found.(*types.TypeName)
++				}
++				if obj == nil {
++					continue
++				}
++				if basic, ok := obj.Type().Underlying().(*types.Basic); !ok || basic.Info()&types.IsInteger == 0 {
++					return fmt.Errorf("%s: //llgo:link %s requires %s to be declared with an integer underlying type, not %s",
++						fset.Position(link.item.Pos), link.target, name, obj.Type().Underlying())
++				}
++			}
++		}
++	}
++	return nil
++}
++
++// ValidateInt128Uses rejects the uses of 128-bit integer types that the type
++// checker accepts, or evaluates, only because of their declared underlying
++// type, where the result would not follow the primitive:
++//   - constant expressions whose value depends on the sign of a negative
++//     constant of an llgo.u128 type declared with a signed underlying type
++//     (the type checker folds them as signed);
++//   - conversions of such a negative constant to a concrete type that is not
++//     128-bit;
++//   - conversions between strings and slices of 128-bit integers, which the
++//     type checker allows for byte and rune underlying types;
++//   - conversions between a pointer to a 128-bit integer and a pointer to a
++//     type of another size, or to a 128-bit integer of the other signedness.
++func ValidateInt128Uses(prog llssa.Program, fset *token.FileSet, info *types.Info, files []*ast.File) error {
++	if info == nil || !prog.HasInt128() {
++		return nil
++	}
++	is128 := func(t types.Type) bool {
++		_, ok := prog.Int128Of(t)
++		return ok
++	}
++	// signedU128 reports whether t is an llgo.u128 type declared with a
++	// signed underlying type: only its constants can be negative.
++	signedU128 := func(t types.Type) bool {
++		signed, ok := prog.Int128Of(t)
++		if !ok || signed {
++			return false
++		}
++		basic, ok := t.Underlying().(*types.Basic)
++		return ok && basic.Info()&types.IsUnsigned == 0
++	}
++	negative := func(e ast.Expr) bool {
++		tv := info.Types[e]
++		return tv.Value != nil && signedU128(tv.Type) && constant.Sign(tv.Value) < 0
++	}
++	var err error
++	fail := func(pos token.Pos, format string, args ...any) {
++		if err == nil {
++			err = fmt.Errorf("%s: %s", fset.Position(pos), fmt.Sprintf(format, args...))
++		}
++	}
++	for _, file := range files {
++		ast.Inspect(file, func(n ast.Node) bool {
++			if err != nil {
++				return false
++			}
++			switch e := n.(type) {
++			case *ast.BinaryExpr:
++				switch e.Op {
++				case token.SHR, token.QUO, token.REM, token.LSS, token.LEQ, token.GTR, token.GEQ:
++					if info.Types[e].Value != nil && (negative(e.X) || e.Op != token.SHR && negative(e.Y)) {
++						fail(e.OpPos, "constant %s of a negative llgo.u128 value is folded with the sign of its declared underlying type; compute it at run time", e.Op)
++					}
++				}
++			case *ast.CallExpr:
++				fun := info.Types[e.Fun]
++				if !fun.IsType() {
++					if id, ok := ast.Unparen(e.Fun).(*ast.Ident); ok && info.Types[e].Value != nil {
++						if b, ok := info.Uses[id].(*types.Builtin); ok && (b.Name() == "min" || b.Name() == "max") {
++							for _, arg := range e.Args {
++								if negative(arg) {
++									fail(e.Lparen, "constant %s of a negative llgo.u128 value is folded with the sign of its declared underlying type; compute it at run time", b.Name())
++								}
++							}
++						}
++					}
++					return true
++				}
++				if len(e.Args) != 1 {
++					return true
++				}
++				to, from := fun.Type, info.Types[e.Args[0]].Type
++				if from == nil {
++					return true
++				}
++				// Boxing in an interface keeps the 128-bit value; any other type
++				// that is not 128-bit, including one in the type set of a type
++				// parameter, would take the value folded with the declared sign.
++				if negative(e.Args[0]) {
++					for _, t := range typeSetTerms(to) {
++						if !is128(t) && !types.IsInterface(t) {
++							fail(e.Lparen, "cannot convert the negative llgo.u128 constant to %s: its value is not representable", t)
++							break
++						}
++					}
++				}
++				isString := func(t types.Type) bool {
++					b, ok := t.Underlying().(*types.Basic)
++					return ok && b.Info()&types.IsString != 0
++				}
++				int128Slice := func(t types.Type) bool {
++					s, ok := t.Underlying().(*types.Slice)
++					return ok && is128(s.Elem())
++				}
++				// The type checker allows a conversion from or to a type
++				// parameter when it is valid for every type in its type set,
++				// so check each pair of types. Converting a type to itself
++				// reinterprets nothing.
++				if types.Identical(to, from) {
++					return true
++				}
++				for _, to := range typeSetTerms(to) {
++					for _, from := range typeSetTerms(from) {
++						if types.Identical(to, from) {
++							continue
++						}
++						if isString(to) && int128Slice(from) || int128Slice(to) && isString(from) {
++							fail(e.Lparen, "cannot convert between %s and %s: the elements are 128-bit integers, not bytes or runes", from, to)
++						}
++						pto, ok1 := to.Underlying().(*types.Pointer)
++						pfrom, ok2 := from.Underlying().(*types.Pointer)
++						if !ok1 || !ok2 {
++							continue
++						}
++						sto, toOK := prog.Int128Of(pto.Elem())
++						sfrom, fromOK := prog.Int128Of(pfrom.Elem())
++						if toOK != fromOK {
++							fail(e.Lparen, "cannot convert %s to %s: a 128-bit integer and its declared underlying type differ in size", from, to)
++						} else if toOK && sto != sfrom {
++							fail(e.Lparen, "cannot convert %s to %s: llgo.i128 and llgo.u128 are different integer types", from, to)
++						}
++					}
++				}
++			}
++			return true
++		})
++	}
++	return err
++}
++
++// typeSetTerms returns the types that t stands for: the types of the type
++// set of its constraint when t is a type parameter, and t itself otherwise.
++// It returns nothing for a type parameter whose type set is not restricted to
++// a list of types.
++func typeSetTerms(t types.Type) []types.Type {
++	tp, ok := types.Unalias(t).(*types.TypeParam)
++	if !ok {
++		return []types.Type{t}
++	}
++	terms, _ := typeSetOf(tp.Constraint())
++	ret := make([]types.Type, len(terms))
++	for i, term := range terms {
++		ret[i] = term.Type()
++	}
++	return ret
++}
++
++// typeSetOf returns the terms of the type set of t, or all = true when the
++// set is not restricted to a list of types (an interface with only methods).
++// As in the language, the type set of an interface is the intersection of the
++// type sets of its elements, and that of a union is the union of its terms.
++func typeSetOf(t types.Type) (terms []*types.Term, all bool) {
++	switch u := t.Underlying().(type) {
++	case *types.Interface:
++		all = true
++		for i := 0; i < u.NumEmbeddeds(); i++ {
++			et, eall := typeSetOf(u.EmbeddedType(i))
++			switch {
++			case eall:
++			case all:
++				terms, all = et, false
++			default:
++				terms = intersectTerms(terms, et)
++			}
++		}
++		return terms, all
++	case *types.Union:
++		for i := 0; i < u.Len(); i++ {
++			term := u.Term(i)
++			if _, ok := term.Type().Underlying().(*types.Interface); ok {
++				et, eall := typeSetOf(term.Type())
++				if eall {
++					return nil, true
++				}
++				terms = append(terms, et...)
++				continue
++			}
++			terms = append(terms, term)
++		}
++		return terms, false
++	}
++	return []*types.Term{types.NewTerm(false, t)}, false
++}
++
++// intersectTerms returns the terms in the type sets of both a and b.
++func intersectTerms(a, b []*types.Term) (ret []*types.Term) {
++	includes := func(x *types.Term, t types.Type) bool {
++		if x.Tilde() {
++			return types.Identical(x.Type(), t.Underlying())
++		}
++		return types.Identical(x.Type(), t)
++	}
++	for _, x := range a {
++		for _, y := range b {
++			switch {
++			// Keep the narrower term: T rather than ~T.
++			case includes(x, y.Type()) && (!y.Tilde() || x.Tilde()):
++				ret = append(ret, y)
++			case includes(y, x.Type()):
++				ret = append(ret, x)
++			}
++		}
++	}
++	return ret
++}
+diff --git a/doc/LLGo-Link.md b/doc/LLGo-Link.md
+index a29900cba..eba433151 100644
+--- a/doc/LLGo-Link.md
++++ b/doc/LLGo-Link.md
+@@ -6,7 +6,7 @@ Binding Go Symbols and LLVM Intrinsics via //go:linkname and //llgo:link
+ LLGo lets Go code call C, C++ and Python libraries, and lets Go code be called from C, by attaching an external symbol name to a Go declaration. It does this with two directives:
+ 
+ - `//go:linkname`, the standard Go directive, whose *linkname* syntax LLGo extends with a calling-convention prefix.
+-- `//llgo:link`, an LLGo-specific directive for functions and methods, including methods which `//go:linkname` cannot handle.
++- `//llgo:link`, an LLGo-specific directive for functions, methods (including methods which `//go:linkname` cannot handle) and, for primitive types, type declarations.
+ 
+ For external symbols, **the prefix decides the ABI, and the presence of a body decides whether the declaration defines the symbol or references it.** These are two independent questions. A body never turns prefix interpretation off. `C.name` on a function with a body exports a C entry point, and `C.name` on a prototype references an external C function. The `llvm.` prefix instead binds a compiler intrinsic, as described below.
+ 
+@@ -321,6 +321,31 @@ Go body (`return Cursor{}` above). For `C.*`, `llgo.*` and `llvm.*` targets, LLG
+ ignores that body and uses the linked symbol or compiler operation. This also
+ allows the body to supply an implementation for builds with the Go compiler.
+ 
++## `//llgo:link` for types: 128-bit integers
++
++`//llgo:link` can also be placed directly above a type declaration, to link a Go type to a primitive type provided by the compiler. Two primitives exist, `llgo.i128` (C `__int128`) and `llgo.u128` (C `unsigned __int128`):
++
++```go
++//llgo:link Int128 llgo.i128
++type Int128 int64
++
++//llgo:link Uint128 llgo.u128
++type Uint128 uint64
++```
++
++The first argument must be the name of the declared type, and the declaration must be a plain, non-generic defined type (not an alias) with an integer underlying type. The underlying type is used only by the type checker: it makes the operators and untyped constants of the Go integer type available. Nothing else is taken from it. In particular constants are limited to the range of the underlying type, so build larger values at run time, for example `Int128(1) << n` with a variable `n`.
++
++The primitive decides everything else about the values:
++
++- Storage, size and alignment are those of `__int128` on the target (16 bytes, 16-byte aligned), also inside structs and arrays. `unsafe.Sizeof`, `unsafe.Alignof` and `unsafe.Offsetof` agree with an equivalent C program.
++- The signedness is that of the primitive, whatever the underlying type says: comparisons, `>>`, division and conversions behave as signed for `llgo.i128` and as unsigned for `llgo.u128`. The type checker folds constant expressions with the declared underlying type, so a constant expression whose value would depend on the sign of a negative constant of an `llgo.u128` type declared over a signed type (such as `UI(-1) >> 1`, `UI(-1) < 0`, or the conversion of `UI(-1)` to a type that is not 128-bit, other than an interface) is rejected; compute it at run time.
++- Operations follow Go integer semantics where Go and C differ. Integer division or remainder by zero panics, `MinInt128 / -1` is `MinInt128` and `MinInt128 % -1` is 0, signed overflow wraps, and a shift by a count of at least 128 gives 0 (or -1 for a negative signed value shifted right) and a negative count panics. Conversions from floating-point values saturate and map NaN to zero.
++- They are ordinary named types: they can be fields, array and slice elements, map keys and values, channel elements, closure variables, interface values and type arguments, and they may have methods. A type defined from one of them, such as `type Money Int128`, is the same primitive.
++- Conversions that the type checker allows only because of the declared underlying type, between strings and slices of these types (byte or rune underlying types) and between pointers to them and pointers to types of another size or to the other primitive, are rejected.
++- Functions declared with `//go:linkname` and a `C.` target can take and return them by value, or take or return a struct containing them, following the platform C ABI as `clang` does. The C header written for `//export` functions declares them as `__int128` and `unsigned __int128`. They are not supported on 32-bit x86 and ARM targets.
++
++`println` prints them in decimal. `reflect.Value.Int` and `Uint` return only the low 64 bits, and `SetInt` and `SetUint` take a 64-bit value, so the packages built on them (`fmt`, `encoding/json`, `encoding/binary`, `encoding/gob`, the comparison functions of `text/template`) read and write these types as 64-bit integers: give the type a `String` method to format it.
++
+ ## Summary of rules
+ 
+ ### Functions
+@@ -335,6 +360,7 @@ allows the body to supply an implementation for builds with the Go compiler.
+ | LLVM intrinsic | `//go:linkname` | `llvm.<name>` | — | Checked and expanded into an LLVM intrinsic call |
+ | External symbol / compiler operation | `//llgo:link` | `C.<name>` / `llgo.<name>` / `llvm.<name>` | Required Go body, ignored by LLGo | Use `//go:linkname` for a bodyless declaration |
+ | Method | `//llgo:link` | `<callconv>.<name>` | Placeholder body, ignored | (not applicable; a method always needs a placeholder body) |
++| Type | `//llgo:link` | `llgo.i128` / `llgo.u128` | (not applicable) | Links a type declaration to a 128-bit integer primitive |
+ 
+ On non-Windows targets, every `stdcall.` linkname (function or variable, with or without a body) is rejected with a compile error.
+ 
+diff --git a/internal/build/build.go b/internal/build/build.go
+index db1d1dcc8..1b8bc0759 100644
+--- a/internal/build/build.go
++++ b/internal/build/build.go
+@@ -914,7 +914,13 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package,
+ 		}
+ 		// We implicitly promise to keep doing ast.Object resolution. :(
+ 		const mode = parser.AllErrors | parser.ParseComments
+-		return parser.ParseFile(fset, filename, src, mode)
++		file, err := parser.ParseFile(fset, filename, src, mode)
++		if file != nil {
++			// Layout queries made while type-checking need to know about
++			// 128-bit integer types before declaration syntax is processed.
++			cl.CollectTypeLinks(prog, file)
++		}
++		return file, err
+ 	}
+ 	if conf.coverage != nil {
+ 		dedup.SetPrepare(func(pkgs []*packages.Package, driver *packages.Config) error {
+@@ -938,6 +944,7 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package,
+ 	if conf.AllowNoBody {
+ 		allowMissingFunctionBodies(initial)
+ 	}
++	allowGcLayoutDiagnostics(prog, initial)
+ 	if err := initialPackageListErrors(initial); err != nil {
+ 		return nil, err
+ 	}
+@@ -1036,6 +1043,10 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package,
+ 		prepareSpan.done()
+ 		return nil, err
+ 	}
++	if err := validateInt128Uses(prog, initial, altPkgs); err != nil {
++		prepareSpan.done()
++		return nil, err
++	}
+ 	if err := validateVectorMaps(prog, initial, altPkgs); err != nil {
+ 		prepareSpan.done()
+ 		return nil, err
+diff --git a/internal/build/int128_uses.go b/internal/build/int128_uses.go
+new file mode 100644
+index 000000000..e35b388bc
+--- /dev/null
++++ b/internal/build/int128_uses.go
+@@ -0,0 +1,66 @@
++package build
++
++import (
++	"strings"
++
++	gopackages "golang.org/x/tools/go/packages"
++
++	"github.com/xgo-dev/llgo/cl"
++	"github.com/xgo-dev/llgo/internal/packages"
++	llssa "github.com/xgo-dev/llgo/ssa"
++)
++
++// validateInt128Uses rejects, with a positioned error, the uses of 128-bit
++// integer types that the type checker accepts only because of their declared
++// underlying type (see cl.ValidateInt128Uses).
++func validateInt128Uses(prog llssa.Program, groups ...[]*packages.Package) error {
++	if !prog.HasInt128() {
++		return nil
++	}
++	seen := make(map[*packages.Package]bool)
++	var firstErr error
++	for _, roots := range groups {
++		packages.Visit(roots, nil, func(pkg *packages.Package) {
++			if firstErr != nil || seen[pkg] || pkg.TypesInfo == nil || pkg.IllTyped {
++				return
++			}
++			seen[pkg] = true
++			firstErr = cl.ValidateInt128Uses(prog, pkg.Fset, pkg.TypesInfo, pkg.Syntax)
++		})
++	}
++	return firstErr
++}
++
++// allowGcLayoutDiagnostics drops the diagnostics of gc's export compile from
++// packages that LLGo's own type check accepted, when the build declares 128-bit
++// integer types. gc lays a type linked to llgo.i128 or llgo.u128 out by its
++// declared underlying type, so a constant expression over unsafe.Sizeof,
++// Alignof or Offsetof of such a type can be rejected there although it is valid
++// with the 128-bit layout LLGo type-checks with. Packages are visited after
++// their imports, so an importer is no longer ill-typed only because of them.
++func allowGcLayoutDiagnostics(prog llssa.Program, initial []*packages.Package) {
++	if !prog.HasInt128() {
++		return
++	}
++	packages.Visit(initial, nil, func(pkg *packages.Package) {
++		if len(pkg.TypeErrors) == 0 && len(pkg.Errors) > 0 && onlyCompilerDiagnostics(pkg.Errors) {
++			pkg.Errors = nil
++		}
++		illTyped := len(pkg.Errors) > 0
++		for _, imp := range pkg.Imports {
++			illTyped = illTyped || imp.IllTyped
++		}
++		pkg.IllTyped = illTyped
++	})
++}
++
++// onlyCompilerDiagnostics reports whether every error is a diagnostic of gc's
++// compile, which go list reports with a "# <package>" first line.
++func onlyCompilerDiagnostics(errs []packages.Error) bool {
++	for _, err := range errs {
++		if err.Kind != gopackages.ListError || !strings.HasPrefix(err.Msg, "# ") {
++			return false
++		}
++	}
++	return true
++}
+diff --git a/internal/cabi/arch.go b/internal/cabi/arch.go
+index 211f932f0..34781335f 100644
+--- a/internal/cabi/arch.go
++++ b/internal/cabi/arch.go
+@@ -45,6 +45,45 @@ func elementTypes(td llvm.TargetData, typ llvm.Type) (types []llvm.Type) {
+ 	return
+ }
+ 
++// isSingleInt128 reports whether typ is an aggregate whose only non-empty
++// member is one 128-bit integer, such as struct { __int128 }. Clang passes and
++// returns such aggregates as a plain i128: it keeps the 16-byte alignment, so
++// AAPCS64 starts the register pair at an even register, and SysV can reject the
++// whole value when two integer registers are not free.
++func (p *Transformer) isSingleInt128(typ llvm.Type) bool {
++	switch typ.TypeKind() {
++	case llvm.StructTypeKind, llvm.ArrayTypeKind:
++	default:
++		return false
++	}
++	if p.Sizeof(typ) != 16 {
++		return false
++	}
++	var leaf llvm.Type
++	count := 0
++	var visit func(llvm.Type)
++	visit = func(t llvm.Type) {
++		if p.Sizeof(t) == 0 {
++			return
++		}
++		switch t.TypeKind() {
++		case llvm.StructTypeKind:
++			for _, field := range t.StructElementTypes() {
++				visit(field)
++			}
++		case llvm.ArrayTypeKind:
++			for i := 0; i < t.ArrayLength() && count < 2; i++ {
++				visit(t.ElementType())
++			}
++		default:
++			leaf = t
++			count++
++		}
++	}
++	visit(typ)
++	return count == 1 && leaf.TypeKind() == llvm.IntegerTypeKind && leaf.IntTypeWidth() == 128
++}
++
+ func checkTypes(typs []llvm.Type, typ llvm.Type) bool {
+ 	for _, t := range typs {
+ 		if t != typ {
+@@ -121,7 +160,7 @@ func (p *TypeInfoAmd64) IsWrapType(ctx llvm.Context, ftyp llvm.Type, typ llvm.Ty
+ 		classification := p.classifyAggregate(typ)
+ 		// An unaligned zero-sized member can require MEMORY even when the
+ 		// aggregate contains only one non-empty element.
+-		return classification.elements >= 2 || classification.unaligned
++		return classification.elements >= 2 || classification.unaligned || p.isSingleInt128(typ)
+ 	}
+ 	return false
+ }
+@@ -142,6 +181,11 @@ func (p *TypeInfoAmd64) GetTypeInfo(ctx llvm.Context, ftyp llvm.Type, typ llvm.T
+ 	default:
+ 		return info
+ 	}
++	if p.isSingleInt128(typ) {
++		info.Kind = AttrWidthType
++		info.Type1 = ctx.IntType(128)
++		return info
++	}
+ 	classification := p.classifyAggregate(typ)
+ 	if classification.unaligned {
+ 		// SysV classifies aggregates with unaligned fields as MEMORY, even
+@@ -292,6 +336,9 @@ func (p *TypeInfoArm64) IsWrapType(ctx llvm.Context, ftyp llvm.Type, typ llvm.Ty
+ 	bret := index == 0
+ 	switch typ.TypeKind() {
+ 	case llvm.StructTypeKind, llvm.ArrayTypeKind:
++		if p.isSingleInt128(typ) {
++			return true
++		}
+ 		if bret && elementTypesCount(typ) == 1 {
+ 			return false
+ 		}
+@@ -315,6 +362,11 @@ func (p *TypeInfoArm64) GetTypeInfo(ctx llvm.Context, ftyp llvm.Type, typ llvm.T
+ 	info.Align = p.Alignof(typ)
+ 	switch kind {
+ 	case llvm.StructTypeKind, llvm.ArrayTypeKind:
++		if p.isSingleInt128(typ) {
++			info.Kind = AttrWidthType
++			info.Type1 = ctx.IntType(128)
++			return info
++		}
+ 		n := elementTypesCount(typ)
+ 		if bret && n == 1 {
+ 			return info
+@@ -545,6 +597,11 @@ func (p *TypeInfoRiscv64) GetTypeInfo(ctx llvm.Context, ftyp llvm.Type, typ llvm
+ 		} else if info.Size <= 8 {
+ 			info.Kind = AttrWidthType
+ 			info.Type1 = ctx.Int64Type()
++		} else if info.Align == 16 {
++			// Clang coerces a 16-byte aligned aggregate to i128, which keeps
++			// its even register pair and 16-byte aligned stack slot.
++			info.Kind = AttrWidthType
++			info.Type1 = ctx.IntType(128)
+ 		} else {
+ 			info.Kind = AttrWidthType
+ 			info.Type1 = llvm.ArrayType(ctx.Int64Type(), 2)
+diff --git a/internal/cabi/arch_msvc.go b/internal/cabi/arch_msvc.go
+index 0f4f50d2d..0b4fa512f 100644
+--- a/internal/cabi/arch_msvc.go
++++ b/internal/cabi/arch_msvc.go
+@@ -19,7 +19,7 @@ func (p *TypeInfoWindowsAmd64) SkipEmptyParams() bool {
+ }
+ 
+ func (p *TypeInfoWindowsAmd64) IsWrapType(ctx llvm.Context, ftyp llvm.Type, typ llvm.Type, index int) bool {
+-	return isAggregateType(typ)
++	return isAggregateType(typ) || isInt128Type(typ)
+ }
+ 
+ func (p *TypeInfoWindowsAmd64) GetTypeInfo(ctx llvm.Context, ftyp llvm.Type, typ llvm.Type, index int) *TypeInfo {
+@@ -28,6 +28,19 @@ func (p *TypeInfoWindowsAmd64) GetTypeInfo(ctx llvm.Context, ftyp llvm.Type, typ
+ 		info.Kind = AttrVoid
+ 		return info
+ 	}
++	if isInt128Type(typ) {
++		// Clang passes __int128 through a caller-owned temporary like any
++		// other 16-byte value, but returns it in XMM0 as <2 x i64>.
++		info.Size, info.Align = 16, p.Alignof(typ)
++		if index == 0 {
++			info.Kind = AttrWidthType
++			info.Type1 = llvm.VectorType(ctx.Int64Type(), 2)
++		} else {
++			info.Kind = AttrPointer
++			info.Type1 = llvm.PointerType(typ, 0)
++		}
++		return info
++	}
+ 	if !isAggregateType(typ) {
+ 		return info
+ 	}
+@@ -229,6 +242,10 @@ func isAggregateType(typ llvm.Type) bool {
+ 	return false
+ }
+ 
++func isInt128Type(typ llvm.Type) bool {
++	return typ.TypeKind() == llvm.IntegerTypeKind && typ.IntTypeWidth() == 128
++}
++
+ func isRegisterAggregateSize(size int) bool {
+ 	return size == 1 || size == 2 || size == 4 || size == 8
+ }
+diff --git a/internal/header/header.go b/internal/header/header.go
+index 2980fe53a..9e058ccb8 100644
+--- a/internal/header/header.go
++++ b/internal/header/header.go
+@@ -290,6 +290,15 @@ func (hw *cheaderWriter) generateTypedef(t types.Type) string {
+ 
+ 		cTypeName := hw.goCTypeName(typ)
+ 
++		// A type linked to a 128-bit integer primitive is that primitive,
++		// whatever its declared underlying type.
++		if signed, ok := hw.p.Int128Of(typ); ok {
++			if signed {
++				return fmt.Sprintf("typedef __int128 %s;", cTypeName)
++			}
++			return fmt.Sprintf("typedef unsigned __int128 %s;", cTypeName)
++		}
++
+ 		// Special handling for function types
+ 		if sig, ok := underlying.(*types.Signature); ok {
+ 			// Generate return type
+diff --git a/runtime/internal/ffi/type.go b/runtime/internal/ffi/type.go
+index 8dc64ca73..828fb5758 100644
+--- a/runtime/internal/ffi/type.go
++++ b/runtime/internal/ffi/type.go
+@@ -101,6 +101,10 @@ var Typ = []*Type{
+ 	Slice:         TypeSlice,
+ }
+ 
++// TypeInt128 describes a 128-bit integer (__int128), for which libffi has no
++// scalar type: two 64-bit words with the 16-byte alignment of the integer.
++var TypeInt128 = newAggregateType(16, 16, ffi.Struct, []*Type{TypeUint64, TypeUint64, nil})
++
+ func ArrayOf(elem *Type, N int) *Type {
+ 	if N == 0 {
+ 		return typeEmpty
+diff --git a/runtime/internal/lib/reflect/deepequal.go b/runtime/internal/lib/reflect/deepequal.go
+index 09a00ea7f..80f61757d 100644
+--- a/runtime/internal/lib/reflect/deepequal.go
++++ b/runtime/internal/lib/reflect/deepequal.go
+@@ -165,9 +165,17 @@ func deepValueEqual(v1, v2 Value, visited map[visit]bool) bool {
+ 		}
+ 		// Can't do better than this:
+ 		return false
+-	case Int, Int8, Int16, Int32, Int64:
++	case Int64, Uint64:
++		if v1.isInt128() {
++			return v1.int128Words() == v2.int128Words()
++		}
++		if v1.kind() == Int64 {
++			return v1.Int() == v2.Int()
++		}
++		return v1.Uint() == v2.Uint()
++	case Int, Int8, Int16, Int32:
+ 		return v1.Int() == v2.Int()
+-	case Uint, Uint8, Uint16, Uint32, Uint64, Uintptr:
++	case Uint, Uint8, Uint16, Uint32, Uintptr:
+ 		return v1.Uint() == v2.Uint()
+ 	case String:
+ 		return v1.String() == v2.String()
+diff --git a/runtime/internal/lib/reflect/ffi_abi_go.go b/runtime/internal/lib/reflect/ffi_abi_go.go
+index 3d52a3c96..b191a6f5c 100644
+--- a/runtime/internal/lib/reflect/ffi_abi_go.go
++++ b/runtime/internal/lib/reflect/ffi_abi_go.go
+@@ -7,3 +7,5 @@ const ffiCallSliceAsTriple = true
+ const ffiSkipEmptyArgs = false
+ 
+ const ffiHostLayoutTailPadding = true
++
++const ffiInt128Return = true
+diff --git a/runtime/internal/lib/reflect/ffi_abi_llgo.go b/runtime/internal/lib/reflect/ffi_abi_llgo.go
+index 1df94ceaa..0dc9c9654 100644
+--- a/runtime/internal/lib/reflect/ffi_abi_llgo.go
++++ b/runtime/internal/lib/reflect/ffi_abi_llgo.go
+@@ -18,3 +18,7 @@ const ffiSkipEmptyArgs = runtime.GOARCH == "arm64" ||
+ // libffi must describe the unpadded layout: padding to typ.Size_ would turn
+ // an 8-byte register return such as (HostTail, byte) into a 12-byte sret.
+ const ffiHostLayoutTailPadding = runtime.GOOS != "windows" || runtime.GOARCH != "386"
++
++// Microsoft's x64 ABI returns a 128-bit integer in XMM0, which libffi cannot
++// describe.
++const ffiInt128Return = runtime.GOOS != "windows" || runtime.GOARCH != "amd64"
+diff --git a/runtime/internal/lib/reflect/hostlayout.go b/runtime/internal/lib/reflect/hostlayout.go
+index e0f6458..e33adaa 100644
+--- a/runtime/internal/lib/reflect/hostlayout.go
++++ b/runtime/internal/lib/reflect/hostlayout.go
+@@ -74,6 +74,11 @@ func hostLayoutFieldAlign(t *abi.Type) uint8 {
+ 			V int32
+ 		}{}))
+ 	case Int64, Uint64:
++		if t.Size_ > 8 {
++			// A type linked to llgo.i128 or llgo.u128 reports a 64-bit kind;
++			// its own alignment is the native one of the primitive.
++			return t.Align_
++		}
+ 		return uint8(unsafe.Alignof(struct {
+ 			_ structs.HostLayout
+ 			V int64
+diff --git a/runtime/internal/lib/reflect/type.go b/runtime/internal/lib/reflect/type.go
+index f5db38072..034b84d64 100644
+--- a/runtime/internal/lib/reflect/type.go
++++ b/runtime/internal/lib/reflect/type.go
+@@ -1224,9 +1224,10 @@ func haveIdenticalUnderlyingType(T, V *abi.Type, cmpTags bool) bool {
+ 	}
+ 
+ 	// Non-composite types of equal kind have same underlying type
+-	// (the predefined instance of the type).
++	// (the predefined instance of the type). A 128-bit integer has the kind
++	// of its declared underlying type, but not its size.
+ 	if Bool <= kind && kind <= Complex128 || kind == String || kind == UnsafePointer {
+-		return true
++		return T.Size_ == V.Size_
+ 	}
+ 
+ 	// Composite types.
+@@ -1569,7 +1570,8 @@ func funcStr(ft *funcType) string {
+ func MapOf(key, elem Type) Type {
+ 	// Map buckets support at most 8-byte alignment, independently of pointer
+ 	// width. SIMD storage needs more; pointers to it remain valid map entries.
+-	if key.Align() > 8 || elem.Align() > 8 {
++	// 128-bit integers are stored indirectly, as for map types in the source.
++	if !int128OnlyOverAligned(key.common()) || !int128OnlyOverAligned(elem.common()) {
+ 		panic("reflect.MapOf: vector storage is not supported in map key/value; use an array of scalars or a pointer")
+ 	}
+ 	ktyp := key.common()
+@@ -1617,13 +1619,13 @@ func MapOf(key, elem Type) Type {
+ 		return typehash(ktyp, p, seed)
+ 	}
+ 	mt.Flags = 0
+-	if ktyp.Size_ > maxKeySize {
++	if mapIndirectKey(ktyp) {
+ 		mt.KeySize = uint8(goarch.PtrSize)
+ 		mt.Flags |= 1 // indirect key
+ 	} else {
+ 		mt.KeySize = uint8(ktyp.Size_)
+ 	}
+-	if etyp.Size_ > maxValSize {
++	if mapIndirectElem(etyp) {
+ 		mt.ValueSize = uint8(goarch.PtrSize)
+ 		mt.Flags |= 2 // indirect value
+ 	} else {
+@@ -1728,11 +1730,48 @@ const (
+ 	maxValSize uintptr = abi.MapMaxElemBytes
+ )
+ 
++// int128OnlyOverAligned reports whether every part of t that needs more than
++// eight-byte alignment is a 128-bit integer. Other over-aligned storage is
++// SIMD vector storage.
++func int128OnlyOverAligned(t *abi.Type) bool {
++	if uintptr(t.Align_) <= 8 {
++		return true
++	}
++	switch t.Kind() {
++	case abi.Int64, abi.Uint64:
++		return t.Size_ == 16
++	case abi.Array:
++		return int128OnlyOverAligned(t.Elem())
++	case abi.Struct:
++		aligned := false
++		for _, f := range t.StructType().Fields {
++			if !int128OnlyOverAligned(f.Typ) {
++				return false
++			}
++			aligned = aligned || f.Typ.Align_ == t.Align_
++		}
++		return aligned
++	}
++	return false
++}
++
++// mapIndirectKey reports whether a map stores keys of type t behind a pointer:
++// when they are too large, or when they need more alignment than a bucket
++// slot guarantees. It matches the compiler's rule for map types.
++func mapIndirectKey(t *abi.Type) bool {
++	return t.Size_ > maxKeySize || uintptr(t.Align_) > bucketSize
++}
++
++// mapIndirectElem is mapIndirectKey for elements.
++func mapIndirectElem(t *abi.Type) bool {
++	return t.Size_ > maxValSize || uintptr(t.Align_) > bucketSize
++}
++
+ func bucketOf(ktyp, etyp *abi.Type) *abi.Type {
+-	if ktyp.Size_ > maxKeySize {
++	if mapIndirectKey(ktyp) {
+ 		ktyp = ptrTo(ktyp)
+ 	}
+-	if etyp.Size_ > maxValSize {
++	if mapIndirectElem(etyp) {
+ 		etyp = ptrTo(etyp)
+ 	}
+ 
+diff --git a/runtime/internal/lib/reflect/value.go b/runtime/internal/lib/reflect/value.go
+index 07354300f..d174a51d5 100644
+--- a/runtime/internal/lib/reflect/value.go
++++ b/runtime/internal/lib/reflect/value.go
+@@ -23,6 +23,7 @@ package reflect
+ import (
+ 	"errors"
+ 	"math"
++	"math/bits"
+ 	"unsafe"
+ 
+ 	"github.com/xgo-dev/llgo/runtime/abi"
+@@ -327,6 +328,10 @@ func (v Value) Equal(u Value) bool {
+ 		return false
+ 	}
+ 
++	if v.isInt128() {
++		return v.int128Words() == u.int128Words()
++	}
++
+ 	// Handle each Kind directly rather than calling valueInterface
+ 	// to avoid allocating.
+ 	switch v.Kind() {
+@@ -949,6 +954,9 @@ func (v Value) IsValid() bool {
+ // IsZero reports whether v is the zero value for its type.
+ // It panics if the argument is invalid.
+ func (v Value) IsZero() bool {
++	if v.isInt128() {
++		return v.int128Words() == [2]uint64{}
++	}
+ 	switch v.kind() {
+ 	case Bool:
+ 		return !v.Bool()
+@@ -1012,6 +1020,10 @@ func (v Value) IsZero() bool {
+ // It panics if CanSet returns false.
+ func (v Value) SetZero() {
+ 	v.mustBeAssignable()
++	if v.isInt128() {
++		*(*[2]uint64)(v.ptr) = [2]uint64{}
++		return
++	}
+ 	switch v.kind() {
+ 	case Bool:
+ 		*(*bool)(v.ptr) = false
+@@ -1331,6 +1343,10 @@ func (v Value) SetFloat(x float64) {
+ // It panics if v's Kind is not Int, Int8, Int16, Int32, or Int64, or if CanSet() is false.
+ func (v Value) SetInt(x int64) {
+ 	v.mustBeAssignable()
++	if v.kind() == Int64 && v.isInt128() {
++		setInt128(v.ptr, uint64(x), true)
++		return
++	}
+ 	switch k := v.kind(); k {
+ 	default:
+ 		panic(&ValueError{"reflect.Value.SetInt", v.kind()})
+@@ -1429,6 +1445,10 @@ func (v Value) SetMapIndex(key, elem Value) {
+ // It panics if v's Kind is not Uint, Uintptr, Uint8, Uint16, Uint32, or Uint64, or if CanSet() is false.
+ func (v Value) SetUint(x uint64) {
+ 	v.mustBeAssignable()
++	if v.kind() == Uint64 && v.isInt128() {
++		setInt128(v.ptr, x, false)
++		return
++	}
+ 	switch k := v.kind(); k {
+ 	default:
+ 		panic(&ValueError{"reflect.Value.SetUint", v.kind()})
+@@ -2361,10 +2381,13 @@ func toFFIType(typ *abi.Type) *ffi.Type {
+ 	// has alignment above the ordinary Go maximum of 8. libffi's scalar/struct
+ 	// descriptions cannot represent its vector calling convention. Check before
+ 	// skipping zero-sized fields; pointers and slice headers retain scalar ABI.
+-	if typ.Align_ > 8 {
++	if !int128OnlyOverAligned(typ) {
+ 		panic("reflect: libffi calls with vector storage are not supported")
+ 	}
+ 	kind := typ.Kind()
++	if (kind == abi.Int64 || kind == abi.Uint64) && typ.Size_ == 16 {
++		return ffi.TypeInt128
++	}
+ 	switch kind {
+ 	case abi.Bool, abi.Int, abi.Int8, abi.Int16, abi.Int32, abi.Int64,
+ 		abi.Uint, abi.Uint8, abi.Uint16, abi.Uint32, abi.Uint64, abi.Uintptr,
+@@ -2450,7 +2473,7 @@ func appendFFIPadding(fields []*ffi.Type, off, size uintptr) ([]*ffi.Type, uintp
+ func omitFFIArg(typ *abi.Type) bool {
+ 	// Keep the vector-storage diagnostic in toFFIType, including for empty
+ 	// arrays with vector alignment.
+-	return ffiSkipEmptyArgs && typ.Size_ == 0 && typ.Align_ <= 8
++	return ffiSkipEmptyArgs && typ.Size_ == 0 && int128OnlyOverAligned(typ)
+ }
+ 
+ func toFFISig(tin, tout []*abi.Type) (*ffi.Signature, error) {
+@@ -2469,6 +2492,9 @@ func toFFIRetType(tout []*abi.Type) *ffi.Type {
+ 	case 0:
+ 		return ffi.TypeVoid
+ 	case 1:
++		if !ffiInt128Return && tout[0].Size_ == 16 && (tout[0].Kind() == abi.Int64 || tout[0].Kind() == abi.Uint64) {
++			panic("reflect: calls returning a 128-bit integer are not supported on windows/amd64")
++		}
+ 		return toFFIType(tout[0])
+ 	default:
+ 		fields := make([]*ffi.Type, n)
+@@ -3192,10 +3218,162 @@ func makeInt(f flag, bits uint64, t Type) Value {
+ 		*(*uint32)(ptr) = uint32(bits)
+ 	case 8:
+ 		*(*uint64)(ptr) = bits
++	case 16:
++		setInt128(ptr, bits, false)
+ 	}
+ 	return Value{typ, ptr, f | flagIndir | flag(typ.Kind())}
+ }
+ 
++// isInt128 reports whether v holds a 128-bit integer, a type linked to a
++// compiler primitive: Int and Uint see only its low half.
++func (v Value) isInt128() bool {
++	k := v.kind()
++	return (k == Int64 || k == Uint64) && v.typ().Size_ == 16
++}
++
++// int128Words returns the two 64-bit words of the 128-bit integer held by v,
++// in memory order, for comparisons; the value is always stored indirectly.
++func (v Value) int128Words() [2]uint64 {
++	return *(*[2]uint64)(v.ptr)
++}
++
++// setInt128 stores bits, sign-extended when signed is set, in the 128-bit
++// integer at ptr.
++func setInt128(ptr unsafe.Pointer, bits uint64, signed bool) {
++	var hi uint64
++	if signed && int64(bits) < 0 {
++		hi = ^uint64(0)
++	}
++	storeInt128(ptr, hi, bits)
++}
++
++// storeInt128 stores the 128-bit integer hi:lo at ptr.
++func storeInt128(ptr unsafe.Pointer, hi, lo uint64) {
++	halves := (*[2]uint64)(ptr)
++	if goarch.BigEndian {
++		halves[0], halves[1] = hi, lo
++	} else {
++		halves[0], halves[1] = lo, hi
++	}
++}
++
++// int128Parts returns the high and low words of the 128-bit integer held by v.
++func (v Value) int128Parts() (hi, lo uint64) {
++	w := v.int128Words()
++	if goarch.BigEndian {
++		return w[0], w[1]
++	}
++	return w[1], w[0]
++}
++
++// negInt128 returns -(hi:lo) modulo 2^128.
++func negInt128(hi, lo uint64) (uint64, uint64) {
++	hi, lo = ^hi, -lo
++	if lo == 0 {
++		hi++
++	}
++	return hi, lo
++}
++
++// int128Float converts the 128-bit integer hi:lo to the float type of the
++// given size, rounding once as the compiled conversion does.
++func int128Float(hi, lo uint64, signed bool, size uintptr) float64 {
++	neg := signed && int64(hi) < 0
++	if neg {
++		hi, lo = negInt128(hi, lo)
++	}
++	// Keep the 64 leading bits, with the lowest one set when any bit below
++	// them is: converting them rounds the same way as converting all 128.
++	top, exp := lo, 0
++	if hi != 0 {
++		n := bits.LeadingZeros64(hi)
++		top = hi<<n | lo>>(64-n)
++		if lo<<n != 0 {
++			top |= 1
++		}
++		exp = 64 - n
++	}
++	f := float64(top)
++	if size == 4 {
++		f = float64(float32(top))
++	}
++	f = math.Ldexp(f, exp)
++	if neg {
++		f = -f
++	}
++	return f
++}
++
++// floatInt128 converts f to a 128-bit integer, truncating toward zero and
++// saturating as the compiled conversion does: NaN gives 0 and a value out of
++// range gives the nearest bound.
++func floatInt128(f float64, signed bool) (hi, lo uint64) {
++	switch {
++	case f != f:
++		return 0, 0
++	case signed && f >= 0x1p127:
++		return 1<<63 - 1, 1<<64 - 1
++	case signed && f <= -0x1p127:
++		return 1 << 63, 0
++	case !signed && f >= 0x1p128:
++		return 1<<64 - 1, 1<<64 - 1
++	case !signed && f <= 0:
++		return 0, 0
++	}
++	a := math.Trunc(math.Abs(f))
++	h := math.Floor(a / 0x1p64)
++	hi, lo = uint64(h), uint64(a-h*0x1p64)
++	if f < 0 {
++		hi, lo = negInt128(hi, lo)
++	}
++	return hi, lo
++}
++
++// int128Overflows64 reports whether v holds a 128-bit integer whose value
++// does not fit in the 64 bits that Int and Uint return.
++func (v Value) int128Overflows64() bool {
++	if !v.isInt128() {
++		return false
++	}
++	hi, lo := v.int128Parts()
++	if v.kind() == Int64 {
++		return hi != uint64(int64(lo)>>63)
++	}
++	return hi != 0
++}
++
++// makeInt128 returns a Value of the 128-bit integer type t equal to hi:lo.
++func makeInt128(f flag, hi, lo uint64, t Type) Value {
++	typ := t.common()
++	ptr := unsafe_New(typ)
++	storeInt128(ptr, hi, lo)
++	return Value{typ, ptr, f | flagIndir | flag(typ.Kind())}
++}
++
++// makeSignedInt is makeInt for a signed source value: a 128-bit result is
++// sign-extended.
++func makeSignedInt(f flag, bits uint64, t Type) Value {
++	typ := t.common()
++	if typ.Size() != 16 {
++		return makeInt(f, bits, t)
++	}
++	ptr := unsafe_New(typ)
++	setInt128(ptr, bits, true)
++	return Value{typ, ptr, f | flagIndir | flag(typ.Kind())}
++}
++
++// convertInt128 converts between two 128-bit integer types, which keeps all
++// 128 bits.
++func convertInt128(v Value, t Type) (Value, bool) {
++	typ := t.common()
++	if typ.Size() != 16 || v.typ().Size() != 16 {
++		return Value{}, false
++	}
++	ptr := unsafe_New(typ)
++	*(*[2]uint64)(ptr) = *(*[2]uint64)(v.ptr)
++	return Value{typ, ptr, v.flag.ro() | flagIndir | flag(typ.Kind())}, true
++}
++
+ // makeFloat returns a Value of type t equal to v (possibly truncated to float32),
+ // where t is a float32 or float64 type.
+ func makeFloat(f flag, v float64, t Type) Value {
+@@ -3260,31 +3438,53 @@ func makeRunes(f flag, v []rune, t Type) Value {
+ 
+ // convertOp: intXX -> [u]intXX
+ func cvtInt(v Value, t Type) Value {
+-	return makeInt(v.flag.ro(), uint64(v.Int()), t)
++	if ret, ok := convertInt128(v, t); ok {
++		return ret
++	}
++	return makeSignedInt(v.flag.ro(), uint64(v.Int()), t)
+ }
+ 
+ // convertOp: uintXX -> [u]intXX
+ func cvtUint(v Value, t Type) Value {
++	if ret, ok := convertInt128(v, t); ok {
++		return ret
++	}
+ 	return makeInt(v.flag.ro(), v.Uint(), t)
+ }
+ 
+ // convertOp: floatXX -> intXX
+ func cvtFloatInt(v Value, t Type) Value {
+-	return makeInt(v.flag.ro(), uint64(int64(v.Float())), t)
++	if t.Size() == 16 {
++		hi, lo := floatInt128(v.Float(), true)
++		return makeInt128(v.flag.ro(), hi, lo, t)
++	}
++	return makeSignedInt(v.flag.ro(), uint64(int64(v.Float())), t)
+ }
+ 
+ // convertOp: floatXX -> uintXX
+ func cvtFloatUint(v Value, t Type) Value {
++	if t.Size() == 16 {
++		hi, lo := floatInt128(v.Float(), false)
++		return makeInt128(v.flag.ro(), hi, lo, t)
++	}
+ 	return makeInt(v.flag.ro(), uint64(v.Float()), t)
+ }
+ 
+ // convertOp: intXX -> floatXX
+ func cvtIntFloat(v Value, t Type) Value {
++	if v.isInt128() {
++		hi, lo := v.int128Parts()
++		return makeFloat(v.flag.ro(), int128Float(hi, lo, true, t.Size()), t)
++	}
+ 	return makeFloat(v.flag.ro(), float64(v.Int()), t)
+ }
+ 
+ // convertOp: uintXX -> floatXX
+ func cvtUintFloat(v Value, t Type) Value {
++	if v.isInt128() {
++		hi, lo := v.int128Parts()
++		return makeFloat(v.flag.ro(), int128Float(hi, lo, false, t.Size()), t)
++	}
+ 	return makeFloat(v.flag.ro(), float64(v.Uint()), t)
+ }
+ 
+@@ -3307,7 +3507,7 @@ func cvtComplex(v Value, t Type) Value {
+ // convertOp: intXX -> string
+ func cvtIntString(v Value, t Type) Value {
+ 	s := "\uFFFD"
+-	if x := v.Int(); int64(rune(x)) == x {
++	if x := v.Int(); int64(rune(x)) == x && !v.int128Overflows64() {
+ 		s = string(rune(x))
+ 	}
+ 	return makeString(v.flag.ro(), s, t)
+@@ -3316,7 +3516,7 @@ func cvtIntString(v Value, t Type) Value {
+ // convertOp: uintXX -> string
+ func cvtUintString(v Value, t Type) Value {
+ 	s := "\uFFFD"
+-	if x := v.Uint(); uint64(rune(x)) == x {
++	if x := v.Uint(); uint64(rune(x)) == x && !v.int128Overflows64() {
+ 		s = string(rune(x))
+ 	}
+ 	return makeString(v.flag.ro(), s, t)
+diff --git a/runtime/internal/lib/reflect/value_go123.go b/runtime/internal/lib/reflect/value_go123.go
+index 329c5c8a9..1e25844cc 100644
+--- a/runtime/internal/lib/reflect/value_go123.go
++++ b/runtime/internal/lib/reflect/value_go123.go
+@@ -47,6 +47,9 @@ func (v Value) OverflowInt(x int64) bool {
+ 	switch k {
+ 	case Int, Int8, Int16, Int32, Int64:
+ 		bitSize := v.typ().Size() * 8
++		if bitSize > 64 {
++			return false // a 128-bit integer holds every 64-bit value
++		}
+ 		trunc := (x << (64 - bitSize)) >> (64 - bitSize)
+ 		return x != trunc
+ 	}
+@@ -60,6 +63,9 @@ func (v Value) OverflowUint(x uint64) bool {
+ 	switch k {
+ 	case Uint, Uintptr, Uint8, Uint16, Uint32, Uint64:
+ 		bitSize := v.typ_.Size() * 8 // ok to use v.typ_ directly as Size doesn't escape
++		if bitSize > 64 {
++			return false // a 128-bit integer holds every 64-bit value
++		}
+ 		trunc := (x << (64 - bitSize)) >> (64 - bitSize)
+ 		return x != trunc
+ 	}
+diff --git a/runtime/internal/runtime/map.go b/runtime/internal/runtime/map.go
+index 6404d3a1c..c0bf85881 100644
+--- a/runtime/internal/runtime/map.go
++++ b/runtime/internal/runtime/map.go
+@@ -1486,12 +1486,23 @@ func moveToBmap(t *maptype, h *hmap, dst *bmap, pos int, src *bmap) (*bmap, int)
+ 
+ 		dst.tophash[pos] = src.tophash[i]
+ 		if t.IndirectKey() {
+-			*(*unsafe.Pointer)(dstK) = *(*unsafe.Pointer)(srcK)
++			srcK = *(*unsafe.Pointer)(srcK)
++			if t.NeedKeyUpdate() {
++				kStore := newobject(t.Key)
++				typedmemmove(t.Key, kStore, srcK)
++				srcK = kStore
++			}
++			// Otherwise the key is never written again, so the clone can
++			// share it with the original map.
++			*(*unsafe.Pointer)(dstK) = srcK
+ 		} else {
+ 			typedmemmove(t.Key, dstK, srcK)
+ 		}
+ 		if t.IndirectElem() {
+-			*(*unsafe.Pointer)(dstEle) = *(*unsafe.Pointer)(srcEle)
++			// Elements are written in place, so each map needs its own.
++			eStore := newobject(t.Elem)
++			typedmemmove(t.Elem, eStore, *(*unsafe.Pointer)(srcEle))
++			*(*unsafe.Pointer)(dstEle) = eStore
+ 		} else {
+ 			typedmemmove(t.Elem, dstEle, srcEle)
+ 		}
+@@ -1515,7 +1526,9 @@ func mapclone2(t *maptype, src *hmap) *hmap {
+ 		fatal("concurrent map clone and map write")
+ 	}
+ 
+-	if src.B == 0 {
++	// A bucket that holds pointers to elements, or to keys that may be
++	// updated, cannot be copied as a whole: the clone needs its own copies.
++	if src.B == 0 && !(t.IndirectKey() && t.NeedKeyUpdate()) && !t.IndirectElem() {
+ 		dst.buckets = newobject(t.Bucket)
+ 		dst.count = src.count
+ 		// Bucket descriptors can omit struct fields. Clone the existing key
+diff --git a/runtime/internal/runtime/z_error.go b/runtime/internal/runtime/z_error.go
+index d32f606d2..bdd9aa5ce 100644
+--- a/runtime/internal/runtime/z_error.go
++++ b/runtime/internal/runtime/z_error.go
+@@ -21,6 +21,7 @@ import (
+ 
+ 	"github.com/xgo-dev/llgo/runtime/abi"
+ 	"github.com/xgo-dev/llgo/runtime/internal/clite/bitcast"
++	"github.com/xgo-dev/llgo/runtime/internal/runtime/goarch"
+ )
+ 
+ type errorString string
+@@ -204,13 +205,23 @@ func printanycustomtype(i any) {
+ 			print(typestring, "(", *(*bool)(e.data), ")")
+ 		}
+ 	case abi.Int, abi.Int8, abi.Int16, abi.Int32, abi.Int64:
+-		if isDirectIface(e._type) {
++		if e._type.Size_ == 16 {
++			hi, lo := int128Halves(e.data)
++			print(typestring, "(")
++			PrintInt128(hi, lo)
++			print(")")
++		} else if isDirectIface(e._type) {
+ 			print(typestring, "(", int64(uintptr(e.data)), ")")
+ 		} else {
+ 			print(typestring, "(", *(*int64)(e.data), ")")
+ 		}
+ 	case abi.Uint, abi.Uint8, abi.Uint16, abi.Uint32, abi.Uint64, abi.Uintptr:
+-		if isDirectIface(e._type) {
++		if e._type.Size_ == 16 {
++			hi, lo := int128Halves(e.data)
++			print(typestring, "(")
++			PrintUint128(hi, lo)
++			print(")")
++		} else if isDirectIface(e._type) {
+ 			print(typestring, "(", uint64(uintptr(e.data)), ")")
+ 		} else {
+ 			print(typestring, "(", *(*uint64)(e.data), ")")
+@@ -253,3 +264,12 @@ func PanicSIMDImmediate() {
+ func PanicSIMDUnimplemented(name string) {
+ 	panic(errorString("unimplemented SIMD intrinsic: " + name))
+ }
++
++// int128Halves returns the high and low 64 bits of the 128-bit integer at p.
++func int128Halves(p unsafe.Pointer) (hi, lo uint64) {
++	halves := (*[2]uint64)(p)
++	if goarch.BigEndian {
++		return halves[0], halves[1]
++	}
++	return halves[1], halves[0]
++}
+diff --git a/runtime/internal/runtime/z_print.go b/runtime/internal/runtime/z_print.go
+index bc7a14606..fb8619a7b 100644
+--- a/runtime/internal/runtime/z_print.go
++++ b/runtime/internal/runtime/z_print.go
+@@ -46,6 +46,50 @@ func PrintInt(v int64) {
+ 	printDecimal(u, negative)
+ }
+ 
++// PrintUint128 prints the unsigned 128-bit integer hi<<64 | lo.
++func PrintUint128(hi, lo uint64) {
++	printDecimal128(hi, lo, false)
++}
++
++// PrintInt128 prints the two's complement 128-bit integer hi<<64 | lo.
++func PrintInt128(hi, lo uint64) {
++	negative := int64(hi) < 0
++	if negative {
++		lo = ^lo + 1
++		hi = ^hi
++		if lo == 0 {
++			hi++
++		}
++	}
++	printDecimal128(hi, lo, negative)
++}
++
++func printDecimal128(hi, lo uint64, negative bool) {
++	// uint128 needs at most 39 digits plus a sign. Divide the four 32-bit
++	// limbs by ten repeatedly, using stack storage as printDecimal does.
++	buf := c.Alloca(40)
++	limbs := [4]uint64{lo & 0xffffffff, lo >> 32, hi & 0xffffffff, hi >> 32}
++	i := uintptr(40)
++	for {
++		var rem uint64
++		for n := 3; n >= 0; n-- {
++			cur := rem<<32 | limbs[n]
++			limbs[n] = cur / 10
++			rem = cur % 10
++		}
++		i--
++		*(*byte)(unsafe.Add(buf, i)) = '0' + byte(rem)
++		if limbs[0]|limbs[1]|limbs[2]|limbs[3] == 0 {
++			break
++		}
++	}
++	if negative {
++		i--
++		*(*byte)(unsafe.Add(buf, i)) = '-'
++	}
++	c.Fwrite(unsafe.Add(buf, i), 1, 40-i, c.Stderr)
++}
++
+ func printDecimal(v uint64, negative bool) {
+ 	// uint64 needs at most 20 digits. Use stack storage explicitly because
+ 	// printing is also used on panic paths and before runtime initialization.
+diff --git a/ssa/abi/abi.go b/ssa/abi/abi.go
+index d1d36c4fa..520aa3893 100644
+--- a/ssa/abi/abi.go
++++ b/ssa/abi/abi.go
+@@ -135,6 +135,11 @@ type Builder struct {
+ 	buf     []byte
+ 	PtrSize uintptr
+ 	Sizes   types.Sizes
++
++	// Int128, when set, reports whether t is a named 128-bit integer type
++	// (and whether it is signed). The Go underlying type of such a type says
++	// nothing about its representation.
++	Int128 func(t types.Type) (signed, ok bool)
+ }
+ 
+ // New creates a new ABI type Builder.
+diff --git a/ssa/abi/map.go b/ssa/abi/map.go
+index 71bdfa9b3..6da55cfe9 100644
+--- a/ssa/abi/map.go
++++ b/ssa/abi/map.go
+@@ -39,10 +39,10 @@ func (b *Builder) mapBucketType(t *types.Map) types.Type {
+ func MapBucketType(t *types.Map, sizes types.Sizes) types.Type {
+ 	keytype := t.Key()
+ 	elemtype := t.Elem()
+-	if sizes.Sizeof(keytype) > MAXKEYSIZE {
++	if IndirectKey(keytype, sizes) {
+ 		keytype = types.NewPointer(keytype)
+ 	}
+-	if sizes.Sizeof(elemtype) > MAXELEMSIZE {
++	if IndirectElem(elemtype, sizes) {
+ 		elemtype = types.NewPointer(elemtype)
+ 	}
+ 
+@@ -132,16 +132,28 @@ func MapBucketType(t *types.Map, sizes types.Sizes) types.Type {
+ 	return bucket
+ }
+ 
++// IndirectKey reports whether the map implementation stores keys of type t
++// behind a pointer: when they are too large, or when they need more alignment
++// than a bucket guarantees (a bucket's slots start at an eight-byte offset).
++func IndirectKey(t types.Type, sizes types.Sizes) bool {
++	return sizes.Sizeof(t) > MAXKEYSIZE || sizes.Alignof(t) > BUCKETSIZE
++}
++
++// IndirectElem is IndirectKey for elements.
++func IndirectElem(t types.Type, sizes types.Sizes) bool {
++	return sizes.Sizeof(t) > MAXELEMSIZE || sizes.Alignof(t) > BUCKETSIZE
++}
++
+ func isPointer(t types.Type) (ok bool) {
+ 	_, ok = t.Underlying().(*types.Pointer)
+ 	return
+ }
+ 
+ func MapTypeFlags(t *types.Map, sizes types.Sizes) (flags int) {
+-	if sizes.Sizeof(t.Key()) > MAXKEYSIZE {
++	if IndirectKey(t.Key(), sizes) {
+ 		flags |= 1 // indirect key
+ 	}
+-	if sizes.Sizeof(t.Elem()) > MAXELEMSIZE {
++	if IndirectElem(t.Elem(), sizes) {
+ 		flags |= 2 // indirect value
+ 	}
+ 	if IsReflexive(t.Key()) {
+diff --git a/ssa/abi/type.go b/ssa/abi/type.go
+index 79de03f5d..5f310b929 100644
+--- a/ssa/abi/type.go
++++ b/ssa/abi/type.go
+@@ -351,6 +351,12 @@ func (b *Builder) Kind(t types.Type) abi.Kind {
+ 	case *types.Chan:
+ 		return abi.Chan
+ 	case *types.Named:
++		if signed, ok := b.int128(t); ok {
++			if signed {
++				return abi.Int64
++			}
++			return abi.Uint64
++		}
+ 		return b.Kind(t.Underlying())
+ 	}
+ 	panic("unsupported kind: " + t.String())
+@@ -482,6 +488,9 @@ func (b *Builder) Size(t types.Type) uintptr {
+ 	case *types.Chan:
+ 		return b.PtrSize
+ 	case *types.Named:
++		if _, ok := b.int128(t); ok {
++			return 16
++		}
+ 		return b.Size(t.Underlying())
+ 	}
+ 	panic("unsupported size: " + t.String())
+@@ -581,7 +590,17 @@ func (b *Builder) EqualName(t types.Type) string {
+ 	case *types.Chan:
+ 		return "memequalptr"
+ 	case *types.Named:
++		if _, ok := b.int128(t); ok {
++			return "memequal128"
++		}
+ 		return b.EqualName(t.Underlying())
+ 	}
+ 	panic("unsupported equal: " + t.String())
+ }
++
++func (b *Builder) int128(t types.Type) (signed, ok bool) {
++	if b.Int128 == nil {
++		return false, false
++	}
++	return b.Int128(t)
++}
+diff --git a/ssa/abitype.go b/ssa/abitype.go
+index 04a786d68..a350cccce 100644
+--- a/ssa/abitype.go
++++ b/ssa/abitype.go
+@@ -149,7 +149,7 @@ func (b Builder) abiCommonFields(t types.Type, name string, hasUncommon bool, gl
+ 		}
+ 	default:
+ 		equal = b.Pkg.rtFunc(RuntimeSymbol(name,
+-			"memequal0", "memequal8", "memequal16", "memequal32", "memequal64", "memequalptr", "f32equal",
++			"memequal0", "memequal8", "memequal16", "memequal32", "memequal64", "memequal128", "memequalptr", "f32equal",
+ 			"f64equal", "c64equal", "c128equal", "strequal", "nilinterequal", "interequal",
+ 		))
+ 		b.Pkg.recordAbiTypeFakeUse(global, equal.impl)
+diff --git a/ssa/datastruct.go b/ssa/datastruct.go
+index 467849242..37daaa0d5 100644
+--- a/ssa/datastruct.go
++++ b/ssa/datastruct.go
+@@ -244,6 +244,9 @@ func indexNeedsCheck(idx Expr, max Expr) bool {
+ }
+ 
+ func (b Builder) boundsArg(idx Expr) (Expr, bool) {
++	if idx.Type.IsInt128() {
++		idx = b.clampInt128Index(idx)
++	}
+ 	signed := idx.kind == vkSigned
+ 	typ := b.Prog.Int64()
+ 	if idx.impl.Type() != typ.ll {
+@@ -260,6 +263,9 @@ func (b Builder) boundsArg(idx Expr) (Expr, bool) {
+ // and truncated only after that check.
+ func (b Builder) checkIndex(idx Expr, max Expr) Expr {
+ 	prog := b.Prog
++	if idx.Type.IsInt128() {
++		idx = b.clampInt128Index(idx)
++	}
+ 	// GEP indexes use the native word size. Keep a wider index intact until
+ 	// after its bounds check: truncating first can turn an out-of-range uint64
+ 	// into an apparently valid 32-bit index.
+@@ -581,6 +587,8 @@ func (b Builder) makeSlice(t Type, len, cap Expr, heap bool, capacity int64) (re
+ 	dbgInstrf("MakeSlice %v, %v, %v\n", t.RawType(), len.impl, cap.impl)
+ 	prog := b.Prog
+ 	telem := prog.Index(t)
++	len = b.narrowInt128Size(len, "makeslice: len out of range")
++	cap = b.narrowInt128Size(cap, "makeslice: cap out of range")
+ 	fn := "MakeSlice"
+ 	if prog.SizeOf(len.Type) > prog.SizeOf(prog.Int()) || prog.SizeOf(cap.Type) > prog.SizeOf(prog.Int()) {
+ 		fn = "MakeSlice64"
+@@ -869,10 +877,14 @@ func mapKeyFastKind(prog Program, mapType types.Type) mapFastKind {
+ 	// The specialized runtime map operations return direct bucket storage.
+ 	// Large values are stored indirectly by the map implementation, so use
+ 	// the generic operations to preserve their pointer indirection semantics.
+-	if prog.SizeOf(prog.rawType(m.Elem())) > abi.MAXELEMSIZE {
++	if prog.mapSlotIndirect(prog.rawType(m.Elem()), abi.MAXELEMSIZE) {
+ 		return mapFastNone
+ 	}
+ 	ptrSize := prog.GoWordSize()
++	if _, ok := prog.Int128Of(m.Key()); ok {
++		// The declared underlying type of a 128-bit integer is not its width.
++		return mapFastNone
++	}
+ 	key := types.Unalias(m.Key()).Underlying()
+ 	switch key := key.(type) {
+ 	case *types.Basic:
+@@ -1137,6 +1149,7 @@ func (b Builder) MakeChan(t Type, size Expr) (ret Expr) {
+ 	dbgInstrf("MakeChan %v, %v\n", t.RawType(), size.impl)
+ 	prog := b.Prog
+ 	eltSize := prog.IntVal(prog.SizeOf(prog.Elem(t)), prog.Int())
++	size = b.narrowInt128Size(size, "makechan: size out of range")
+ 	fn := "NewChan"
+ 	if prog.SizeOf(size.Type) > prog.SizeOf(prog.Int()) {
+ 		fn = "NewChan64"
+diff --git a/ssa/di.go b/ssa/di.go
+index 2680e964b..379ccfd1a 100644
+--- a/ssa/di.go
++++ b/ssa/di.go
+@@ -395,6 +395,14 @@ func (b diBuilder) createTypedefType(name string, ty Type, pos token.Position) D
+ 		rawUnderlying = b.prog.toType(signature)
+ 	}
+ 	underlyingType := b.diType(rawUnderlying, pos)
++	if ty.IsInt128() {
++		// The declared underlying type says nothing about the representation.
++		name, encoding := "__int128", llvm.DW_ATE_signed
++		if ty.kind == vkUnsigned {
++			name, encoding = "unsigned __int128", llvm.DW_ATE_unsigned
++		}
++		underlyingType = &aDIType{b.di.CreateBasicType(llvm.DIBasicType{Name: name, SizeInBits: 128, Encoding: encoding})}
++	}
+ 	typ := b.di.CreateTypedef(llvm.DITypedef{
+ 		Name:        name,
+ 		Type:        underlyingType.ll,
+@@ -535,12 +543,12 @@ func (b diBuilder) createMapBucketType(mapType *types.Map, key, elem Type,
+ 		case "topbits":
+ 			fieldName = "tophash"
+ 		case "keys":
+-			if b.prog.SizeOf(key) > ssaabi.MAXKEYSIZE {
++			if b.prog.mapSlotIndirect(key, ssaabi.MAXKEYSIZE) {
+ 				fieldName = "indirectkeys"
+ 			}
+ 		case "elems":
+ 			fieldName = "values"
+-			if b.prog.SizeOf(elem) > ssaabi.MAXELEMSIZE {
++			if b.prog.mapSlotIndirect(elem, ssaabi.MAXELEMSIZE) {
+ 				fieldName = "indirectvalues"
+ 			}
+ 		case "overflow":
+diff --git a/ssa/expr.go b/ssa/expr.go
+index 82af9d207..710708744 100644
+--- a/ssa/expr.go
++++ b/ssa/expr.go
+@@ -24,6 +24,7 @@ import (
+ 	"go/types"
+ 	"log"
+ 	"math"
++	"math/big"
+ 
+ 	llabi "github.com/xgo-dev/llgo/internal/abi"
+ 	"github.com/xgo-dev/llgo/internal/llvmattr"
+@@ -255,7 +256,9 @@ func (p Program) BoolVal(v bool) Expr {
+ 
+ // IntVal returns an integer constant expression.
+ func (p Program) IntVal(v uint64, t Type) Expr {
+-	ret := llvm.ConstInt(t.ll, v, false)
++	// Only integers wider than the 64-bit argument are extended: signed
++	// 128-bit values keep the sign of v.
++	ret := llvm.ConstInt(t.ll, v, t.kind == vkSigned && t.IsInt128())
+ 	return Expr{ret, t}
+ }
+ 
+@@ -300,6 +303,12 @@ func (b Builder) Const(v constant.Value, typ Type) Expr {
+ 	switch t := raw.Underlying().(type) {
+ 	case *types.Basic:
+ 		kind := t.Kind()
++		if typ.IsInt128() {
++			if ret, ok := prog.Int128Const(v, typ); ok {
++				return ret
++			}
++			panic(fmt.Sprintf("unsupported Const: %v, %v", v, raw))
++		}
+ 		switch {
+ 		case kind == types.Bool:
+ 			return Expr{prog.BoolVal(constant.BoolVal(v)).impl, typ}
+@@ -441,6 +450,7 @@ func (b Builder) unsafeSlice(data Expr, size, cap llvm.Value) Expr {
+ }
+ 
+ func (b Builder) checkedUnsafeString(data, size Expr) Expr {
++	size = b.narrowInt128Size(size, "unsafe.String: len out of range")
+ 	size = b.FitIntSize(size)
+ 	b.checkUnsafeBuiltinBounds("unsafe.String", data, size, 1)
+ 	return b.unsafeString(data.impl, size.impl)
+@@ -448,6 +458,7 @@ func (b Builder) checkedUnsafeString(data, size Expr) Expr {
+ 
+ func (b Builder) checkedUnsafeSlice(data, size Expr) Expr {
+ 	prog := b.Prog
++	size = b.narrowInt128Size(size, "unsafe.Slice: len out of range")
+ 	size = b.FitIntSize(size)
+ 	elemSize := prog.SizeOf(prog.Elem(data.Type))
+ 	b.checkUnsafeBuiltinBounds("unsafe.Slice", data, size, elemSize)
+@@ -658,7 +669,7 @@ func (b Builder) BinOpEx(op token.Token, x, y Expr, heap bool) Expr {
+ 				if (op == token.QUO || op == token.REM) && (kind == vkSigned || kind == vkUnsigned) {
+ 					needsCheck := true
+ 					if rv := y.impl.IsAConstantInt(); !rv.IsNil() {
+-						needsCheck = rv.ZExtValue() == 0
++						needsCheck = rv.IsNull()
+ 					}
+ 					if needsCheck {
+ 						zero := llvm.ConstInt(y.ll, 0, false)
+@@ -680,18 +691,29 @@ func (b Builder) BinOpEx(op token.Token, x, y Expr, heap bool) Expr {
+ 					}
+ 				}
+ 				var minIntVal uint64
++				var minInt128 llvm.Value
+ 				if needsOverflowCheck {
+ 					bits := b.Prog.SizeOf(x.Type) * 8
+-					if bits == 0 || bits > 64 {
++					if bits == 0 || bits > 128 {
+ 						panic("unexpected integer bit width")
+ 					}
+-					minIntVal = uint64(1) << (bits - 1)
+-					if rv := x.impl.IsAConstantInt(); !rv.IsNil() {
+-						needsOverflowCheck = rv.ZExtValue() == minIntVal
++					if bits == 128 {
++						minInt128 = constInt128(x.ll, new(big.Int).Lsh(big.NewInt(1), 127))
++						if rv := x.impl.IsAConstantInt(); !rv.IsNil() {
++							needsOverflowCheck = rv == minInt128
++						}
++					} else {
++						minIntVal = uint64(1) << (bits - 1)
++						if rv := x.impl.IsAConstantInt(); !rv.IsNil() {
++							needsOverflowCheck = rv.ZExtValue() == minIntVal
++						}
+ 					}
+ 				}
+ 				if needsOverflowCheck {
+ 					minInt := llvm.ConstInt(x.ll, minIntVal, false)
++					if !minInt128.IsNil() {
++						minInt = minInt128
++					}
+ 					negOne := llvm.ConstAllOnes(y.ll)
+ 					isMinInt := llvm.CreateICmp(b.impl, llvm.IntEQ, x.impl, minInt)
+ 					isNegOne := llvm.CreateICmp(b.impl, llvm.IntEQ, y.impl, negOne)
+@@ -1053,7 +1075,7 @@ func (b Builder) UnOp(op token.Token, x Expr) (ret Expr) {
+ 		ret.impl = llvm.CreateNot(b.impl, x.impl)
+ 	case token.XOR:
+ 		ret.Type = x.Type
+-		ret.impl = llvm.CreateXor(b.impl, x.impl, llvm.ConstInt(x.Type.ll, ^uint64(0), false))
++		ret.impl = llvm.CreateXor(b.impl, x.impl, llvm.ConstAllOnes(x.Type.ll))
+ 	case token.ARROW:
+ 		panic("todo")
+ 	}
+@@ -1094,6 +1116,13 @@ func (b Builder) ChangeType(t Type, x Expr) (ret Expr) {
+ 		return Expr{b.simdFromStorage(x.impl, t), t}
+ 	}
+ 	dbgInstrf("ChangeType %v, %v\n", t.RawType(), x.impl)
++	// A 128-bit integer and its declared underlying type share a Go
++	// underlying type but not a width, so the change converts the value.
++	if (t.IsInt128() || x.Type.IsInt128()) && t.ll != x.ll {
++		if ret, ok := b.convertInt128(t, x); ok {
++			return ret
++		}
++	}
+ 	if t.kind == vkClosure {
+ 		if b.needsStdcallFuncval(x) {
+ 			return b.stdcallFuncval(t, x)
+@@ -1242,6 +1271,11 @@ func (b Builder) Convert(t Type, x Expr) (ret Expr) {
+ 
+ func (b Builder) ConvertEx(t Type, x Expr, heap bool) (ret Expr) {
+ 	dbgInstrf("Convert %v <- %v\n", t.RawType(), x.RawType())
++	if t.IsInt128() || x.Type.IsInt128() {
++		if ret, ok := b.convertInt128(t, x); ok {
++			return ret
++		}
++	}
+ 	dst := t.raw.Type
+ 	ret.Type = b.Prog.rawType(dst)
+ 	switch typ := dst.Underlying().(type) {
+@@ -1281,16 +1315,23 @@ func (b Builder) ConvertEx(t Type, x Expr, heap bool) (ret Expr) {
+ 				srcType := x.Type
+ 				var arg Expr
+ 				var fn string
+-				if xtyp.Info()&types.IsUnsigned != 0 {
++				if x.Type.IsInt128() {
++					arg, fn = b.int128RuneArg(x), "StringFromInt64"
++					if arg.kind == vkUnsigned {
++						fn = "StringFromUint64"
++					}
++				} else if xtyp.Info()&types.IsUnsigned != 0 {
+ 					arg.Type = b.Prog.Uint64()
+ 					fn = "StringFromUint64"
+ 				} else {
+ 					arg.Type = b.Prog.Int64()
+ 					fn = "StringFromInt64"
+ 				}
+-				arg.impl = x.impl
+-				if arg.impl.Type() != arg.Type.ll {
+-					arg.impl = castInt(b, x.impl, srcType, arg.Type)
++				if !x.Type.IsInt128() {
++					arg.impl = x.impl
++					if arg.impl.Type() != arg.Type.ll {
++						arg.impl = castInt(b, x.impl, srcType, arg.Type)
++					}
+ 				}
+ 				if !heap {
+ 					fn += "Buffer"
+@@ -2240,6 +2281,17 @@ func (b Builder) PrintEx(ln bool, args ...Expr) (ret Expr) {
+ 		}
+ 		var fn string
+ 		typ := arg.Type
++		if typ.IsInt128() {
++			lo := Expr{llvm.CreateTrunc(b.impl, arg.impl, prog.tyInt64()), prog.Uint64()}
++			hiBits := llvm.CreateLShr(b.impl, arg.impl, llvm.ConstInt(arg.ll, 64, false))
++			hi := Expr{llvm.CreateTrunc(b.impl, hiBits, prog.tyInt64()), prog.Uint64()}
++			if arg.kind == vkSigned {
++				b.InlineCall(b.Pkg.rtFunc("PrintInt128"), hi, lo)
++			} else {
++				b.InlineCall(b.Pkg.rtFunc("PrintUint128"), hi, lo)
++			}
++			continue
++		}
+ 		switch arg.kind {
+ 		case vkBool:
+ 			fn = "PrintBool"
+diff --git a/ssa/host_layout.go b/ssa/host_layout.go
+index 81aabc782..a0de80bb2 100644
+--- a/ssa/host_layout.go
++++ b/ssa/host_layout.go
+@@ -107,6 +107,11 @@ func (p *goProgram) hostFieldsLayout(fields []*types.Var) (sourceLayout, []int64
+ 
+ func (p *goProgram) hostFieldLayout(t types.Type, native bool) sourceLayout {
+ 	prog := Program(p)
++	// A linked 128-bit type is laid out as its primitive, not as the
++	// declared underlying type.
++	if _, ok := prog.Int128Of(t); ok {
++		return int128PrimitiveLayout
++	}
+ 	native = native || prog.hasNativeTypeDirective(t)
+ 	switch u := t.Underlying().(type) {
+ 	case *types.Basic:
+@@ -180,6 +185,9 @@ func (p *goProgram) hostNestedLayout(t types.Type) sourceLayout {
+ // types during source checking. It is reachable only through HostLayout sizing.
+ func (p *goProgram) hostNativeLayout(t types.Type, native bool) sourceLayout {
+ 	prog := Program(p)
++	if _, ok := prog.Int128Of(t); ok {
++		return int128PrimitiveLayout
++	}
+ 	native = native || prog.hasNativeTypeDirective(t)
+ 	if l, ok := p.hostLayout(t); ok {
+ 		return l
+diff --git a/ssa/int128.go b/ssa/int128.go
+new file mode 100644
+index 000000000..eb8f156a8
+--- /dev/null
++++ b/ssa/int128.go
+@@ -0,0 +1,412 @@
++/*
++ * Copyright (c) 2026 The XGo Authors (xgo.dev). All rights reserved.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package ssa
++
++import (
++	"fmt"
++	"go/constant"
++	"go/token"
++	"go/types"
++	"math"
++	"math/big"
++
++	"github.com/xgo-dev/llgo/ssa/abi"
++	"github.com/xgo-dev/llvm"
++)
++
++// Named types linked to the compiler primitives llgo.i128 and llgo.u128 are
++// real 128-bit integers. The underlying type written in the Go declaration is
++// only there for the type checker: every property of the values (storage,
++// signedness, size, alignment and the semantics of each operation) comes from
++// the primitive.
++
++const (
++	// Int128Link and Uint128Link are the //llgo:link targets of the 128-bit
++	// integer primitives.
++	Int128Link  = "llgo.i128"
++	Uint128Link = "llgo.u128"
++)
++
++// SetInt128Type records that the named type typFullName ("pkgpath.Name") is a
++// 128-bit integer. pos, when valid, is the position of the declared name: it
++// lets the layout queries made by the type checker (which run before
++// declaration syntax is processed) identify the type.
++func (p Program) SetInt128Type(typFullName string, signed bool, pos token.Pos) {
++	p.packageSyntax.mu.Lock()
++	if typFullName != "" {
++		p.packageSyntax.int128Names[typFullName] = signed
++	}
++	if pos.IsValid() {
++		p.packageSyntax.int128Pos[pos] = signed
++	}
++	p.packageSyntax.hasInt128.Store(true)
++	p.packageSyntax.mu.Unlock()
++}
++
++// HasInt128 reports whether any 128-bit integer type has been declared.
++func (p Program) HasInt128() bool {
++	return p.packageSyntax.hasInt128.Load()
++}
++
++// typeRef is the type name on the right-hand side of a type definition such
++// as "type Money Int128" or "type Money lib.Int128".
++type typeRef struct {
++	pkg, name string // pkg is the import name, empty for an unqualified name
++}
++
++// SetDefinedFrom records that the type declared at pos is defined from the
++// named type pkg.name (or name when pkg is empty). A type defined from a
++// 128-bit integer type is a 128-bit integer too, although the type checker
++// only sees the declared underlying type of the original.
++func (p Program) SetDefinedFrom(pos token.Pos, pkg, name string) {
++	p.packageSyntax.mu.Lock()
++	p.packageSyntax.definedFrom[pos] = typeRef{pkg, name}
++	p.packageSyntax.mu.Unlock()
++}
++
++// Int128Of reports whether t is a named 128-bit integer type, and if so
++// whether it is signed.
++func (p Program) Int128Of(t types.Type) (signed, ok bool) {
++	if !p.packageSyntax.hasInt128.Load() {
++		return false, false
++	}
++	// Follow chains of definitions such as "type A B; type B Int128". The
++	// type checker rejects cycles; visited only guards against them.
++	var visited map[*types.TypeName]bool
++	for {
++		named, isNamed := types.Unalias(t).(*types.Named)
++		if !isNamed {
++			return false, false
++		}
++		obj := named.Obj()
++		if obj == nil {
++			return false, false
++		}
++		var ref typeRef
++		var defined bool
++		// Names identify package-level types. A local type may reuse the name
++		// of a package-level one, so it is found by position only.
++		byName := obj.Pkg() != nil && isPkgScope(obj.Parent(), obj.Pkg().Scope())
++		p.packageSyntax.mu.RLock()
++		signed, ok = p.packageSyntax.int128Copies[obj]
++		if !ok && byName {
++			signed, ok = p.packageSyntax.int128Names[typeNameLinkname(obj)]
++		}
++		if !ok && obj.Pos().IsValid() {
++			signed, ok = p.packageSyntax.int128Pos[obj.Pos()]
++			ref, defined = p.packageSyntax.definedFrom[obj.Pos()]
++		}
++		p.packageSyntax.mu.RUnlock()
++		if ok || !defined || visited[obj] {
++			return
++		}
++		if visited == nil {
++			visited = make(map[*types.TypeName]bool)
++		}
++		visited[obj] = true
++		if t = lookupTypeRef(obj, ref); t == nil {
++			return false, false
++		}
++	}
++}
++
++// CopyInt128Type records that the detached type name to stands for the type
++// from, when from is a 128-bit integer type. The compiler gives local types
++// of generic function instances such names, which are not unique, so the
++// object itself is recorded.
++func (p Program) CopyInt128Type(from *types.Named, to *types.TypeName) {
++	if signed, ok := p.Int128Of(from); ok {
++		p.packageSyntax.mu.Lock()
++		p.packageSyntax.int128Copies[to] = signed
++		p.packageSyntax.mu.Unlock()
++	}
++}
++
++// lookupTypeRef resolves ref in the scope where obj is declared.
++func lookupTypeRef(obj *types.TypeName, ref typeRef) types.Type {
++	if obj.Pkg() == nil {
++		return nil
++	}
++	scope := obj.Pkg().Scope().Innermost(obj.Pos())
++	if scope == nil {
++		scope = obj.Pkg().Scope()
++	}
++	var target types.Object
++	if ref.pkg == "" {
++		_, target = scope.LookupParent(ref.name, obj.Pos())
++	} else if _, imp := scope.LookupParent(ref.pkg, obj.Pos()); imp != nil {
++		if pkgName, ok := imp.(*types.PkgName); ok {
++			target = pkgName.Imported().Scope().Lookup(ref.name)
++		}
++	}
++	if tn, ok := target.(*types.TypeName); ok {
++		return tn.Type()
++	}
++	return nil
++}
++
++// containsInt128 reports whether the storage of t includes a 128-bit integer.
++func (p Program) containsInt128(t types.Type) bool {
++	if !p.packageSyntax.hasInt128.Load() {
++		return false
++	}
++	if _, ok := p.Int128Of(t); ok {
++		return true
++	}
++	switch t := types.Unalias(t).(type) {
++	case *types.Named:
++		return p.containsInt128(t.Underlying())
++	case *types.Array:
++		return p.containsInt128(t.Elem())
++	case *types.Struct:
++		for i := 0; i < t.NumFields(); i++ {
++			if p.containsInt128(t.Field(i).Type()) {
++				return true
++			}
++		}
++	}
++	return false
++}
++
++func (p Program) tyInt128() llvm.Type {
++	return p.ctx.IntType(128)
++}
++
++// Int128TargetError reports whether the target has 128-bit integers: 32-bit
++// x86 and ARM do not.
++func (p Program) Int128TargetError() error {
++	switch arch := p.target.effectiveGOARCH(); arch {
++	case "386", "arm":
++		return fmt.Errorf("llgo.i128/llgo.u128 are not supported on %s", arch)
++	}
++	return nil
++}
++
++func (p Program) checkInt128Target() {
++	if err := p.Int128TargetError(); err != nil {
++		panic(err.Error())
++	}
++}
++
++// IsInt128 reports whether the LLVM-level type t is a 128-bit integer.
++func (t Type) IsInt128() bool {
++	return t != nil && (t.kind == vkSigned || t.kind == vkUnsigned) && t.ll.TypeKind() == llvm.IntegerTypeKind && t.ll.IntTypeWidth() == 128
++}
++
++// constInt128 builds a 128-bit constant from an arbitrary precision integer,
++// wrapping modulo 2^128.
++func constInt128(ll llvm.Type, v *big.Int) llvm.Value {
++	mod := new(big.Int).Lsh(big.NewInt(1), 128)
++	u := new(big.Int).Mod(v, mod)
++	return llvm.ConstIntFromString(ll, u.Text(16), 16)
++}
++
++// Int128Const converts an integer constant to a value of the 128-bit type typ.
++func (p Program) Int128Const(v constant.Value, typ Type) (Expr, bool) {
++	iv := constant.ToInt(v)
++	if iv.Kind() != constant.Int {
++		return Expr{}, false
++	}
++	if i, exact := constant.Int64Val(iv); exact {
++		return Expr{llvm.ConstInt(typ.ll, uint64(i), true), typ}, true
++	}
++	if u, exact := constant.Uint64Val(iv); exact {
++		return Expr{llvm.ConstInt(typ.ll, u, false), typ}, true
++	}
++	bi, ok := new(big.Int).SetString(iv.ExactString(), 10)
++	if !ok {
++		return Expr{}, false
++	}
++	return Expr{constInt128(typ.ll, bi), typ}, true
++}
++
++// int128PrimitiveLayout is the size and alignment of llgo.i128 and llgo.u128,
++// those of __int128 in clang.
++var int128PrimitiveLayout = sourceLayout{16, 16}
++
++// int128Layout computes the source layout of types that contain 128-bit
++// integers. Like vectorLayout it only inspects Go metadata, because the
++// checker queries it before any LLVM type exists.
++func (p *goProgram) int128Layout(t types.Type) (sourceLayout, bool) {
++	prog := Program(p)
++	if !prog.packageSyntax.hasInt128.Load() {
++		return sourceLayout{}, false
++	}
++	if _, ok := prog.Int128Of(t); ok {
++		return int128PrimitiveLayout, true
++	}
++	switch t := types.Unalias(t).(type) {
++	case *types.Named:
++		if !prog.containsInt128(t) {
++			return sourceLayout{}, false
++		}
++		return p.int128Layout(t.Underlying())
++	case *types.Array:
++		elem, ok := p.int128Layout(t.Elem())
++		if !ok {
++			return sourceLayout{}, false
++		}
++		return arraySourceLayout(elem, t.Len()), true
++	case *types.Struct:
++		if !prog.containsInt128(t) {
++			return sourceLayout{}, false
++		}
++		fields := make([]*types.Var, t.NumFields())
++		for i := range fields {
++			fields[i] = t.Field(i)
++		}
++		if hasHostMarkerField(fields) {
++			layout, _ := p.hostFieldsLayout(fields)
++			return layout, true
++		}
++		layout, _ := p.int128FieldsLayout(fields)
++		return layout, true
++	}
++	return sourceLayout{}, false
++}
++
++func (p *goProgram) int128StructLayout(fields []*types.Var) (sourceLayout, []int64, bool) {
++	prog := Program(p)
++	if !prog.packageSyntax.hasInt128.Load() {
++		return sourceLayout{}, nil, false
++	}
++	found := false
++	for _, f := range fields {
++		if prog.containsInt128(f.Type()) {
++			found = true
++			break
++		}
++	}
++	if !found {
++		return sourceLayout{}, nil, false
++	}
++	layout, offsets := p.int128FieldsLayout(fields)
++	return layout, offsets, true
++}
++
++func (p *goProgram) int128FieldsLayout(fields []*types.Var) (sourceLayout, []int64) {
++	layouts := make([]sourceLayout, len(fields))
++	for i, field := range fields {
++		if layout, ok := p.int128Layout(field.Type()); ok {
++			layouts[i] = layout
++		} else {
++			layouts[i] = sourceLayout{p.Sizeof(field.Type()), p.Alignof(field.Type())}
++		}
++	}
++	return aggregateSourceLayout(len(layouts), func(i int) sourceLayout { return layouts[i] }, true)
++}
++
++// convertInt128 lowers conversions to or from a 128-bit integer. The result
++// follows the signedness and width of the primitive, not those of the declared
++// underlying type. ok is false when the conversion is not between numeric
++// types, in which case the generic lowering applies.
++func (b Builder) convertInt128(t Type, x Expr) (ret Expr, ok bool) {
++	numeric := func(k valueKind) bool { return k == vkSigned || k == vkUnsigned || k == vkFloat }
++	if !numeric(t.kind) || !numeric(x.kind) {
++		return Expr{}, false
++	}
++	ret.Type = t
++	switch {
++	case t.kind == vkFloat && x.kind == vkFloat:
++		return Expr{}, false
++	case t.kind == vkFloat:
++		if x.kind == vkUnsigned {
++			ret.impl = llvm.CreateUIToFP(b.impl, x.impl, t.ll)
++		} else {
++			ret.impl = llvm.CreateSIToFP(b.impl, x.impl, t.ll)
++		}
++	case x.kind == vkFloat:
++		// Out-of-range conversions are implementation-defined in Go. Saturate
++		// (NaN converts to zero) rather than produce LLVM poison.
++		if t.kind == vkUnsigned {
++			ret.impl = castFloatToUnsignedInt(b, x.impl, t)
++		} else {
++			ret.impl = castFloatToSignedInt(b, x.impl, t)
++		}
++	default:
++		if x.ll == t.ll {
++			ret.impl = x.impl
++		} else {
++			ret.impl = castInt(b, x.impl, x.Type, t)
++		}
++	}
++	return ret, true
++}
++
++// mapSlotIndirect reports whether the map implementation stores a key or
++// element of type typ behind a pointer. It mirrors abi.IndirectKey and
++// abi.IndirectElem using the LLVM layout, for callers without Go sizes.
++func (p Program) mapSlotIndirect(typ Type, maxSize uint64) bool {
++	return p.SizeOf(typ) > maxSize || p.AlignOf(typ) > abi.BUCKETSIZE
++}
++
++// clampInt128Index narrows a 128-bit index to 64 bits without losing the
++// information that it is out of range: values outside the 64-bit range
++// saturate, keeping their sign, so the bounds check still fails.
++func (b Builder) clampInt128Index(idx Expr) Expr {
++	prog := b.Prog
++	ll := idx.ll
++	if idx.kind == vkSigned {
++		minInt64 := int64(math.MinInt64)
++		lo := llvm.ConstInt(ll, uint64(minInt64), true)
++		hi := llvm.ConstInt(ll, math.MaxInt64, false)
++		v := llvm.CreateSelect(b.impl, llvm.CreateICmp(b.impl, llvm.IntSLT, idx.impl, lo), lo, idx.impl)
++		v = llvm.CreateSelect(b.impl, llvm.CreateICmp(b.impl, llvm.IntSGT, v, hi), hi, v)
++		return Expr{llvm.CreateTrunc(b.impl, v, prog.tyInt64()), prog.Int64()}
++	}
++	hi := llvm.ConstInt(ll, math.MaxUint64, false)
++	v := llvm.CreateSelect(b.impl, llvm.CreateICmp(b.impl, llvm.IntUGT, idx.impl, hi), hi, idx.impl)
++	return Expr{llvm.CreateTrunc(b.impl, v, prog.tyInt64()), prog.Uint64()}
++}
++
++// narrowInt128 truncates a 128-bit integer to the 64-bit integer of the same
++// signedness, and reports whether the value fits in it.
++func (b Builder) narrowInt128(x Expr) (narrow Expr, fits llvm.Value) {
++	t := b.Prog.Int64()
++	if x.kind == vkUnsigned {
++		t = b.Prog.Uint64()
++	}
++	narrow = Expr{llvm.CreateTrunc(b.impl, x.impl, t.ll), t}
++	var wide llvm.Value
++	if x.kind == vkUnsigned {
++		wide = llvm.CreateZExt(b.impl, narrow.impl, x.impl.Type())
++	} else {
++		wide = llvm.CreateSExt(b.impl, narrow.impl, x.impl.Type())
++	}
++	return narrow, llvm.CreateICmp(b.impl, llvm.IntEQ, wide, x.impl)
++}
++
++// narrowInt128Size narrows a 128-bit length or capacity to 64 bits, so that
++// the size checks for 64-bit values apply to it. A value that doesn't fit in
++// 64 bits panics with msg.
++func (b Builder) narrowInt128Size(n Expr, msg string) Expr {
++	if !n.Type.IsInt128() {
++		return n
++	}
++	narrow, fits := b.narrowInt128(n)
++	b.assertRuntimeError(llvm.CreateNot(b.impl, fits), msg)
++	return narrow
++}
++
++// int128RuneArg narrows a 128-bit integer converted to a string to 64 bits.
++// A value that doesn't fit becomes one outside the rune range, so that it
++// converts to "\uFFFD" as the spec requires.
++func (b Builder) int128RuneArg(x Expr) Expr {
++	narrow, fits := b.narrowInt128(x)
++	invalid := llvm.ConstInt(narrow.ll, ^uint64(0), false)
++	return Expr{llvm.CreateSelect(b.impl, fits, narrow.impl, invalid), narrow.Type}
++}
+diff --git a/ssa/interface.go b/ssa/interface.go
+index 71d85c796..e27b39fef 100644
+--- a/ssa/interface.go
++++ b/ssa/interface.go
+@@ -292,6 +292,10 @@ func (p Package) constantFingerprint(v llvm.Value) string {
+ 		return "-"
+ 	}
+ 	if !v.IsAConstantInt().IsNil() {
++		if v.Type().IntTypeWidth() > 64 {
++			// ZExtValue keeps only the low 64 bits; the IR text has all of them.
++			return "i" + v.String()
++		}
+ 		return "i" + strconv.FormatUint(v.ZExtValue(), 16)
+ 	}
+ 	if !v.IsAConstantFP().IsNil() {
+diff --git a/ssa/package.go b/ssa/package.go
+index f43aa2d7e..24554c86a 100644
+--- a/ssa/package.go
++++ b/ssa/package.go
+@@ -374,6 +374,7 @@ func NewProgram(target *Target) Program {
+ 	}
+ 	prog.is32Bits = prog.GoWordSize() == 4
+ 	prog.abi.Init(uintptr(prog.GoWordSize()), (*goProgram)(unsafe.Pointer(prog)))
++	prog.abi.Int128 = prog.Int128Of
+ 	return prog
+ }
+ 
+diff --git a/ssa/package_syntax.go b/ssa/package_syntax.go
+index fe30d244f..002aefd29 100644
+--- a/ssa/package_syntax.go
++++ b/ssa/package_syntax.go
+@@ -30,6 +30,11 @@ import (
+ type packageSyntaxData struct {
+ 	mu                    sync.RWMutex
+ 	hasNativeTypeMetadata atomic.Bool
++	hasInt128             atomic.Bool
++	int128Names           map[string]bool    // full type name -> signed
++	int128Pos             map[token.Pos]bool // type name position -> signed
++	definedFrom           map[token.Pos]typeRef
++	int128Copies          map[*types.TypeName]bool // detached copies -> signed
+ 	linknames             map[string]string
+ 	wasmImports           map[string]wasmImport
+ 	exports               map[string]string
+@@ -52,6 +57,10 @@ func newPackageSyntaxData() *packageSyntaxData {
+ 		typeCallConvs:        make(map[string]CallConv),
+ 		nativeStructFields:   make(map[token.Pos]bool),
+ 		nativeStructVars:     make(map[*types.Var]bool),
++		int128Names:          make(map[string]bool),
++		int128Pos:            make(map[token.Pos]bool),
++		definedFrom:          make(map[token.Pos]typeRef),
++		int128Copies:         make(map[*types.TypeName]bool),
+ 	}
+ }
+ 
+diff --git a/ssa/type.go b/ssa/type.go
+index 23c468a2e..7a1ac71bc 100644
+--- a/ssa/type.go
++++ b/ssa/type.go
+@@ -100,6 +100,9 @@ func (p *goProgram) Alignof(T types.Type) int64 {
+ }
+ 
+ func (p *goProgram) goAlignof(T types.Type) int64 {
++	if layout, ok := p.int128Layout(T); ok {
++		return layout.align
++	}
+ 	if layout, ok := p.hostLayout(T); ok {
+ 		return layout.align
+ 	}
+@@ -136,6 +139,9 @@ func (p *goProgram) Offsetsof(fields []*types.Var) (ret []int64) {
+ 	if abi.IsClosureFields(fields) {
+ 		return []int64{0, ptrSize}
+ 	}
++	if _, offsets, ok := p.int128StructLayout(fields); ok {
++		return offsets
++	}
+ 	if _, offsets, ok := p.vectorStructLayout(fields, native); ok {
+ 		return offsets
+ 	}
+@@ -159,6 +165,9 @@ func (p *goProgram) Sizeof(T types.Type) int64 {
+ }
+ 
+ func (p *goProgram) goSizeof(T types.Type) int64 {
++	if layout, ok := p.int128Layout(T); ok {
++		return layout.size
++	}
+ 	if layout, ok := p.hostLayout(T); ok {
+ 		return layout.size
+ 	}
+@@ -717,6 +726,14 @@ func (p Program) toNamed(raw *types.Named) Type {
+ 	if background, ok := p.packageTypeCallConv(namedLinkname(raw)); ok && background == Stdcall {
+ 		p.validateStdcallType(raw)
+ 	}
++	if signed, ok := p.Int128Of(raw); ok {
++		p.checkInt128Target()
++		kind := vkUnsigned
++		if signed {
++			kind = vkSigned
++		}
++		return &aType{p.tyInt128(), rawType{raw}, kind}
++	}
+ 	name := p.llvmNameOf(raw)
+ 	if typ, ok := p.named[name]; ok {
+ 		if namedTypeEquivalent(typ.raw.Type, raw) || p.namedStructLayoutEquivalent(typ, raw) {

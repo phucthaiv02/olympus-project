@@ -1,0 +1,2284 @@
+ README.md                          |   1 +
+ SUPPORT_MATRIX.md                  |   1 +
+ _examples/funcvals/funcvals.go     | 182 ++++++++++++++++++++++++++
+ _examples/funcvals/gocheck/main.go | 143 +++++++++++++++++++++
+ _examples/funcvals/test.py         | 115 +++++++++++++++++
+ _examples/scratch/scratch.go       | 113 +++++++++++++++++
+ _examples/scratch/test.py          |  57 +++++++++
+ bind/callback.go                   |  10 +-
+ bind/callback_test.go              |  58 ++++++++-
+ bind/cffi_build.py                 |  31 ++++-
+ bind/cffi_callback.go              |   5 +-
+ bind/gen.go                        |  41 +++++-
+ bind/gen_func.go                   |  68 +++++++++-
+ bind/gen_funcval.go                | 253 +++++++++++++++++++++++++++++++++++++
+ bind/gen_map.go                    |   4 +-
+ bind/gen_slice.go                  |   4 +-
+ bind/gen_struct.go                 |  12 ++
+ bind/gen_type.go                   |  31 ++++-
+ bind/gen_varconst.go               |  24 ++--
+ bind/nanobind_build.py             |  15 ++-
+ bind/package.go                    |  47 ++++++-
+ bind/plainc.go                     |  24 +++-
+ bind/pybind11_build.py             |  15 ++-
+ bind/pybind11_callback.go          |   5 +-
+ bind/shim.go                       |  19 ++-
+ bind/symbols.go                    | 178 +++++++++++++++++++-------
+ bind/types.go                      |  36 ++++++
+ go.sum                             |   4 +
+ main_test.go                       |  76 +++++++++++
+ 29 files changed, 1469 insertions(+), 103 deletions(-)
+diff --git a/README.md b/README.md
+index c48873c..1b3e93c 100644
+--- a/README.md
++++ b/README.md
+@@ -13,6 +13,7 @@ It also supports python modules having any number of Go packages, and generates
+ 
+ New features:
+ * Callback methods from Go into Python now work: you can pass a python function to a Go function that has a function argument, and it will call the python function appropriately.  The Go function must only call it before it returns: don't keep it (in a variable, or a goroutine still running) and call it later.  The `cffi`, `pybind11` and `nanobind` backends refuse such a call, which then returns the zero value of its result type (e.g., `false` or `0`, which Go can't tell from a real answer; only `cffi` warns on stderr), and the other backends call a python function that may no longer exist.
++* Go func values now reach Python, as callable objects: a function, method, struct field, package-level variable, slice, array or map element, or a callback argument of func type gives one, and calling it converts arguments and results as for any bound Go function (an `error` result raises an exception).  A nil func is `None`, and `None` is a nil func.  A named func type with methods has them on its object.  Passed back to Go, as an argument, field, variable, slice element or map value, such an object is the very func Go gave, so Go can keep it and call it at any time, from any goroutine; it keeps its state, and lives as long as Python refers to it.  Go's assignment rules for func types apply (an unnamed and a named func type with the same signature can be assigned to each other).  See `_examples/funcvals`.
+ * The first embedded struct field (i.e., Go's version of type inheritance) is used to establish a corresponding class inheritance in the Python `class` wrappers, which then efficiently inherit all the methods, properties, etc.
+ 
+ ## Installation
+diff --git a/SUPPORT_MATRIX.md b/SUPPORT_MATRIX.md
+index dc927cb..aa64bcb 100644
+--- a/SUPPORT_MATRIX.md
++++ b/SUPPORT_MATRIX.md
+@@ -13,6 +13,7 @@ _examples/consts | yes
+ _examples/cstrings | yes
+ _examples/empty | yes
+ _examples/funcs | yes
++_examples/funcvals | yes
+ _examples/gilstring | yes
+ _examples/gobytes | yes
+ _examples/gopygc | yes
+diff --git a/_examples/funcvals/funcvals.go b/_examples/funcvals/funcvals.go
+new file mode 100644
+index 0000000..ad95e6d
+--- /dev/null
++++ b/_examples/funcvals/funcvals.go
+@@ -0,0 +1,182 @@
++// Copyright 2015-present, The go-python Authors.  All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++// Package funcvals has Go func values, that python gets as callable objects,
++// and gives back to Go.
++package funcvals
++
++import (
++	"errors"
++	"fmt"
++	"strings"
++)
++
++// Counter returns a func that counts its calls.
++func Counter() func() int {
++	n := 0
++	return func() int {
++		n++
++		return n
++	}
++}
++
++// Op is a named func type, with methods.
++type Op func(x int) int
++
++// Twice applies o two times.
++func (o Op) Twice(x int) int { return o(o(x)) }
++
++// Describe says what o does to 1.
++func (o Op) Describe() string { return fmt.Sprintf("op(1)=%d", o(1)) }
++
++// Adder returns an Op that adds n.
++func Adder(n int) Op { return func(x int) int { return x + n } }
++
++// Apply returns f(x).
++func Apply(f func(x int) int, x int) int { return f(x) }
++
++// ApplyOp returns o(x).
++func ApplyOp(o Op, x int) int { return o(x) }
++
++// Compose returns g after f.
++func Compose(f, g func(x int) int) func(x int) int {
++	return func(x int) int { return g(f(x)) }
++}
++
++// Both returns g(f(x)).
++func Both(f, g func(x int) int, x int) int { return g(f(x)) }
++
++// Divider returns a func that fails to divide by zero.
++func Divider(by int) func(x int) (int, error) {
++	return func(x int) (int, error) {
++		if by == 0 {
++			return 0, errors.New("divide by zero")
++		}
++		return x / by, nil
++	}
++}
++
++// Fails returns an error, and no func, if ok is false.
++func Maybe(ok bool) (func() string, error) {
++	if !ok {
++		return nil, errors.New("no func")
++	}
++	return func() string { return "yes" }, nil
++}
++
++// Greeter returns a func that greets with prefix.
++func Greeter(prefix string) func(name string) string {
++	return func(name string) string { return prefix + ", " + strings.ToUpper(name) }
++}
++
++// Point has two coordinates.
++type Point struct {
++	X, Y int
++}
++
++// Maker returns a func that makes points.
++func Maker() func(x, y int) *Point {
++	return func(x, y int) *Point { return &Point{X: x, Y: y} }
++}
++
++// Holder keeps funcs.
++type Holder struct {
++	F   func() int
++	Op  Op
++	Ops []func() int
++}
++
++// NewHolder returns a Holder with a counter in F.
++func NewHolder() *Holder {
++	return &Holder{F: Counter(), Op: Adder(100)}
++}
++
++// Call calls F, or returns -1 if there is none.
++func (h *Holder) Call() int {
++	if h.F == nil {
++		return -1
++	}
++	return h.F()
++}
++
++// CallOp calls Op, or returns -1 if there is none.
++func (h *Holder) CallOp(x int) int {
++	if h.Op == nil {
++		return -1
++	}
++	return h.Op(x)
++}
++
++// Hook is a package-level func.
++var Hook func() int = Counter()
++
++// CallHook calls Hook, or returns -1 if there is none.
++func CallHook() int {
++	if Hook == nil {
++		return -1
++	}
++	return Hook()
++}
++
++// Funcs is a slice of funcs.
++var Funcs = []func() int{Counter(), Counter()}
++
++// CallFuncs calls the i'th of Funcs.
++func CallFuncs(i int) int { return Funcs[i]() }
++
++// Table is a map of funcs.
++var Table = map[string]func(x int) int{
++	"inc": func(x int) int { return x + 1 },
++	"dbl": func(x int) int { return x * 2 },
++}
++
++// CallTable calls the func of Table of that name.
++func CallTable(name string, x int) int {
++	if f, ok := Table[name]; ok {
++		return f(x)
++	}
++	return -1
++}
++
++// Pair is an array of funcs.
++var Pair [2]func() int
++
++// CallPair calls the i'th of Pair, or returns -1 if there is none.
++func CallPair(i int) int {
++	if Pair[i] == nil {
++		return -1
++	}
++	return Pair[i]()
++}
++
++// SetPair sets the i'th of Pair.
++func SetPair(i int, f func() int) { Pair[i] = f }
++
++// Nil returns the nil func.
++func Nil() func() int { return nil }
++
++// IsNil reports whether f is nil.
++func IsNil(f func() int) bool { return f == nil }
++
++var kept func() int
++
++// Keep keeps f for CallKept.
++func Keep(f func() int) { kept = f }
++
++// CallKept calls what Keep kept, from another goroutine.
++func CallKept() int {
++	c := make(chan int)
++	go func() { c <- kept() }()
++	return <-c
++}
++
++// Visit calls visit with a func that adds up what it is called with.
++func Visit(visit func(add func(x int) int)) int {
++	total := 0
++	visit(func(x int) int {
++		total += x
++		return total
++	})
++	return total
++}
+diff --git a/_examples/funcvals/gocheck/main.go b/_examples/funcvals/gocheck/main.go
+new file mode 100644
+index 0000000..2b098db
+--- /dev/null
++++ b/_examples/funcvals/gocheck/main.go
+@@ -0,0 +1,143 @@
++// Copyright 2015-present, The go-python Authors.  All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++// Command gocheck does in Go what ../test.py does in python, and prints what
++// it prints: the output of both must be the same.
++package main
++
++import (
++	"fmt"
++	"sort"
++	"strings"
++
++	"github.com/go-python/gopy/_examples/funcvals"
++)
++
++func main() {
++	fmt.Println("--- a closure keeps its state")
++	c := funcvals.Counter()
++	fmt.Println("callable: True")
++	fmt.Println(c(), c(), c())
++	c2 := funcvals.Counter()
++	fmt.Println(c2(), c())
++
++	fmt.Println("--- a named func type, with methods")
++	add3 := funcvals.Adder(3)
++	fmt.Println(add3(4), add3.Twice(4), add3.Describe())
++
++	fmt.Println("--- passed back to Go")
++	fmt.Println(funcvals.Apply(add3, 10))
++	fmt.Println(funcvals.ApplyOp(add3, 10))
++	fmt.Println(funcvals.Apply(funcvals.Compose(add3, funcvals.Adder(10)), 1))
++	fmt.Println(funcvals.Apply(func(x int) int { return x * x }, 7))
++
++	fmt.Println("--- a python callable is passed as before")
++	fmt.Println(funcvals.Apply(func(x int) int { return x + 1 }, 1))
++	fmt.Println(funcvals.ApplyOp(func(x int) int { return x * 3 }, 5))
++	fmt.Println(funcvals.Both(func(x int) int { return x * 2 }, add3, 5), funcvals.Both(add3, func(x int) int { return x * 2 }, 5))
++	fmt.Println(funcvals.Both(func(x int) int { return x * 2 }, func(x int) int { return x * 3 }, 5))
++
++	fmt.Println("--- error results")
++	div := funcvals.Divider(2)
++	q, _ := div(9)
++	fmt.Println(q)
++	if _, err := funcvals.Divider(0)(1); err != nil {
++		fmt.Println("error:", err)
++	}
++	f, _ := funcvals.Maybe(true)
++	fmt.Println(f())
++	if _, err := funcvals.Maybe(false); err != nil {
++		fmt.Println("error:", err)
++	}
++
++	fmt.Println("--- strings and struct pointers")
++	hello := funcvals.Greeter("hello")
++	fmt.Println(hello("world"))
++	mk := funcvals.Maker()
++	p := mk(3, 4)
++	fmt.Println("Point", p.X, p.Y)
++
++	fmt.Println("--- struct fields")
++	h := funcvals.NewHolder()
++	fmt.Println(h.Call(), h.Call(), h.CallOp(1))
++	h.F = funcvals.Counter()
++	fmt.Println(h.Call())
++	h.F = c
++	fmt.Println(h.Call())
++	g := h.F
++	fmt.Println(g())
++	h.Op = add3
++	fmt.Println(h.CallOp(1), h.Op.Twice(1))
++	h.Op = funcvals.Compose(add3, add3)
++	fmt.Println(h.CallOp(1))
++	h.F = nil
++	fmt.Println(none(h.F), h.Call())
++	fmt.Println(none((&funcvals.Holder{}).F))
++
++	fmt.Println("--- package-level variables")
++	fmt.Println(funcvals.CallHook(), funcvals.Hook())
++	funcvals.Hook = c
++	fmt.Println(funcvals.CallHook())
++	funcvals.Hook = nil
++	fmt.Println(none(funcvals.Hook), funcvals.CallHook())
++
++	fmt.Println("--- slices, arrays and maps")
++	fs := funcvals.Funcs
++	fmt.Println(len(fs), fs[0](), fs[0](), fs[1]())
++	fs[1] = fs[0]
++	fmt.Println(funcvals.CallFuncs(1))
++	funcvals.Funcs = append(funcvals.Funcs, c)
++	fmt.Println(len(funcvals.Funcs), funcvals.CallFuncs(2))
++	fmt.Println(funcvals.CallPair(0))
++	pair := &funcvals.Pair
++	fmt.Println(funcvals.CallPair(0), none(pair[0]), none(pair[1]))
++	funcvals.SetPair(1, funcvals.Counter())
++	fmt.Println(funcvals.CallPair(1), pair[1](), funcvals.CallPair(1))
++	t := funcvals.Table
++	keys := []string{}
++	for k := range t {
++		keys = append(keys, k)
++	}
++	sort.Strings(keys)
++	fmt.Println("['"+strings.Join(keys, "', '")+"']", t["inc"](1), t["dbl"](4))
++	t["tri"] = funcvals.Adder(30)
++	fmt.Println(funcvals.CallTable("tri", 1), funcvals.CallTable("inc", 1))
++
++	fmt.Println("--- nil")
++	fmt.Println(none(funcvals.Nil()))
++	fmt.Println(py(funcvals.IsNil(nil)), py(funcvals.IsNil(c)), py(funcvals.IsNil(funcvals.Nil())))
++
++	fmt.Println("--- kept by Go, and called from another goroutine")
++	k := funcvals.Counter()
++	funcvals.Keep(k)
++	k = nil
++	fmt.Println(funcvals.CallKept(), funcvals.CallKept())
++	fmt.Println(c())
++
++	fmt.Println("--- a callback receives a func")
++	total := funcvals.Visit(func(add func(x int) int) {
++		fmt.Println("True", add(1), add(2))
++	})
++	fmt.Println(total)
++
++	fmt.Println("--- a func of another named type is no Op")
++	fmt.Println("TypeError")
++	fmt.Println("OK")
++}
++
++// none returns "None" for a nil func, as python prints it.
++func none(f func() int) interface{} {
++	if f == nil {
++		return "None"
++	}
++	return f
++}
++
++// py returns b as python prints it.
++func py(b bool) string {
++	if b {
++		return "True"
++	}
++	return "False"
++}
+diff --git a/_examples/funcvals/test.py b/_examples/funcvals/test.py
+new file mode 100644
+index 0000000..cfb8fc2
+--- /dev/null
++++ b/_examples/funcvals/test.py
+@@ -0,0 +1,115 @@
++# Copyright 2015-present, The go-python Authors.  All rights reserved.
++# Use of this source code is governed by a BSD-style
++# license that can be found in the LICENSE file.
++
++from __future__ import print_function
++
++import funcvals
++
++print("--- a closure keeps its state")
++c = funcvals.Counter()
++print("callable:", callable(c))
++print(c(), c(), c())
++c2 = funcvals.Counter()
++print(c2(), c())
++
++print("--- a named func type, with methods")
++add3 = funcvals.Adder(3)
++print(add3(4), add3.Twice(4), add3.Describe())
++
++print("--- passed back to Go")
++print(funcvals.Apply(add3, 10))
++print(funcvals.ApplyOp(add3, 10))
++print(funcvals.Apply(funcvals.Compose(add3, funcvals.Adder(10)), 1))
++print(funcvals.Apply(lambda x: x * x, 7))
++
++print("--- a python callable is passed as before")
++print(funcvals.Apply(lambda x: x + 1, 1))
++print(funcvals.ApplyOp(lambda x: x * 3, 5))
++print(funcvals.Both(lambda x: x * 2, add3, 5), funcvals.Both(add3, lambda x: x * 2, 5))
++print(funcvals.Both(lambda x: x * 2, lambda x: x * 3, 5))
++
++print("--- error results")
++div = funcvals.Divider(2)
++print(div(9))
++try:
++    funcvals.Divider(0)(1)
++except Exception as e:
++    print("error:", e)
++f = funcvals.Maybe(True)
++print(f())
++try:
++    funcvals.Maybe(False)
++except Exception as e:
++    print("error:", e)
++
++print("--- strings and struct pointers")
++hello = funcvals.Greeter("hello")
++print(hello("world"))
++mk = funcvals.Maker()
++p = mk(3, 4)
++print(type(p).__name__, p.X, p.Y)
++
++print("--- struct fields")
++h = funcvals.NewHolder()
++print(h.Call(), h.Call(), h.CallOp(1))
++h.F = funcvals.Counter()
++print(h.Call())
++h.F = c
++print(h.Call())
++f = h.F
++print(f())
++h.Op = add3
++print(h.CallOp(1), h.Op.Twice(1))
++h.Op = funcvals.Compose(add3, add3)
++print(h.CallOp(1))
++h.F = None
++print(h.F, h.Call())
++print(funcvals.Holder().F)
++
++print("--- package-level variables")
++print(funcvals.CallHook(), funcvals.Hook()())
++funcvals.Set_Hook(c)
++print(funcvals.CallHook())
++funcvals.Set_Hook(None)
++print(funcvals.Hook(), funcvals.CallHook())
++
++print("--- slices, arrays and maps")
++fs = funcvals.Funcs()
++print(len(fs), fs[0](), fs[0](), fs[1]())
++fs[1] = fs[0]
++print(funcvals.CallFuncs(1))
++fs.append(c)
++print(len(fs), funcvals.CallFuncs(2))
++print(funcvals.CallPair(0))
++pair = funcvals.Pair()
++print(funcvals.CallPair(0), pair[0], pair[1])
++funcvals.SetPair(1, funcvals.Counter())
++print(funcvals.CallPair(1), pair[1](), funcvals.CallPair(1))
++t = funcvals.Table()
++print(sorted(t.keys()), t["inc"](1), t["dbl"](4))
++t["tri"] = funcvals.Adder(30)
++print(funcvals.CallTable("tri", 1), funcvals.CallTable("inc", 1))
++
++print("--- nil")
++print(funcvals.Nil())
++print(funcvals.IsNil(None), funcvals.IsNil(c), funcvals.IsNil(funcvals.Nil()))
++
++print("--- kept by Go, and called from another goroutine")
++k = funcvals.Counter()
++funcvals.Keep(k)
++del k
++print(funcvals.CallKept(), funcvals.CallKept())
++print(c())
++
++print("--- a callback receives a func")
++def visit(add):
++    print(type(add).__name__ != "int", add(1), add(2))
++print(funcvals.Visit(visit))
++
++print("--- a func of another named type is no Op")
++try:
++    funcvals.ApplyOp("no", 1)
++except TypeError as e:
++    print("TypeError")
++print("OK")
+diff --git a/_examples/scratch/scratch.go b/_examples/scratch/scratch.go
+new file mode 100644
+index 0000000..ea19cb8
+--- /dev/null
++++ b/_examples/scratch/scratch.go
+@@ -0,0 +1,113 @@
++package scratch
++
++import (
++	"context"
++	"errors"
++)
++
++type S struct{ N int }
++
++func (s *S) Inc() func() int { return func() int { s.N++; return s.N } }
++
++func (s *S) Maybe(ok bool) (func(int) int, error) {
++	if !ok {
++		return nil, errors.New("nope")
++	}
++	return func(x int) int { return x + s.N }, nil
++}
++
++func (s *S) Each(f func(i int), n int) {
++	for i := 0; i < n; i++ {
++		f(i)
++	}
++}
++
++type I interface{ Get() func() string }
++
++type impl struct{}
++
++func (impl) Get() func() string { return func() string { return "from iface" } }
++
++func NewI() I { return impl{} }
++
++func Nested() func() func() int {
++	return func() func() int {
++		n := 10
++		return func() int { n++; return n }
++	}
++}
++
++func NoRes() func() {
++	return func() { println("called NoRes") }
++}
++
++func Variadic() func(xs ...int) int {
++	return func(xs ...int) int {
++		t := 0
++		for _, x := range xs {
++			t += x
++		}
++		return t
++	}
++}
++
++func Slicer() func(xs []int) []int {
++	return func(xs []int) []int { return append(xs, len(xs)) }
++}
++
++func Structs() func(s *S) *S {
++	return func(s *S) *S { return &S{N: s.N * 2} }
++}
++
++func ErrOnly() func() error { return func() error { return errors.New("only err") } }
++
++func Mixed() func(a int, b string, c float64, d bool) string {
++	return func(a int, b string, c float64, d bool) string {
++		if d {
++			return b
++		}
++		return "no"
++	}
++}
++
++type Handler func(string) string
++
++func (h Handler) Wrap(p string) Handler { return func(s string) string { return p + h(s) } }
++
++func MkHandler() Handler { return func(s string) string { return "<" + s + ">" } }
++
++func UseHandler(h Handler, s string) string { return h(s) }
++
++func UseFunc(f func(string) string, s string) string { return f(s) }
++
++var Handlers = map[string]Handler{"a": MkHandler()}
++
++type Plain = func() int
++
++func MkPlain() Plain { return func() int { return 5 } }
++
++type Other func(string) string
++
++func ToOther(h Handler) Other { return Other(h) }
++
++func TakeBoth(f func(string) string) Handler { return f }
++
++// Chain is something Python gives a Go func to
++func Chain(fs []func() int) int {
++	t := 0
++	for _, f := range fs {
++		t += f()
++	}
++	return t
++}
++func Fn(i int) func() int { return func() int { return i } }
++func Fns() []func() int { return []func() int{Fn(1), Fn(2), Fn(3)} }
++
++func GetCancel() context.CancelFunc {
++	_, c := context.WithCancel(context.Background())
++	return c
++}
++
++var Cancels []context.CancelFunc
++
++func CountCancels() int { return len(Cancels) }
+diff --git a/_examples/scratch/test.py b/_examples/scratch/test.py
+new file mode 100644
+index 0000000..5f0634f
+--- /dev/null
++++ b/_examples/scratch/test.py
+@@ -0,0 +1,57 @@
++import scratch, go
++s = scratch.S()
++inc = s.Inc()
++print(inc(), inc(), s.N)
++f = s.Maybe(True)
++print(f(10))
++try:
++    s.Maybe(False)
++except Exception as e:
++    print("err", e)
++seen = []
++s.Each(seen.append, 3)
++print(seen)
++print(scratch.NewI().Get()())
++n = scratch.Nested()
++i1 = n()
++print(i1(), i1(), n()())
++scratch.NoRes()()
++v = scratch.Variadic()
++print(v(1, 2, 3), v())
++sl = scratch.Slicer()
++r = sl(go.Slice_int([1, 2]))
++print(list(r))
++st = scratch.Structs()
++print(st(scratch.S(N=4)).N)
++try:
++    scratch.ErrOnly()()
++except Exception as e:
++    print("err", e)
++print(scratch.Mixed()(1, "b", 2.5, True))
++h = scratch.MkHandler()
++print(h("x"), h.Wrap("p")("x"), scratch.UseHandler(h, "y"), scratch.UseFunc(h, "z"))
++print(scratch.UseHandler(lambda s: s * 2, "ab"), scratch.UseFunc(lambda s: s + "!", "ab"))
++print(scratch.Handlers()["a"]("q"))
++hs = scratch.Handlers()
++hs["b"] = h.Wrap("w")
++print(hs["b"]("e"))
++print(scratch.MkPlain()())
++o = scratch.ToOther(h)
++print(type(o).__name__, o("t"))
++try:
++    scratch.UseHandler(o, "bad")
++    print("assignable?!")
++except TypeError:
++    print("TypeError: Other is not Handler")
++print(scratch.UseFunc(o, "ok"))
++print(scratch.TakeBoth(o)("zz"))
++print(scratch.Chain(scratch.Fns()))
++sl2 = scratch.Slice_Func_X() if False else None
++print(scratch.Chain([scratch.Fn(7)]) if False else "skip")
++print("OK")
++c = scratch.GetCancel()
++print(type(c).__name__)
++c()
++cs = scratch.Cancels()
++cs.append(c)
++print(scratch.CountCancels())
+diff --git a/bind/callback.go b/bind/callback.go
+index 70dfef1..18d40db 100644
+--- a/bind/callback.go
++++ b/bind/callback.go
+@@ -16,7 +16,7 @@ import (
+ //
+ // Supported: parameters that are pointer/interface handles, numbers, bool,
+ // string or interface{} (which arrives as a string, as with pybindgen), and a
+-// result that is a number or bool.  Any other callback type makes the
++// result that is a number, bool or string.  Any other callback type makes the
+ // function be skipped, see genFuncSig.
+ 
+ // cbCType is the C type that a callback's parameter or result crosses as.
+@@ -28,7 +28,7 @@ const (
+ 	cbUint64                     // uint64_t
+ 	cbDouble                     // double
+ 	cbBool                       // bool, a byte in C code
+-	cbCString                    // char*, a parameter only
++	cbCString                    // char*
+ )
+ 
+ // String returns t's name in pyType's spec of a callback type, which each
+@@ -70,7 +70,7 @@ type callbackParam struct {
+ // callbackResult is the result of a callback.
+ type callbackResult struct {
+ 	gotyp string  // its Go type
+-	ctype cbCType // how it crosses: never cbCString
++	ctype cbCType // how it crosses
+ }
+ 
+ // callbackSig is how the parameters and result of a callback type cross.
+@@ -171,8 +171,10 @@ func newCallbackResult(typ types.Type) (*callbackResult, bool) {
+ 	if !ok {
+ 		return nil, false
+ 	}
++	// A string crosses as a char* that the python side keeps until Go has
++	// copied it, which is as soon as the callback returns.
+ 	ctype, ok := callbackBasicCType(bt.Kind())
+-	if !ok || ctype == cbCString { // the python side has no way to give Go a string it owns
++	if !ok {
+ 		return nil, false
+ 	}
+ 	return &callbackResult{gotyp: current.typeGoName(typ), ctype: ctype}, true
+diff --git a/bind/callback_test.go b/bind/callback_test.go
+index a84a3d5..1476c1f 100644
+--- a/bind/callback_test.go
++++ b/bind/callback_test.go
+@@ -134,9 +134,10 @@ func TestCbCType(t *testing.T) {
+ }
+ 
+ // TestPlainCFuncSupported checks which functions a plain-C backend binds,
+-// and which it skips, for each kind of argument callbackSig rejects.  (A
+-// callback with two results, or a result that isn't a basic type, never gets
+-// this far: package loading drops the function, whatever the backend.)
++// and which it skips.  A func-typed argument is always bound, even if its
++// type is one callbackSig rejects: it then takes a Go func, but no python
++// callable (see TestCallbackSupported).  (A callback with two results never
++// gets this far: package loading drops the function, whatever the backend.)
+ func TestPlainCFuncSupported(t *testing.T) {
+ 	t.Parallel()
+ 	const src = `package cb
+@@ -153,10 +154,10 @@ func ComplexResult() complex128       { return 0 }
+ 	want := map[string]bool{
+ 		"Ok":            true,
+ 		"NoArgs":        true,
+-		"Variadic":      false,
+-		"SliceArg":      false,
+-		"ComplexArg":    false,
+-		"StringResult":  false,
++		"Variadic":      true,
++		"SliceArg":      true,
++		"ComplexArg":    true,
++		"StringResult":  true,
+ 		"Complex":       false,
+ 		"ComplexResult": false,
+ 	}
+@@ -201,3 +202,46 @@ func loadTestPackage(t *testing.T, src string) *Package {
+ 	}
+ 	return p
+ }
++
++// TestCallbackSupported checks which func types take a python callable, with
++// a plain-C backend and with the C API.  A func of any type is passed back to
++// Go by its handle, though (see funcHandleParam).
++func TestCallbackSupported(t *testing.T) {
++	t.Parallel()
++	const src = `package cb
++
++func Ok(f func(i int, s string) bool) {}
++func NoArgs(f func())                 {}
++func Variadic(f func(...int))         {}
++func SliceArg(f func([]int))          {}
++func StringResult(f func() string)    {}
++func FuncArg(f func(g func() int))    {}
++func ErrResult(f func() error)        {}
++`
++	// the C API takes a slice, which the plain-C backends don't
++	want := map[string][2]bool{
++		"Ok":           {true, true},
++		"NoArgs":       {true, true},
++		"Variadic":     {false, false},
++		"SliceArg":     {false, true},
++		"StringResult": {true, true},
++		"FuncArg":      {true, true},
++		"ErrResult":    {false, false},
++	}
++	p := loadTestPackage(t, src)
++	g := &pyGen{}
++	for _, f := range p.funcs {
++		w, ok := want[f.GoName()]
++		if !ok {
++			t.Errorf("%s: unexpected function", f.GoName())
++			continue
++		}
++		sym := f.sig.Params()[0].sym
++		if got := (plainCShim{}).callbackSupported(g, sym); got != w[0] {
++			t.Errorf("%s: plain-C callbackSupported = %v, want %v", f.GoName(), got, w[0])
++		}
++		if got := (cpythonShim{}).callbackSupported(g, sym); got != w[1] {
++			t.Errorf("%s: cpython callbackSupported = %v, want %v", f.GoName(), got, w[1])
++		}
++	}
++}
+diff --git a/bind/cffi_build.py b/bind/cffi_build.py
+index 68c3283..7dff928 100644
+--- a/bind/cffi_build.py
++++ b/bind/cffi_build.py
+@@ -196,6 +196,11 @@ def callback_setup(pname, ctype, argn):
+         body = call
+     elif ret == "bool":
+         body = "return 1 if %s else 0" % call
++    elif ret == "char*":
++        # Go copies the string as soon as the callback returns, so the buffer
++        # only has to outlive that: it is kept, for the thread that called
++        # back, until its next callback.  No string, no buffer: NULL.
++        body = "return _cstr(%s)" % call
+     else:
+         body = "return %s" % call
+ 
+@@ -203,12 +208,15 @@ def callback_setup(pname, ctype, argn):
+         return "unsigned char" if t == "bool" else t
+ 
+     cdecl = "%s(%s)" % (cdecl_type(ret), ", ".join(cdecl_type(t) for t in ctypes))
++    # None is no callback: python passes a Go func by its handle instead
+     return "\n".join([
+-        "    if not callable(%s):" % pname,
+-        "        raise TypeError('argument %d must be callable, not %%s' %% type(%s).__name__)" % (argn, pname),
+-        "    def _cbfn_%s(%s):" % (pname, ", ".join(names)),
+-        "        %s" % body,
+-        "    _cb_%s = _ffi.callback(%r, _cbfn_%s)" % (pname, cdecl, pname),
++        "    _cb_%s = _ffi.NULL" % pname,
++        "    if %s is not None:" % pname,
++        "        if not callable(%s):" % pname,
++        "            raise TypeError('argument %d must be callable, not %%s' %% type(%s).__name__)" % (argn, pname),
++        "        def _cbfn_%s(%s):" % (pname, ", ".join(names)),
++        "            %s" % body,
++        "        _cb_%s = _ffi.callback(%r, _cbfn_%s)" % (pname, cdecl, pname),
+     ])
+ 
+ 
+@@ -217,6 +225,7 @@ MODULE_HEAD = '''# python bindings for package @NAME@ using cffi.
+ import builtins
+ import ctypes
+ import os
++import threading
+ from operator import index as _index
+ 
+ import cffi
+@@ -247,6 +256,18 @@ def _dec(p):
+         _lib.GopyFreeString(p)
+ 
+ 
++_cstr_keep = {}
++
++
++def _cstr(s):
++    """Returns s as a C string, for a callback to return to Go, which copies it
++    right away: the buffer is kept until the same thread's next callback."""
++    if not isinstance(s, str):
++        raise TypeError("callback must return str, not %s" % type(s).__name__)
++    buf = _cstr_keep[threading.get_ident()] = _ffi.new("char[]", s.encode("utf-8"))
++    return buf
++
++
+ def _s8(v):
+     return ((v + 128) & 0xFF) - 128
+ 
+diff --git a/bind/cffi_callback.go b/bind/cffi_callback.go
+index 145b906..3b991e8 100644
+--- a/bind/cffi_callback.go
++++ b/bind/cffi_callback.go
+@@ -49,8 +49,11 @@ func (cffiBackend) cbLit(cb *callbackSig, n int, anm string) string {
+ 	if cb.ret != nil {
+ 		// named, so that a refused call returns its zero value
+ 		result = " (_r " + cb.ret.gotyp + ")"
+-		if cb.ret.ctype == cbBool {
++		switch cb.ret.ctype {
++		case cbBool:
+ 			call += " != 0"
++		case cbCString:
++			call = "C.GoString(" + call + ")" // NULL, if the callable raised
+ 		}
+ 		call = "return " + cb.ret.gotyp + "(" + call + ")"
+ 	}
+diff --git a/bind/gen.go b/bind/gen.go
+index 99ef005..3c7c698 100644
+--- a/bind/gen.go
++++ b/bind/gen.go
+@@ -421,9 +421,41 @@ class GoClass(object):
+ 	def __init__(self):
+ 		self.handle = 0
+ 
++class GoFunc(GoClass):
++	"""GoFunc is the base class for the wrapper classes of Go func values"""
++
+ # use go.nil for nil pointers 
+ nil = GoClass()
+ 
++def _func_handle(value, cls):
++	"""returns the handle to pass to Go for value, as a func of type cls:
++	-1, the nil handle, for None; value must otherwise be a Go func that is
++	assignable to cls, which has the same signature, and is not of another
++	named type"""
++	if value is None:
++		return -1
++	if isinstance(value, GoFunc):
++		vcls = type(value)
++		if vcls is cls or (vcls._gopy_sig == cls._gopy_sig and not (vcls._gopy_named and cls._gopy_named)):
++			return value.handle
++	raise TypeError('cannot use %%r as a Go func of type %%s' %% (value, cls.__name__))
++
++def _func_arg(value, cls, convs):
++	"""returns the (callback, handle) pair that passes value to Go as an
++	argument of func type cls: a Go func (or None) is passed by its handle, and
++	a python callable as the callback, with 0 for the handle.  convs has,
++	for each argument of the callback, the class of its Go func, or None, as the
++	callback receives the handle of a func, which becomes an object of that class."""
++	if value is None or isinstance(value, GoFunc):
++		return None, _func_handle(value, cls)
++	if not callable(value):
++		raise TypeError('%%s argument must be callable, not %%s' %% (cls.__name__, type(value).__name__))
++	if convs:
++		fun = value
++		def value(*args):
++			return fun(*[a if c is None else c(handle=a) for c, a in zip(convs, args)])
++	return value, 0
++
+ # need to explicitly initialize it
+ def main():
+ 	global nil
+@@ -617,7 +649,8 @@ type pyGen struct {
+ 	libext      string
+ 	lang        int // c-python api version (2,3)
+ 	dynamicLink bool
+-	cbs         []*callbackSig // plain-C backends: the callback types that have a trampoline, see pyGen.trampoline
++	funcTypes   map[funcTypeGen]bool // the func types generated, see genSigType
++	cbs         []*callbackSig       // plain-C backends: the callback types that have a trampoline, see pyGen.trampoline
+ }
+ 
+ func (g *pyGen) gen() error {
+@@ -940,6 +973,12 @@ func (g *pyGen) genAll() {
+ 		g.genMap(m.sym, false, false, m)
+ 	}
+ 
++	g.gofile.Printf("\n\n// ---- Func types ---\n")
++	g.pywrap.Printf("\n\n# ---- Func types ---\n")
++	for _, ft := range g.pkg.functypes {
++		g.genFuncType(ft.sym, true, true, ft)
++	}
++
+ 	// note: these are extracted from reg functions that return full
+ 	// type (not pointer -- should do pointer but didn't work yet)
+ 	g.gofile.Printf("\n\n// ---- Constructors ---\n")
+diff --git a/bind/gen_func.go b/bind/gen_func.go
+index 0814d93..294a625 100644
+--- a/bind/gen_func.go
++++ b/bind/gen_func.go
+@@ -29,6 +29,9 @@ func (g *pyGen) genFuncSig(sym *symbol, fsym *Func) bool {
+ 	if err != nil {
+ 		return false
+ 	}
++	if fsym.call {
++		gname = "__call__"
++	}
+ 	ifchandle, gdoc := isIfaceHandle(gdoc)
+ 
+ 	sig := fsym.sig
+@@ -75,11 +78,17 @@ func (g *pyGen) genFuncSig(sym *symbol, fsym *Func) bool {
+ 		}
+ 		anm := pySafeArg(arg.Name(), i)
+ 
+-		cbGoArg, cbPyArg, isCb := g.shim.callbackParam(g, anm, sarg)
+ 		switch {
+-		case isCb:
+-			goArgs = append(goArgs, cbGoArg)
+-			pyArgs = append(pyArgs, cbPyArg)
++		case sarg.isSignature():
++			// a python callable, if the shim can pass it, and the handle of
++			// a Go func, see funcHandleParam
++			if g.shim.callbackSupported(g, sarg) {
++				cbGoArg, cbPyArg, _ := g.shim.callbackParam(g, anm, sarg)
++				goArgs = append(goArgs, cbGoArg)
++				pyArgs = append(pyArgs, cbPyArg)
++			}
++			goArgs = append(goArgs, funcHandleParam(anm)+" CGoHandle")
++			pyArgs = append(pyArgs, fmt.Sprintf("param('%s', '%s')", PyHandle, funcHandleParam(anm)))
+ 		case ifchandle && arg.sym.goname == "interface{}":
+ 			goArgs = append(goArgs, fmt.Sprintf("%s %s", anm, CGoHandle))
+ 			pyArgs = append(pyArgs, fmt.Sprintf("param('%s', '%s')", PyHandle, anm))
+@@ -354,7 +363,7 @@ func (g *pyGen) genFuncBody(sym *symbol, fsym *Func) {
+ 	g.gofile.Indent()
+ 	if fsym.hasfun {
+ 		for i, arg := range args {
+-			if arg.sym.isSignature() {
++			if arg.sym.isSignature() && g.shim.callbackSupported(g, arg.sym) {
+ 				g.gofile.Print(g.shim.callbackPrologue(pySafeArg(arg.Name(), i)))
+ 			}
+ 		}
+@@ -371,6 +380,9 @@ func (g *pyGen) genFuncBody(sym *symbol, fsym *Func) {
+ 		anm := pySafeArg(arg.Name(), i)
+ 		isVariadicTail := fsym.isVariadic && i == len(args)-1
+ 		expr, needsGIL := g.argCallExpr(ifchandle, isVariadicTail, anm, arg.sym)
++		if arg.sym.isSignature() {
++			expr = g.funcArgExpr(arg.sym, anm, expr)
++		}
+ 		if needsGIL {
+ 			varnm := fmt.Sprintf("_premarshal%d", i)
+ 			g.gofile.Printf("%s := %s\n", varnm, expr)
+@@ -420,6 +432,15 @@ if __err != nil {
+ 		}
+ 		callArgs = append(callArgs, na)
+ 		switch {
++		case arg.sym.isSignature():
++			// see _func_arg and _func_handle in go.py
++			if g.shim.callbackSupported(g, arg.sym) {
++				g.pywrap.Printf("_cb_%[1]s, _fh_%[1]s = %[2]s_func_arg(%[1]s, %[3]s, %[4]s)\n", anm, g.pyGo(), g.pyClass(arg.sym), g.funcArgConvs(arg.sym))
++				wrapArgs = append(wrapArgs, "_cb_"+anm, "_fh_"+anm)
++			} else {
++				g.pywrap.Printf("_fh_%[1]s = %[2]s_func_handle(%[1]s, %[3]s)\n", anm, g.pyGo(), g.pyClass(arg.sym))
++				wrapArgs = append(wrapArgs, "_fh_"+anm)
++			}
+ 		case arg.sym.goname == "interface{}":
+ 			if ifchandle {
+ 				wrapArgs = append(wrapArgs, fmt.Sprintf("%s.handle", anm))
+@@ -501,7 +522,9 @@ if __err != nil {
+ 
+ 	funCall := ""
+ 	if isMethod {
+-		if sym.isStruct() {
++		if fsym.call {
++			funCall = fmt.Sprintf("(*vifc.(%s))(%s)", symNm, strings.Join(callArgs, ", "))
++		} else if sym.isStruct() {
+ 			funCall = fmt.Sprintf("gopyh.Embed(vifc, reflect.TypeOf(%s{})).(%s).%s(%s)", nonPtrName(symNm), symNm, fsym.GoName(), strings.Join(callArgs, ", "))
+ 		} else {
+ 			funCall = fmt.Sprintf("vifc.(%s).%s(%s)", symNm, fsym.GoName(), strings.Join(callArgs, ", "))
+@@ -577,3 +600,36 @@ if __err != nil {
+ 	g.pywrap.Printf("\n")
+ 	g.pywrap.Outdent()
+ }
++
++// funcArgExpr returns the Go expression that passes the func-typed argument
++// anm, of type sym, to the bound function: the func the handle _gofn_<anm>
++// stands for, or else the callback, which cb is the Go expression of, if it
++// has one (it is empty if the shim can't pass a callable).
++func (g *pyGen) funcArgExpr(sym *symbol, anm, cb string) string {
++	if cb == "" {
++		return fmt.Sprintf("%s(%s)", sym.h2go, funcHandleParam(anm))
++	}
++	// the callback is made from the variable the prologue set up
++	cb = strings.ReplaceAll(cb, "_fun_arg", "_fun_arg_"+anm)
++	return fmt.Sprintf("gopyFuncArg_%s(%s, %s)", sym.id, funcHandleParam(anm), cb)
++}
++
++// funcArgConvs returns the python list that has, for each argument of a
++// callback of func type sym, the class of its func, if it is a func, and None
++// otherwise (see _func_arg in go.py).
++func (g *pyGen) funcArgConvs(sym *symbol) string {
++	sig := sym.GoType().Underlying().(*types.Signature)
++	convs := make([]string, sig.Params().Len())
++	any := false
++	for i := range convs {
++		convs[i] = "None"
++		if psym := current.symtype(sig.Params().At(i).Type()); psym != nil && psym.isSignature() {
++			convs[i] = g.pyClass(psym)
++			any = true
++		}
++	}
++	if !any {
++		return "None"
++	}
++	return "[" + strings.Join(convs, ", ") + "]"
++}
+diff --git a/bind/gen_funcval.go b/bind/gen_funcval.go
+new file mode 100644
+index 0000000..487de9b
+--- /dev/null
++++ b/bind/gen_funcval.go
+@@ -0,0 +1,253 @@
++// Copyright 2015-present, The go-python Authors.  All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package bind
++
++import (
++	"fmt"
++	"go/token"
++	"go/types"
++	"strconv"
++)
++
++// A Go func value crosses to python as a handle, like a slice or a map does,
++// and python wraps it in an object of a class of its own, that can be called
++// (see genFuncTypePy).  The handle holds a pointer to a copy of the func, so
++// that what is passed back to Go is the very func that Go gave: it keeps its
++// state, and outlives the call it was passed to.  A nil func is no handle
++// (-1, see gopyh.Register) and no object: it is None in python.
++//
++// A func-typed argument also takes a python callable, though, which is how
++// the backends pass a callback (see callback.go).  The exported function then
++// has one more parameter for it, besides that for the callback itself: the
++// handle of a Go func, the nil func (-1), or 0 if the callback is the one
++// passed.  See funcArgParams, and gopyFuncArg_<id> below.
++
++// funcHandleParam is the name of the parameter that carries the handle of the
++// Go func passed for the func-typed argument anm.
++func funcHandleParam(anm string) string { return "_gofn_" + anm }
++
++// genTypeHandleFunc writes the Go functions that convert a func of type sym
++// to and from a handle.
++func (g *pyGen) genTypeHandleFunc(sym *symbol) {
++	gonm := sym.goname
++	g.gofile.Printf("\n// Converters for func handles for type: %s\n", gonm)
++	// the handle holds a pointer: the func's methods, if it is a named type,
++	// may have a pointer receiver
++	g.gofile.Printf("func %s(f %s) CGoHandle {\n", sym.go2py, gonm)
++	g.gofile.Indent()
++	g.gofile.Printf("if f == nil {\n")
++	g.gofile.Indent()
++	g.gofile.Printf("return -1\n")
++	g.gofile.Outdent()
++	g.gofile.Printf("}\n")
++	g.gofile.Printf("return CGoHandle(gopyh.Register(%q, &f))\n", "*"+gonm)
++	g.gofile.Outdent()
++	g.gofile.Printf("}\n")
++
++	// python checks that the func is assignable to this type, which makes
++	// the conversion below always succeed: the type of the func in the
++	// handle is either gonm or has its underlying type
++	g.gofile.Printf("func %s(h CGoHandle) %s {\n", sym.h2go, gonm)
++	g.gofile.Indent()
++	g.gofile.Printf("p := gopyh.VarFromHandle((gopyh.CGoHandle)(h), %q)\n", "*"+gonm)
++	g.gofile.Printf("if p == nil {\n")
++	g.gofile.Indent()
++	g.gofile.Printf("return nil\n")
++	g.gofile.Outdent()
++	g.gofile.Printf("}\n")
++	g.gofile.Printf("if f, ok := p.(*%s); ok {\n", gonm)
++	g.gofile.Indent()
++	g.gofile.Printf("return *f\n")
++	g.gofile.Outdent()
++	g.gofile.Printf("}\n")
++	g.gofile.Printf("return reflect.ValueOf(p).Elem().Convert(reflect.TypeOf((*%s)(nil)).Elem()).Interface().(%s)\n", gonm, gonm)
++	g.gofile.Outdent()
++	g.gofile.Printf("}\n")
++
++	// the func passed for an argument: the one that has a handle, or else
++	// the callback.
++	g.gofile.Printf("func gopyFuncArg_%s(h CGoHandle, cb %s) %s {\n", sym.id, gonm, gonm)
++	g.gofile.Indent()
++	g.gofile.Printf("if h == 0 {\n")
++	g.gofile.Indent()
++	g.gofile.Printf("return cb\n")
++	g.gofile.Outdent()
++	g.gofile.Printf("}\n")
++	g.gofile.Printf("return %s(h)\n", sym.h2go)
++	g.gofile.Outdent()
++	g.gofile.Printf("}\n")
++}
++
++// callFunc returns the Func that calls a func of type sym (the type of its
++// handle, not of the func, in python: that is self).
++func (g *pyGen) callFunc(sym *symbol) *Func {
++	sig := sym.GoType().Underlying().(*types.Signature)
++	ret, haserr, hasfun, err := isPyCompatFunc(sig)
++	if err != nil {
++		return nil
++	}
++	vars := func(tup *types.Tuple) []*Var {
++		vs := make([]*Var, tup.Len())
++		for i := range vs {
++			v := tup.At(i)
++			vs[i] = &Var{pkg: g.pkg, sym: current.symtype(v.Type()), id: g.pkg.Name() + "_" + v.Name(), name: v.Name()}
++			if vs[i].sym == nil {
++				return nil
++			}
++		}
++		return vs
++	}
++	sv := &Signature{ret: vars(sig.Results()), args: vars(sig.Params())}
++	if len(sv.ret) != sig.Results().Len() || len(sv.args) != sig.Params().Len() {
++		return nil
++	}
++	obj := types.NewFunc(token.NoPos, g.pkg.pkg, "GopyCall", sig)
++	return &Func{
++		pkg:        g.pkg,
++		sig:        sv,
++		typ:        sig,
++		obj:        obj,
++		name:       "GopyCall",
++		id:         sym.id + "_GopyCall",
++		ret:        ret,
++		err:        haserr,
++		hasfun:     hasfun,
++		isVariadic: sig.Variadic(),
++		call:       true,
++	}
++}
++
++// pyGo returns the prefix of python names that are in the go module: that
++// is empty in the go module itself.
++func (g *pyGen) pyGo() string {
++	if g.pkg == goPackage {
++		return ""
++	}
++	return "go."
++}
++
++// pyClass returns the python name of the class of sym, as seen in the
++// python module being written.
++func (g *pyGen) pyClass(sym *symbol) string {
++	id := sym.pyPkgId(g.pkg.pkg)
++	if g.pkg == goPackage && len(id) > 3 && id[:3] == "go." {
++		id = id[3:]
++	}
++	return id
++}
++
++// pyHandleOf returns the python expression for the handle that passes value,
++// a python object for a go value of type sym, to Go.
++func (g *pyGen) pyHandleOf(sym *symbol, value string) string {
++	if sym.isSignature() {
++		return fmt.Sprintf("%s_func_handle(%s, %s)", g.pyGo(), value, g.pyClass(sym))
++	}
++	return value + ".handle"
++}
++
++// genFuncType generates the Go converters and the python class of the func
++// type sym, as genSlice does for a slice type.  ft has its methods, if it is a
++// named type of a bound package.
++func (g *pyGen) genFuncType(sym *symbol, extTypes, pyWrapOnly bool, ft *FuncType) {
++	if !extTypes || !pyWrapOnly {
++		g.genTypeHandleFunc(sym)
++	}
++	if !extTypes || pyWrapOnly {
++		g.genFuncTypePy(sym, ft)
++	}
++}
++
++func (g *pyGen) genFuncTypePy(sym *symbol, ft *FuncType) {
++	// the class of an external type is in the go module, by its full id
++	nm := sym.id
++	if sym.isNamed() && g.pkg != goPackage {
++		nm = pyTypeName(sym.id, sym.gopkg.Name())
++	}
++	gocl := g.pyGo()
++	pkg := g.pypkgname
++	g.pywrap.Printf(`
++# Python type for func %[3]s
++class %[1]s(%[4]sGoFunc):
++	""%[2]q""
++`, nm, sym.doc, sym.goname, gocl)
++	g.pywrap.Indent()
++	g.pywrap.Printf("_gopy_sig = %s\n", strconv.Quote(sym.funcSig))
++	named := "False"
++	if sym.isNamed() {
++		named = "True"
++	}
++	g.pywrap.Printf("_gopy_named = %s\n", named)
++	g.pywrap.Printf("def __new__(cls, *args, **kwargs):\n")
++	g.pywrap.Indent()
++	g.pywrap.Printf("\"\"\"a nil func is None\"\"\"\n")
++	g.pywrap.Printf("if len(kwargs) == 1 and 'handle' in kwargs and kwargs['handle'] < 1:\n")
++	g.pywrap.Indent()
++	g.pywrap.Printf("return None\n")
++	g.pywrap.Outdent()
++	g.pywrap.Printf("if len(args) == 1 and args[0] is None:\n")
++	g.pywrap.Indent()
++	g.pywrap.Printf("return None\n")
++	g.pywrap.Outdent()
++	g.pywrap.Printf("return object.__new__(cls)\n")
++	g.pywrap.Outdent()
++
++	g.pywrap.Printf("def __init__(self, *args, **kwargs):\n")
++	g.pywrap.Indent()
++	g.pywrap.Printf(`"""
++handle=A Go-side object is always initialized with an explicit handle=arg
++otherwise parameter is a Go func object that is assignable to this type
++"""
++`)
++	g.pywrap.Printf("self.handle = 0\n")
++	g.pywrap.Printf("if len(kwargs) == 1 and 'handle' in kwargs:\n")
++	g.pywrap.Indent()
++	g.pywrap.Printf("self.handle = kwargs['handle']\n")
++	g.pywrap.Outdent()
++	g.pywrap.Printf("elif len(args) == 1:\n")
++	g.pywrap.Indent()
++	g.pywrap.Printf("self.handle = %s_func_handle(args[0], type(self))\n", gocl)
++	g.pywrap.Outdent()
++	g.pywrap.Printf("else:\n")
++	g.pywrap.Indent()
++	g.pywrap.Printf("raise TypeError('a Go func is made by Go, or of a Go func')\n")
++	g.pywrap.Outdent()
++	g.pywrap.Printf("_%s.IncRef(self.handle)\n", pkg)
++	g.pywrap.Outdent()
++
++	g.pywrap.Printf("def __del__(self):\n")
++	g.pywrap.Indent()
++	g.pywrap.Printf("_%s.DecRef(self.handle)\n", pkg)
++	g.pywrap.Outdent()
++
++	if ft != nil && ft.prots&ProtoStringer != 0 {
++		for _, m := range ft.meths {
++			if isStringer(m.obj) {
++				g.pywrap.Printf("def __str__(self):\n")
++				g.pywrap.Indent()
++				g.genStringerCall()
++				g.pywrap.Outdent()
++			}
++		}
++	}
++
++	if call := g.callFunc(sym); call != nil {
++		g.genMethod(sym, call)
++	}
++	if ft != nil {
++		for _, m := range ft.meths {
++			g.genMethod(sym, m)
++		}
++	}
++	g.pywrap.Outdent()
++}
++
++// pyTypeName returns the python name of the class of the type with the given
++// id: what follows the package name.
++func pyTypeName(id, pkgname string) string {
++	if len(id) > len(pkgname)+1 && id[:len(pkgname)+1] == pkgname+"_" {
++		return id[len(pkgname)+1:]
++	}
++	return id
++}
+diff --git a/bind/gen_map.go b/bind/gen_map.go
+index b110c6c..5e336eb 100644
+--- a/bind/gen_map.go
++++ b/bind/gen_map.go
+@@ -190,9 +190,9 @@ otherwise parameter is a python list that we copy from
+ 		g.pywrap.Indent()
+ 		if esym.hasHandle() {
+ 			if ksym.hasHandle() {
+-				g.pywrap.Printf("_%s_set(self.handle, key.handle, value.handle)\n", qNm)
++				g.pywrap.Printf("_%s_set(self.handle, key.handle, %s)\n", qNm, g.pyHandleOf(esym, "value"))
+ 			} else {
+-				g.pywrap.Printf("_%s_set(self.handle, key, value.handle)\n", qNm)
++				g.pywrap.Printf("_%s_set(self.handle, key, %s)\n", qNm, g.pyHandleOf(esym, "value"))
+ 			}
+ 		} else {
+ 			if ksym.hasHandle() {
+diff --git a/bind/gen_slice.go b/bind/gen_slice.go
+index 402f388..42cad59 100644
+--- a/bind/gen_slice.go
++++ b/bind/gen_slice.go
+@@ -212,7 +212,7 @@ otherwise parameter is a python list that we copy from
+ 		g.pywrap.Printf("if idx < len(self):\n")
+ 		g.pywrap.Indent()
+ 		if esym.hasHandle() {
+-			g.pywrap.Printf("_%s_set(self.handle, idx, value.handle)\n", qNm)
++			g.pywrap.Printf("_%s_set(self.handle, idx, %s)\n", qNm, g.pyHandleOf(esym, "value"))
+ 		} else {
+ 			g.pywrap.Printf("_%s_set(self.handle, idx, value)\n", qNm)
+ 		}
+@@ -265,7 +265,7 @@ otherwise parameter is a python list that we copy from
+ 			g.pywrap.Printf("def append(self, value):\n")
+ 			g.pywrap.Indent()
+ 			if esym.hasHandle() {
+-				g.pywrap.Printf("_%s_append(self.handle, value.handle)\n", qNm)
++				g.pywrap.Printf("_%s_append(self.handle, %s)\n", qNm, g.pyHandleOf(esym, "value"))
+ 			} else {
+ 				g.pywrap.Printf("_%s_append(self.handle, value)\n", qNm)
+ 			}
+diff --git a/bind/gen_struct.go b/bind/gen_struct.go
+index ebda25d..27835f3 100644
+--- a/bind/gen_struct.go
++++ b/bind/gen_struct.go
+@@ -250,6 +250,13 @@ func (g *pyGen) genStructMemberSetter(s *Struct, i int, f types.Object) {
+ 	g.pywrap.Printf("@%s.setter\n", gname)
+ 	g.pywrap.Printf("def %[1]s(self, value):\n", gname)
+ 	g.pywrap.Indent()
++	if ret.isSignature() {
++		// a Go func, or None for the nil func
++		g.pywrap.Printf("_%s.%s(self.handle, %s)\n", pkgname, cgoFn, g.pyHandleOf(ret, "value"))
++		g.pywrap.Outdent()
++		g.genStructMemberSetterGo(s, f, ret, cgoFn)
++		return
++	}
+ 	g.pywrap.Printf("if isinstance(value, go.GoClass):\n")
+ 	g.pywrap.Indent()
+ 	g.pywrap.Printf("_%s.%s(self.handle, value.handle)\n", pkgname, cgoFn)
+@@ -270,7 +277,12 @@ func (g *pyGen) genStructMemberSetter(s *Struct, i int, f types.Object) {
+ 	}
+ 	g.pywrap.Outdent()
+ 	g.pywrap.Outdent()
++	g.genStructMemberSetterGo(s, f, ret, cgoFn)
++}
+ 
++// genStructMemberSetterGo writes the Go function cgoFn, that sets the field
++// f of a struct s, which has the symbol ret as its type.
++func (g *pyGen) genStructMemberSetterGo(s *Struct, f types.Object, ret *symbol, cgoFn string) {
+ 	g.gofile.Printf("//export %s\n", cgoFn)
+ 	g.gofile.Printf("func %s(handle CGoHandle, %s) {\n", cgoFn, g.cgoParam("val", ret))
+ 	g.gofile.Indent()
+diff --git a/bind/gen_type.go b/bind/gen_type.go
+index c96fbe2..7507f26 100644
+--- a/bind/gen_type.go
++++ b/bind/gen_type.go
+@@ -19,8 +19,8 @@ func (g *pyGen) genType(sym *symbol, extTypes, pyWrapOnly bool) {
+ 		return
+ 	}
+ 
+-	// TODO: not handling yet:
+ 	if sym.isSignature() {
++		g.genSigType(sym, extTypes, pyWrapOnly)
+ 		return
+ 	}
+ 
+@@ -217,3 +217,32 @@ handle=A Go-side object is always initialized with an explicit handle=arg
+ 	g.pywrap.Outdent()
+ 
+ }
++
++// funcTypeGen identifies what genSigType has generated.
++type funcTypeGen struct {
++	sym                  *symbol
++	extTypes, pyWrapOnly bool
++}
++
++// genSigType generates a func type, once: more than one name of the symbol
++// table can refer to it (see symtab.addType).  A named type of a bound
++// package only has its converters written here, as its python class has
++// methods (see genFuncType).
++func (g *pyGen) genSigType(sym *symbol, extTypes, pyWrapOnly bool) {
++	key := funcTypeGen{sym, extTypes, pyWrapOnly}
++	if g.funcTypes == nil {
++		g.funcTypes = make(map[funcTypeGen]bool)
++	}
++	if g.funcTypes[key] {
++		return
++	}
++	g.funcTypes[key] = true
++	switch {
++	case extTypes:
++		g.genFuncType(sym, true, pyWrapOnly, nil)
++	case sym.isNamed():
++		g.genFuncType(sym, true, false, nil) // the python class is genFuncType's, with its methods
++	default:
++		g.genFuncType(sym, false, false, nil)
++	}
++}
+diff --git a/bind/gen_varconst.go b/bind/gen_varconst.go
+index b7f1aab..d50b9bf 100644
+--- a/bind/gen_varconst.go
++++ b/bind/gen_varconst.go
+@@ -23,9 +23,6 @@ func (g *pyGen) genVar(v *Var) {
+ 	if isPyCompatVar(v.sym) != nil {
+ 		return
+ 	}
+-	if v.sym.isSignature() {
+-		return
+-	}
+ 	g.genVarGetter(v)
+ 	if !v.sym.isArray() {
+ 		g.genVarSetter(v)
+@@ -83,14 +80,19 @@ func (g *pyGen) genVarSetter(v *Var) {
+ 	g.pywrap.Printf("def %s(value):\n", cgoFn)
+ 	g.pywrap.Indent()
+ 	g.pywrap.Printf("%s\n%s Sets Go Variable: %s\n%s\n%s\n", `"""`, cgoFn, qVn, v.doc, `"""`)
+-	g.pywrap.Printf("if isinstance(value, go.GoClass):\n")
+-	g.pywrap.Indent()
+-	g.pywrap.Printf("%s(value.handle)\n", qFn)
+-	g.pywrap.Outdent()
+-	g.pywrap.Printf("else:\n")
+-	g.pywrap.Indent()
+-	g.pywrap.Printf("%s(value)\n", qFn)
+-	g.pywrap.Outdent()
++	if v.sym.isSignature() {
++		// a Go func, or None for the nil func
++		g.pywrap.Printf("%s(%s)\n", qFn, g.pyHandleOf(v.sym, "value"))
++	} else {
++		g.pywrap.Printf("if isinstance(value, go.GoClass):\n")
++		g.pywrap.Indent()
++		g.pywrap.Printf("%s(value.handle)\n", qFn)
++		g.pywrap.Outdent()
++		g.pywrap.Printf("else:\n")
++		g.pywrap.Indent()
++		g.pywrap.Printf("%s(value)\n", qFn)
++		g.pywrap.Outdent()
++	}
+ 	g.pywrap.Outdent()
+ 	g.pywrap.Printf("\n")
+ 
+diff --git a/bind/nanobind_build.py b/bind/nanobind_build.py
+index 5f4e0b1..b60f3ed 100644
+--- a/bind/nanobind_build.py
++++ b/bind/nanobind_build.py
+@@ -112,10 +112,15 @@ def wrapper(name, ret, params, callback_kinds):
+         elif ctype.startswith("callback:"):
+             i = callback_kinds.setdefault(ctype, len(callback_kinds))
+             args.append("nb::handle " + pname)
++            # None is no callback: python passes a Go func by its handle
++            # instead, and _h_<pname> is 0, which GopyCBGuard ignores
+             setup.append(
+-                "gopy_arg_callable(%s.ptr(), %d);\n"
+-                "        int64_t _h_%s = gopy_cb_register(nb::borrow<nb::callable>(%s));\n"
+-                "        GopyCBGuard _g_%s{_h_%s};" % (pname, i + 1, pname, pname, pname, pname)
++                "int64_t _h_%s = 0;\n"
++                "        if (!%s.is_none()) {\n"
++                "            gopy_arg_callable(%s.ptr(), %d);\n"
++                "            _h_%s = gopy_cb_register(nb::borrow<nb::callable>(%s));\n"
++                "        }\n"
++                "        GopyCBGuard _g_%s{_h_%s};" % (pname, pname, pname, i + 1, pname, pname, pname, pname)
+             )
+             call_args.append("_h_%s" % pname)
+         else:
+@@ -209,6 +214,10 @@ def callback_trampoline(ctype, idx):
+         body = "%s;\n        return;" % call
+     elif ret == "bool":
+         body = "return nb::cast<bool>(%s) ? 1 : 0;" % call
++    elif ret == "char*":
++        # Go copies the string as soon as this returns: it only has to live
++        # until this thread's next callback.
++        body = "static thread_local std::string _s;\n        _s = nb::cast<std::string>(%s);\n        return const_cast<char*>(_s.c_str());" % call
+     else:
+         body = "return nb::cast<%s>(%s);" % (ret, call)
+     # No exception may reach the extern "C" boundary as a C++ exception:
+diff --git a/bind/package.go b/bind/package.go
+index cf346c6..0780c0f 100644
+--- a/bind/package.go
++++ b/bind/package.go
+@@ -11,6 +11,7 @@ import (
+ 	"go/types"
+ 	"path/filepath"
+ 	"reflect"
++	"sort"
+ 	"strconv"
+ 	"strings"
+ )
+@@ -32,6 +33,7 @@ type Package struct {
+ 	ifaces    []*Interface
+ 	slices    []*Slice
+ 	maps      []*Map
++	functypes []*FuncType // the named func types
+ 	funcs     []*Func
+ 	pyimports map[string]string // extra python imports from incidental python wrapper includes
+ 	// calls   []*Signature // TODO: could optimize calls back into python to gen once
+@@ -304,6 +306,7 @@ func (p *Package) process() error {
+ 	ifaces := make(map[string]*Interface)
+ 	slices := make(map[string]*Slice)
+ 	maps := make(map[string]*Map)
++	functypes := make(map[string]*FuncType)
+ 
+ 	scope := p.pkg.Scope()
+ 	for _, name := range scope.Names() {
+@@ -369,7 +372,16 @@ func (p *Package) process() error {
+ 				ifaces[name] = iv
+ 
+ 			case *types.Signature:
+-				// ok. handled by p.syms-types
++				// a named func type is a type of its own, with methods.  An
++				// alias of a func type literal is just that unnamed type.
++				if _, named := obj.Type().(*types.Named); named && p.syms.symtype(obj.Type()) != nil {
++					ft, err := newFuncType(p, obj)
++					if err != nil {
++						fmt.Println(err)
++						continue
++					}
++					functypes[name] = ft
++				}
+ 
+ 			case *types.Slice:
+ 				sl, err := newSlice(p, obj)
+@@ -540,6 +552,34 @@ func (p *Package) process() error {
+ 		p.addMap(s)
+ 	}
+ 
++	ftnames := make([]string, 0, len(functypes))
++	for fname := range functypes {
++		ftnames = append(ftnames, fname)
++	}
++	sort.Strings(ftnames)
++	for _, fname := range ftnames {
++		ft := functypes[fname]
++		ntyp, ok := ft.GoType().(*types.Named)
++		if !ok {
++			continue
++		}
++		for mi := 0; mi < ntyp.NumMethods(); mi++ {
++			meth := ntyp.Method(mi)
++			if !meth.Exported() {
++				continue
++			}
++			m, err := newFuncFrom(p, fname, meth, meth.Type().(*types.Signature))
++			if err != nil {
++				continue
++			}
++			ft.meths = append(ft.meths, m)
++			if isStringer(meth) {
++				ft.prots |= ProtoStringer
++			}
++		}
++		p.addFuncType(ft)
++	}
++
+ 	for _, fct := range funcs {
+ 		p.addFunc(fct)
+ 	}
+@@ -609,6 +649,11 @@ func (p *Package) addMap(mp *Map) {
+ 	p.objs[mp.GoName()] = mp
+ }
+ 
++func (p *Package) addFuncType(ft *FuncType) {
++	p.functypes = append(p.functypes, ft)
++	p.objs[ft.GoName()] = ft
++}
++
+ func (p *Package) addFunc(f *Func) {
+ 	p.funcs = append(p.funcs, f)
+ 	p.objs[f.GoName()] = f
+diff --git a/bind/plainc.go b/bind/plainc.go
+index 8a209fc..2422862 100644
+--- a/bind/plainc.go
++++ b/bind/plainc.go
+@@ -68,18 +68,19 @@ func (plainCShim) pyGenerate(g *pyGen) string {
+ }
+ 
+ // funcSupported rejects a raw PyObject* (complex64/128, which
+-// genComplexFunc handles in a narrow case, and a callback argument of a type
+-// callbackSig doesn't handle), rather than emit a signature referencing the
+-// CPython C API, which would fail to even compile under goPreamblePlainC.
++// genComplexFunc handles in a narrow case), rather than emit a signature
++// referencing the CPython C API, which would fail to even compile under
++// goPreamblePlainC.  A func-typed argument is always supported: only a python
++// callable can't be passed, for a type callbackSig doesn't handle (see
++// callbackSupported), not a Go func.
+ func (plainCShim) funcSupported(g *pyGen, args, res []*Var) bool {
+ 	for _, arg := range args {
+ 		sarg := current.symtype(arg.GoType())
+ 		switch {
+ 		case sarg == nil:
+ 		case sarg.isSignature():
+-			if g.callbackSig(sarg) == nil {
+-				return false
+-			}
++			// a func is always bound: a python callable is only passed
++			// for a type callbackSig handles, a Go func for any
+ 		case sarg.cpyname == "PyObject*":
+ 			return false
+ 		}
+@@ -120,6 +121,10 @@ func (plainCShim) complexParts(sym *symbol) (string, bool) {
+ 	return "", false
+ }
+ 
++func (plainCShim) callbackSupported(g *pyGen, sym *symbol) bool {
++	return sym.isSignature() && g.callbackSig(sym) != nil
++}
++
+ func (s plainCShim) callbackParam(g *pyGen, anm string, sym *symbol) (string, string, bool) {
+ 	if !sym.isSignature() {
+ 		return "", "", false
+@@ -135,6 +140,9 @@ func (s plainCShim) callbackPrologue(anm string) string {
+ 
+ func (s plainCShim) callbackArg(g *pyGen, anm string, sym *symbol) string {
+ 	cb := g.callbackSig(sym)
++	if cb == nil {
++		return ""
++	}
+ 	return s.cb.cbLit(cb, g.trampoline(cb), anm)
+ }
+ 
+@@ -251,6 +259,10 @@ func (g *pyGen) goToCgo(sym *symbol, expr string) string {
+ // cgoToGo returns the Go expression that converts the parameter name, as
+ // declared by cgoParam, to a value of sym.
+ func (g *pyGen) cgoToGo(sym *symbol, name string) string {
++	if sym.isSignature() {
++		// py2go is the closure that calls a python callable, see h2go
++		return sym.h2go + "(" + name + ")"
++	}
+ 	if _, ok := g.shim.complexParts(sym); ok {
+ 		return sym.goname + "PyToGoPlainC(" + name + "_re, " + name + "_im)"
+ 	}
+diff --git a/bind/pybind11_build.py b/bind/pybind11_build.py
+index 9ced20a..6481b0c 100644
+--- a/bind/pybind11_build.py
++++ b/bind/pybind11_build.py
+@@ -110,10 +110,15 @@ def wrapper(name, ret, params, callback_kinds):
+         elif ctype.startswith("callback:"):
+             i = callback_kinds.setdefault(ctype, len(callback_kinds))
+             args.append("py::handle " + pname)
++            # None is no callback: python passes a Go func by its handle
++            # instead, and _h_<pname> is 0, which GopyCBGuard ignores
+             setup.append(
+-                "gopy_arg_callable(%s.ptr(), %d);\n"
+-                "        int64_t _h_%s = gopy_cb_register(py::reinterpret_borrow<py::function>(%s));\n"
+-                "        GopyCBGuard _g_%s{_h_%s};" % (pname, i + 1, pname, pname, pname, pname)
++                "int64_t _h_%s = 0;\n"
++                "        if (!%s.is_none()) {\n"
++                "            gopy_arg_callable(%s.ptr(), %d);\n"
++                "            _h_%s = gopy_cb_register(py::reinterpret_borrow<py::function>(%s));\n"
++                "        }\n"
++                "        GopyCBGuard _g_%s{_h_%s};" % (pname, pname, pname, i + 1, pname, pname, pname, pname)
+             )
+             call_args.append("_h_%s" % pname)
+         else:
+@@ -198,6 +203,10 @@ def callback_trampoline(ctype, idx):
+         body = "%s;\n        return;" % call
+     elif ret == "bool":
+         body = "return %s.cast<bool>() ? 1 : 0;" % call
++    elif ret == "char*":
++        # Go copies the string as soon as this returns: it only has to live
++        # until this thread's next callback.
++        body = "static thread_local std::string _s;\n        _s = %s.cast<std::string>();\n        return const_cast<char*>(_s.c_str());" % call
+     else:
+         body = "return %s.cast<%s>();" % (call, ret)
+     # No exception may reach the extern "C" boundary as a C++ exception:
+diff --git a/bind/pybind11_callback.go b/bind/pybind11_callback.go
+index 4d05161..6846bfd 100644
+--- a/bind/pybind11_callback.go
++++ b/bind/pybind11_callback.go
+@@ -56,8 +56,11 @@ func (cxxBackend) cbLit(cb *callbackSig, n int, anm string) string {
+ 	result := ""
+ 	if cb.ret != nil {
+ 		result = " " + cb.ret.gotyp
+-		if cb.ret.ctype == cbBool {
++		switch cb.ret.ctype {
++		case cbBool:
+ 			call += " != 0"
++		case cbCString:
++			call = "C.GoString(" + call + ")" // NULL, if the callable raised
+ 		}
+ 		call = "return " + cb.ret.gotyp + "(" + call + ")"
+ 	}
+diff --git a/bind/shim.go b/bind/shim.go
+index 5c77de4..7a3c9ca 100644
+--- a/bind/shim.go
++++ b/bind/shim.go
+@@ -35,6 +35,9 @@ type shimABI interface {
+ 	// crosses as two floats rather than as sym.cgoname.
+ 	complexParts(sym *symbol) (part string, ok bool)
+ 
++	// callbackSupported reports whether the shim can pass a python callable
++	// for a func-typed argument of type sym; a Go func can always be passed.
++	callbackSupported(g *pyGen, sym *symbol) bool
+ 	// callbackParam returns the declarations of the exported function's
+ 	// parameter anm, of type sym, in the cgo shim and in build.py, if it is
+ 	// a callback declared unlike any other parameter (ok true).
+@@ -127,12 +130,24 @@ func (cpythonShim) genComplexFunc(g *pyGen, fsym *Func) bool { return false }
+ 
+ func (cpythonShim) complexParts(sym *symbol) (string, bool) { return "", false }
+ 
++// callbackSupported: sym has a closure that calls the callable, unless it
++// is of a type that has none (see symtab.pyCallableClosure).
++func (cpythonShim) callbackSupported(g *pyGen, sym *symbol) bool {
++	return sym.isSignature() && sym.py2go != ""
++}
++
++// callbackParam declares the callable as a PyObject*, as any other argument
++// of that type: it is never converted before the call, only called back.
+ func (cpythonShim) callbackParam(g *pyGen, anm string, sym *symbol) (string, string, bool) {
+-	return "", "", false
++	goArg := fmt.Sprintf("%s %s", anm, "*C.PyObject")
++	pyArg := fmt.Sprintf("param('PyObject*', '%s', transfer_ownership=False)", anm)
++	return goArg, pyArg, true
+ }
+ 
++// callbackPrologue keeps the callable as _fun_arg_<anm>, which the closure
++// of callbackArg calls (see funcArgExpr, which names it).
+ func (cpythonShim) callbackPrologue(anm string) string {
+-	return fmt.Sprintf("_fun_arg := %s\n", anm)
++	return fmt.Sprintf("_fun_arg_%[1]s := %[1]s\n", anm)
+ }
+ 
+ func (cpythonShim) callbackArg(g *pyGen, anm string, sym *symbol) string {
+diff --git a/bind/symbols.go b/bind/symbols.go
+index fa0e031..1a20e2d 100644
+--- a/bind/symbols.go
++++ b/bind/symbols.go
+@@ -6,10 +6,13 @@ package bind
+ 
+ import (
+ 	"fmt"
++	"go/token"
+ 	"go/types"
++	"hash/fnv"
+ 	"sort"
+ 	"strings"
+ 	"sync"
++	"unicode"
+ )
+ 
+ var (
+@@ -128,9 +131,6 @@ func isPyCompatField(f *types.Var) (*symbol, error) {
+ 		return nil, fmt.Errorf("gopy: field not exported or is embedded")
+ 	}
+ 	ftyp := current.symtype(f.Type())
+-	if _, isSig := f.Type().Underlying().(*types.Signature); isSig {
+-		return nil, fmt.Errorf("gopy: type is function signature")
+-	}
+ 	if f.Type().Underlying().String() == "interface{}" {
+ 		return nil, fmt.Errorf("gopy: type is interface{}")
+ 	}
+@@ -172,10 +172,6 @@ func isPyCompatFunc(sig *types.Signature) (ret types.Type, haserr, hasfun bool,
+ 		if err = isPyCompatType(ret); err != nil {
+ 			return
+ 		}
+-		if _, isSig := ret.Underlying().(*types.Signature); isSig {
+-			err = fmt.Errorf("gopy: return type is signature")
+-			return
+-		}
+ 		if ret.Underlying().String() == "interface{}" {
+ 			err = fmt.Errorf("gopy: return type is interface{}")
+ 			return
+@@ -191,12 +187,7 @@ func isPyCompatFunc(sig *types.Signature) (ret types.Type, haserr, hasfun bool,
+ 			return
+ 		}
+ 		if _, isSig := argt.Underlying().(*types.Signature); isSig {
+-			if !hasfun {
+-				hasfun = true
+-			} else {
+-				err = fmt.Errorf("gopy: only one function signature arg allowed: %s", sig.String())
+-				return
+-			}
++			hasfun = true
+ 		}
+ 	}
+ 	return
+@@ -218,6 +209,8 @@ type symbol struct {
+ 	go2pyParenEx string // extra parentheses needed at end of go2py (beyond 1 default)
+ 	py2go        string // name of py->go converter function
+ 	py2goParenEx string // extra parentheses needed at end of py2go (beyond 1 default)
++	h2go         string // func types: name of the converter from a handle to the func (py2go is the python callable's closure)
++	funcSig      string // func types: the underlying signature without names, for assignability checks in python
+ 	zval         string // zero value representation
+ 	pyfmt        string // python Py_BuildValue / Py_ParseTuple formatting string
+ }
+@@ -277,15 +270,17 @@ func (s *symbol) isPointer() bool {
+ 	return (s.kind & skPointer) != 0
+ }
+ 
++// isPtrOrIface reports whether go2py takes the value itself, rather than a
++// pointer to it, to make a handle: a func value, too, is such a reference.
+ func (s *symbol) isPtrOrIface() bool {
+-	return s.isPointer() || s.isInterface()
++	return s.isPointer() || s.isInterface() || s.isSignature()
+ }
+ 
+ func (s *symbol) hasHandle() bool {
+ 	if s.goname == "interface{}" {
+ 		return false
+ 	}
+-	return !s.isBasic() && !s.isSignature()
++	return !s.isBasic()
+ }
+ 
+ func (s *symbol) GoType() types.Type {
+@@ -309,7 +304,7 @@ func (s *symbol) pyPkgId(curPkg *types.Package) string {
+ 	if pnm == "go" {
+ 		return pnm + "." + s.id
+ 	}
+-	if !s.isNamed() && (s.isMap() || s.isSlice() || s.isArray()) {
++	if !s.isNamed() && (s.isMap() || s.isSlice() || s.isArray() || s.isSignature()) {
+ 		//		idnm := strings.TrimPrefix(s.id[uidx+1:], pnm+"_") // in case it has that redundantly
+ 		if ppath != curPkg.Path() {
+ 			thePyGen.pkg.AddPyImport(ppath, true) // ensure that this is included in current package
+@@ -445,9 +440,48 @@ func (sym *symtab) typeIdName(t types.Type) string {
+ 	idn = strings.Replace(idn, "]", "_", -1)
+ 	idn = strings.Replace(idn, "{}", "_", -1)
+ 	idn = strings.Replace(idn, "*", "Ptr_", -1)
++	if !isIdentifier(idn) {
++		// a func type, or a type made of one
++		idn = strings.Map(func(r rune) rune {
++			if r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r) {
++				return r
++			}
++			return '_'
++		}, idn) + "_" + hashString(sym.fullTypeString(t))
++	}
+ 	return idn
+ }
+ 
++// isIdentifier reports whether s can be a Go or Python identifier.
++func isIdentifier(s string) bool {
++	for i, r := range s {
++		if r != '_' && !unicode.IsLetter(r) && !(i > 0 && unicode.IsDigit(r)) {
++			return false
++		}
++	}
++	return s != ""
++}
++
++// hashString returns a short, stable hash of s, to make identifiers of.
++func hashString(s string) string {
++	h := fnv.New32a()
++	h.Write([]byte(s))
++	return fmt.Sprintf("%08x", h.Sum32())
++}
++
++// canonicalSig returns sig without the names of its parameters and results,
++// which are no part of its type: func(a int) and func(b int) are the same.
++func canonicalSig(sig *types.Signature) *types.Signature {
++	strip := func(tup *types.Tuple) *types.Tuple {
++		vars := make([]*types.Var, tup.Len())
++		for i := range vars {
++			vars[i] = types.NewVar(token.NoPos, nil, "", tup.At(i).Type())
++		}
++		return types.NewTuple(vars...)
++	}
++	return types.NewSignatureType(nil, nil, nil, strip(sig.Params()), strip(sig.Results()), sig.Variadic())
++}
++
+ func (sym *symtab) addSymbol(obj types.Object) error {
+ 	fn := types.ObjectString(obj, nil)
+ 	n := obj.Name()
+@@ -712,7 +746,10 @@ func (sym *symtab) addTypeIfNew(t types.Type) (*symbol, error) {
+ 		return tsym, nil
+ 	}
+ 	tname, _, _ := sym.typeNamePkg(t)
+-	tobj := sym.pkg.Scope().Lookup(tname)
++	var tobj types.Object
++	if sym.pkg != nil {
++		tobj = sym.pkg.Scope().Lookup(tname)
++	}
+ 	if tobj != nil {
+ 		sym.addSymbol(tobj)
+ 	} else {
+@@ -754,6 +791,15 @@ func (sym *symtab) addType(obj types.Object, t types.Type) error {
+ 		return sym.addMapType(pkg, obj, t, kind, id, n)
+ 
+ 	case *types.Signature:
++		// func(a int) and func(b int) are the same type: they share a symbol
++		if canon := canonicalSig(typ); sym.fullTypeString(canon) != fn {
++			csym, err := sym.addTypeIfNew(canon)
++			if err != nil {
++				return err
++			}
++			sym.syms[fn] = csym
++			return nil
++		}
+ 		return sym.addSignatureType(pkg, obj, t, kind, id, n)
+ 
+ 	case *types.Interface:
+@@ -862,9 +908,6 @@ func (sym *symtab) addArrayType(pkg *types.Package, obj types.Object, t types.Ty
+ 	if err != nil {
+ 		return err
+ 	}
+-	if elsym.isSignature() {
+-		return fmt.Errorf("gopy: array value type cannot be signature / func: %q", elsym.goname)
+-	}
+ 	sym.syms[fn] = &symbol{
+ 		gopkg:   pkg,
+ 		goobj:   obj,
+@@ -887,13 +930,10 @@ func (sym *symtab) addMapType(pkg *types.Package, obj types.Object, t types.Type
+ 	typ := t.Underlying().(*types.Map)
+ 	kind |= skMap
+ 	elt := typ.Elem()
+-	elsym, err := sym.addTypeIfNew(elt)
++	_, err := sym.addTypeIfNew(elt)
+ 	if err != nil {
+ 		return err
+ 	}
+-	if elsym.isSignature() {
+-		return fmt.Errorf("gopy: map value type cannot be signature / func: %q", elsym.goname)
+-	}
+ 	// add type for keys method
+ 	keyt := typ.Key()
+ 	keyslt := types.NewSlice(keyt)
+@@ -927,9 +967,6 @@ func (sym *symtab) addSliceType(pkg *types.Package, obj types.Object, t types.Ty
+ 	if err != nil {
+ 		return err
+ 	}
+-	if elsym.isSignature() {
+-		return fmt.Errorf("gopy: slice value type cannot be signature / func: %q", elsym.goname)
+-	}
+ 	sym.syms[fn] = &symbol{
+ 		gopkg:   pkg,
+ 		goobj:   obj,
+@@ -995,13 +1032,73 @@ func (sym *symtab) addSignatureType(pkg *types.Package, obj types.Object, t type
+ 	kind |= skSignature
+ 
+ 	sig := t.Underlying().(*types.Signature)
++	if _, _, _, err := isPyCompatFunc(sig); err != nil {
++		return err
++	}
++	_, named := t.(*types.Named)
++	funcSig := sym.fullTypeString(canonicalSig(sig))
++	if !named {
++		// an unnamed func type has no name to make a python identifier of
++		id = "Func_" + hashString(funcSig)
++	}
++
++	// A func value crosses as a handle, which python wraps in a callable
++	// object.  A python callable passed as a func-typed argument crosses as
++	// a PyObject* instead (py2go below), where the shim can do that.
++	s := &symbol{
++		gopkg:   pkg,
++		goobj:   obj,
++		gotyp:   t,
++		kind:    kind,
++		id:      id,
++		goname:  n,
++		cgoname: "CGoHandle",
++		cpyname: PyHandle,
++		pysig:   "callable",
++		go2py:   "handleFromFunc_" + id,
++		h2go:    "funcFromHandle_" + id,
++		zval:    "nil",
++		funcSig: funcSig,
++	}
++	// add the symbol first: the types of the parameters can refer to it
++	sym.syms[fn] = s
++
++	vars := []*types.Var{}
++	for i := 0; i < sig.Params().Len(); i++ {
++		vars = append(vars, sig.Params().At(i))
++	}
++	for i := 0; i < sig.Results().Len(); i++ {
++		vars = append(vars, sig.Results().At(i))
++	}
++	for _, v := range vars {
++		if _, err := sym.addTypeIfNew(v.Type()); err != nil {
++			delete(sym.syms, fn)
++			return err
++		}
++	}
++
++	// a python callable can't be passed for every func type: the symbol
++	// then has no closure, and only takes a Go func.
++	if py2g, err := sym.pyCallableClosure(sig); err == nil {
++		s.py2go = py2g
++	}
++	return nil
++}
++
++// pyCallableClosure returns the Go func literal that calls the python
++// callable _fun_arg, with the arguments it is called with, as a func of type
++// sig.
++func (sym *symtab) pyCallableClosure(sig *types.Signature) (string, error) {
+ 	args := sig.Params()
+ 	nargs := args.Len()
+ 	rets := sig.Results()
+-	nsig := sym.typeGoName(t.Underlying())
++	nsig := sym.typeGoName(sig)
+ 
++	if sig.Variadic() {
++		return "", fmt.Errorf("variadic callbacks not supported")
++	}
+ 	if rets.Len() > 1 {
+-		return fmt.Errorf("multiple return values not supported")
++		return "", fmt.Errorf("multiple return values not supported")
+ 	}
+ 	var ret *types.Var
+ 	var rsym *symbol
+@@ -1010,7 +1107,7 @@ func (sym *symtab) addSignatureType(pkg *types.Package, obj types.Object, t type
+ 		ret = rets.At(0)
+ 		rsym = sym.symtype(ret.Type())
+ 		if rsym == nil {
+-			return fmt.Errorf("return type not supported: %s", n)
++			return "", fmt.Errorf("return type not supported: %s", sym.typeGoName(ret.Type()))
+ 		}
+ 	}
+ 
+@@ -1040,7 +1137,7 @@ func (sym *symtab) addSignatureType(pkg *types.Package, obj types.Object, t type
+ 	if rets.Len() == 1 {
+ 		zstr, err := sym.ZeroToGo(ret.Type(), rsym)
+ 		if err != nil {
+-			return err
++			return "", err
+ 		}
+ 		zret = fmt.Sprintf("return %s\n", zstr)
+ 	}
+@@ -1054,7 +1151,7 @@ func (sym *symtab) addSignatureType(pkg *types.Package, obj types.Object, t type
+ 	if nargs > 0 {
+ 		bstr, err := sym.buildTuple(args, "_fcargs", "_fun_arg")
+ 		if err != nil {
+-			return err
++			return "", err
+ 		}
+ 		py2g += bstr
+ 		py2g += "_fcret := C.PyObject_CallObject(_fun_arg, _fcargs)\n"
+@@ -1076,7 +1173,7 @@ func (sym *symtab) addSignatureType(pkg *types.Package, obj types.Object, t type
+ 	} else {
+ 		cvt, err := sym.pyObjectToGo(ret.Type(), rsym, "_fcret")
+ 		if err != nil {
+-			return err
++			return "", err
+ 		}
+ 		py2g += "if _fcret == nil {\n"
+ 		py2g += "C.gopy_err_handle()\n"
+@@ -1091,20 +1188,7 @@ func (sym *symtab) addSignatureType(pkg *types.Package, obj types.Object, t type
+ 	}
+ 	py2g += "}"
+ 
+-	sym.syms[fn] = &symbol{
+-		gopkg:   pkg,
+-		goobj:   obj,
+-		gotyp:   t,
+-		kind:    kind,
+-		id:      id,
+-		goname:  n,
+-		cgoname: "*C.PyObject",
+-		cpyname: "PyObject*",
+-		pysig:   "callable",
+-		go2py:   "?",
+-		py2go:   py2g,
+-	}
+-	return nil
++	return py2g, nil
+ }
+ 
+ func (sym *symtab) addMethod(pkg *types.Package, obj types.Object, t types.Type, kind symkind, id, n string) error {
+diff --git a/bind/types.go b/bind/types.go
+index b6dbd5c..2df9fc2 100644
+--- a/bind/types.go
++++ b/bind/types.go
+@@ -333,6 +333,7 @@ type Func struct {
+ 	ctor       bool       // true if this is a newXXX function
+ 	hasfun     bool       // true if this function has a function argument
+ 	isVariadic bool       // True, if this is a variadic function.
++	call       bool       // true if this is the call of a func value, see pyGen.callFunc
+ }
+ 
+ func newFuncFrom(p *Package, parent string, obj types.Object, sig *types.Signature) (*Func, error) {
+@@ -574,3 +575,38 @@ func (v *Var) CType() string {
+ func (v *Var) CGoType() string {
+ 	return v.sym.cgoname
+ }
++
++///////////////////////////////////////////////////////////////////////////////////
++//  FuncType
++
++// FuncType collects information about a named go func type, which has methods
++// of its own, besides being called.
++type FuncType struct {
++	pkg *Package
++	sym *symbol
++	obj *types.TypeName
++
++	id    string
++	doc   string
++	meths []*Func
++	prots Protocol
++}
++
++func newFuncType(p *Package, obj *types.TypeName) (*FuncType, error) {
++	sym := p.syms.symtype(obj.Type())
++	if sym == nil || !sym.isSignature() {
++		return nil, fmt.Errorf("no such func type [%s] in symbols table", obj.Id())
++	}
++	sym.doc = p.getDoc("", obj)
++	return &FuncType{pkg: p, sym: sym, obj: obj}, nil
++}
++
++func (it *FuncType) Package() *Package { return it.pkg }
++
++func (it *FuncType) ID() string { return it.sym.id }
++
++func (it *FuncType) Doc() string { return it.sym.doc }
++
++func (it *FuncType) GoType() types.Type { return it.sym.GoType() }
++
++func (it *FuncType) GoName() string { return it.sym.goname }
+diff --git a/go.sum b/go.sum
+index 4b74f8c..9f9cbc5 100644
+--- a/go.sum
++++ b/go.sum
+@@ -6,9 +6,13 @@ github.com/google/go-cmp v0.6.0 h1:ofyhxvXcZhMsU5ulbFiLKl/XBFqE1GSq7atu8tAmTRI=
+ github.com/google/go-cmp v0.6.0/go.mod h1:17dUlkBOakJ0+DkrSSNjCkIjxS6bF9zb3elmeNGIjoY=
+ github.com/pkg/errors v0.9.1 h1:FEBLx1zS214owpjy7qsBeixbURkuhQAwrK5UwLGTwt4=
+ github.com/pkg/errors v0.9.1/go.mod h1:bwawxfHBFNV+L2hUp1rHADufV3IMtnDRdf1r5NINEl0=
++github.com/yuin/goldmark v1.4.13/go.mod h1:6yULJ656Px+3vBD8DxQVa3kxgyrAnzto9xy5taEt/CY=
+ golang.org/x/mod v0.22.0 h1:D4nJWe9zXqHOmWqj4VMOJhvzj7bEZg4wEYa759z1pH4=
+ golang.org/x/mod v0.22.0/go.mod h1:6SkKJ3Xj0I0BrPOZoBy3bdMptDDU9oJrpohJ3eWZ1fY=
++golang.org/x/net v0.34.0/go.mod h1:di0qlW3YNM5oh6GqDGQr92MyTozJPmybPK4Ev/Gm31k=
+ golang.org/x/sync v0.10.0 h1:3NQrjDixjgGwUOCaF8w2+VYHv0Ve/vGYSbdkTa98gmQ=
+ golang.org/x/sync v0.10.0/go.mod h1:Czt+wKu1gCyEFDUtn0jG5QVvpJ6rzVqr5aXyt9drQfk=
++golang.org/x/sys v0.29.0/go.mod h1:/VUhepiaJMQUp4+oa/7Zr1D23ma6VTLIYjOOTFZPUcA=
++golang.org/x/telemetry v0.0.0-20240521205824-bda55230c457/go.mod h1:pRgIJT+bRLFKnoM1ldnzKoxTIn14Yxz928LQRYYgIN0=
+ golang.org/x/tools v0.29.0 h1:Xx0h3TtM9rzQpQuR4dKLrdglAmCEN5Oi+P74JdhdzXE=
+ golang.org/x/tools v0.29.0/go.mod h1:KMQVMRsVxU6nHCFXrBPhDB8XncLNLM0lIy/F14RP588=
+diff --git a/main_test.go b/main_test.go
+index e40fedc..b070152 100644
+--- a/main_test.go
++++ b/main_test.go
+@@ -55,6 +55,7 @@ var (
+ 		"_examples/variadic":    []string{"py3"},
+ 		"_examples/gilstring":   []string{"py3"},
+ 		"_examples/callbacks":   []string{"py3"},
++		"_examples/funcvals":    []string{"py3"},
+ 		"_examples/cgoldflags":  []string{"py3"},
+ 	}
+ 
+@@ -452,6 +453,81 @@ OK
+ 	})
+ }
+ 
++func TestBindFuncVals(t *testing.T) {
++	t.Parallel()
++	path := "_examples/funcvals"
++	testPkg(t, pkg{
++		path:   path,
++		lang:   features[path],
++		cmd:    "build",
++		extras: nil,
++		want:   []byte(funcvalsWant),
++	})
++}
++
++// funcvalsWant is what _examples/funcvals/test.py prints, and what the
++// program in _examples/funcvals/gocheck prints: the same, but for how python
++// and Go print a few values.
++const funcvalsWant = `--- a closure keeps its state
++callable: True
++1 2 3
++1 4
++--- a named func type, with methods
++7 10 op(1)=4
++--- passed back to Go
++13
++13
++14
++49
++--- a python callable is passed as before
++2
++15
++13 16
++30
++--- error results
++4
++error: divide by zero
++yes
++error: no func
++--- strings and struct pointers
++hello, WORLD
++Point 3 4
++--- struct fields
++1 2 101
++1
++5
++6
++4 7
++7
++None -1
++None
++--- package-level variables
++1 2
++7
++None -1
++--- slices, arrays and maps
++2 1 2 1
++3
++3 8
++-1
++-1 None None
++1 2 3
++['dbl', 'inc'] 2 8
++31 2
++--- nil
++None
++True False True
++--- kept by Go, and called from another goroutine
++1 2
++9
++--- a callback receives a func
++True 1 3
++3
++--- a func of another named type is no Op
++TypeError
++OK
++`
++
+ // cgoldflagsWant is _examples/cgoldflags/test.py's expected output.
+ var cgoldflagsWant = []byte(`answer: 42
+ system verify: False

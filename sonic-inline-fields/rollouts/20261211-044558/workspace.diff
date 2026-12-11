@@ -1,0 +1,2023 @@
+ README.md                                         |  17 ++
+ inline_decode_test.go                             | 172 ++++++++++++++
+ inline_encode_test.go                             | 123 ++++++++++
+ inline_jsonv2_test.go                             |  71 ++++++
+ inline_options_test.go                            | 268 ++++++++++++++++++++++
+ inline_types_test.go                              | 176 ++++++++++++++
+ internal/caching/fcache.go                        |   5 +
+ internal/decoder/inline/inline.go                 | 115 ++++++++++
+ internal/decoder/jitdec/assembler_regabi_amd64.go |   6 +-
+ internal/decoder/jitdec/compiler.go               |  16 ++
+ internal/decoder/jitdec/decoder.go                |   4 +-
+ internal/decoder/jitdec/inline.go                 | 173 ++++++++++++++
+ internal/decoder/jitdec/pools.go                  |   2 +-
+ internal/decoder/optdec/compile_struct.go         |  11 +-
+ internal/decoder/optdec/structs.go                |  28 ++-
+ internal/encoder/compiler.go                      |  74 ++++++
+ internal/encoder/ir/op.go                         |   2 +
+ internal/encoder/prim/primitives.go               |  71 ++++++
+ internal/encoder/vm/vm.go                         |   4 +
+ internal/encoder/x86/assembler_regabi_amd64.go    |  17 ++
+ internal/resolver/fields.go                       |  17 +-
+ internal/resolver/inline.go                       | 240 +++++++++++++++++++
+ internal/resolver/resolver.go                     |  76 +++---
+ 23 files changed, 1645 insertions(+), 43 deletions(-)
+diff --git a/README.md b/README.md
+index 8ded7ca..5a4b942 100644
+--- a/README.md
++++ b/README.md
+@@ -210,6 +210,23 @@ v := map[string]string{"&&":"<>"}
+ ret, err := Encode(v, EscapeHTML) // ret == `{"\u0026\u0026":{"X":"\u003c\u003e"}}`
+ ```
+ 
++### Inline Fields
++
++Like `encoding/json` built with `GOEXPERIMENT=jsonv2`, a struct field of type `map[string]T` or `json.RawMessage` (or a pointer to one) tagged with `json:",inline"` collects the object members which match no other field when decoding, and has its members written into the enclosing object, after the other fields, when encoding. The field can be in an embedded struct, even through a pointer; the shallowest one wins.
++
++```go
++type Message struct {
++    ID    int                        `json:"id"`
++    Extra map[string]json.RawMessage `json:",inline"`
++}
++
++var m Message
++_ = sonic.Unmarshal([]byte(`{"id":1,"x":[1, 2],"y":null}`), &m) // m.ID == 1, m.Extra has "x" and "y"
++out, _ := sonic.Marshal(m)                                      // out == `{"id":1,"x":[1, 2],"y":null}`
++```
++
++With `json.RawMessage`, the field holds the unmatched members as a JSON object. Decoding never fails on unknown members of such a struct, even with `DisallowUnknownFields`. A `json:",inline"` field of a struct type is flattened like an embedded one.
++
+ ### Compact Format
+ 
+ Sonic encodes primitive objects (struct/map...) as compact-format JSON by default, except marshaling `json.RawMessage` or `json.Marshaler`: sonic ensures validating their output JSON but **DO NOT** compacting them for performance concerns. We provide the option `encoder.CompactMarshaler` to add compacting process.
+diff --git a/inline_decode_test.go b/inline_decode_test.go
+new file mode 100644
+index 0000000..3df79d8
+--- /dev/null
++++ b/inline_decode_test.go
+@@ -0,0 +1,172 @@
++/*
++ * Copyright 2026 ByteDance Inc.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package sonic
++
++import (
++	"encoding/json"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++type inlineDecodeCase struct {
++	name string
++	new  func() interface{}
++	in   string
++	want string // the result encoded by ConfigStd, which is valid even if an error is expected
++	fail bool   // an error is expected
++}
++
++type inlRawCase = struct {
++	ID    int             `json:"id"`
++	Extra json.RawMessage `json:",inline"`
++}
++
++func inlineDecodeCases() []inlineDecodeCase {
++	return []inlineDecodeCase{
++		{"map", func() interface{} { return new(inlMap) }, `{"id":1,"x":[1, 2],"y":null,"ID":5,"Id":6}`, `{"id":6,"x":[1,2],"y":null}`, false},
++		{"map-dup", func() interface{} { return new(inlMap) }, `{"id":1,"x":1,"x":2}`, `{"id":1,"x":2}`, false},
++		{"map-spaces", func() interface{} { return new(inlMap) }, ` { "id" : 1 , "ab" : { "a" : 1 } } `, `{"id":1,"ab":{"a":1}}`, false},
++		{"map-escaped", func() interface{} { return new(inlMap) }, `{"id":1,"ab":1,"\"":2,"é\n":3}`, `{"id":1,"\"":2,"ab":1,"é\n":3}`, false},
++		{"map-escaped-known", func() interface{} { return new(inlMap) }, `{"id":1,"ID":2,"x":3}`, `{"id":2,"x":3}`, false},
++		{"map-empty", func() interface{} { return new(inlMap) }, `{}`, `{"id":0}`, false},
++		{"map-only-known", func() interface{} { return new(inlMap) }, `{"id":1}`, `{"id":1}`, false},
++		{"map-null", func() interface{} { return &inlMap{ID: 3} }, `null`, `{"id":3}`, false},
++		{"map-array", func() interface{} { return new(inlMap) }, `[]`, `{"id":0}`, true},
++		{"map-syntax", func() interface{} { return new(inlMap) }, `{"x":1,"id":}`, ``, true},
++		{"map-trailing", func() interface{} { return new(inlMap) }, `{"x":1} x`, ``, true},
++		{"map-eof", func() interface{} { return new(inlMap) }, `{"x":1`, ``, true},
++		{"map-existing", func() interface{} {
++			return &inlMap{ID: 1, Extra: map[string]json.RawMessage{"q": raw("1"), "x": raw("2")}}
++		}, `{"x":3}`, `{"id":1,"q":1,"x":3}`, false},
++		{"map-ptr-ptr", func() interface{} { p := new(inlMap); return &p }, `{"id":1,"x":1}`, `{"id":1,"x":1}`, false},
++
++		{"raw", func() interface{} { return new(inlRaw) }, `{"id":1,"x":[1, 2],"y":null, "ab" : {"a" :  1 }}`, `{"id":1,"x":[1,2],"y":null,"ab":{"a":1}}`, false},
++		{"raw-none", func() interface{} { return new(inlRaw) }, `{"id":1}`, `{"id":1}`, false},
++		{"raw-escaped", func() interface{} { return new(inlRaw) }, `{"ab":1,"c\n":"é"}`, `{"id":0,"ab":1,"c\n":"é"}`, false},
++		{"raw-existing", func() interface{} { return &inlRaw{Extra: raw(`{"q":2}`)} }, `{"id":1,"x":1}`, `{"id":1,"q":2,"x":1}`, false},
++		{"raw-existing-empty", func() interface{} { return &inlRaw{Extra: raw(` { } `)} }, `{"x":1}`, `{"id":0,"x":1}`, false},
++		{"raw-existing-spaces", func() interface{} { return &inlRaw{Extra: raw(`{ "q" : 2 , } `)} }, `{"x":1}`, `{"id":0,"q":2,"x":1}`, false},
++		{"raw-dup", func() interface{} { return new(inlRaw) }, `{"x":1,"x":2}`, `{"id":0,"x":1,"x":2}`, false},
++		{"raw-nested", func() interface{} { return new(inlRaw) }, `{"x":{"y":[1,{"z":"}"}]},"id":3}`, `{"id":3,"x":{"y":[1,{"z":"}"}]}}`, false},
++		{"raw-null", func() interface{} { return new(inlRaw) }, `null`, `{"id":0}`, false},
++		{"raw-syntax", func() interface{} { return new(inlRaw) }, `{"x":[1,}`, ``, true},
++
++		{"first-field", func() interface{} { return new(inlFirst) }, `{"ID":1,"id":2,"z":{"a":[1]}}`, `{"ID":2,"z":{"a":[1]}}`, false},
++		{"ptr-emb", func() interface{} { return new(inlPtrEmb) }, `{"A":1,"X":2,"z":3}`, `{"A":1,"X":2,"z":3}`, false},
++		{"ptr-emb-known-only", func() interface{} { return new(inlPtrEmb) }, `{"A":1}`, `{"A":1}`, false},
++		{"ptr-emb-alloc", func() interface{} { return new(inlPtrEmb) }, `{"z":1}`, `{"A":0,"X":0,"z":1}`, false},
++		{"outer-wins", func() interface{} { return new(inlOuter) }, `{"X":2,"z":3}`, `{"X":2,"z":3}`, false},
++		{"siblings-cancel", func() interface{} { return new(inlSiblings) }, `{"z":3}`, `{}`, false},
++		{"opts-stripped", func() interface{} { return new(inlOpts) }, `{"ID":2,"z":3}`, `{"ID":2,"z":3}`, false},
++		{"ptr-map", func() interface{} { return new(inlPtrMap) }, `{"ID":2,"z":3}`, `{"ID":2,"z":3}`, false},
++		{"ptr-map-none", func() interface{} { return new(inlPtrMap) }, `{"ID":2}`, `{"ID":2}`, false},
++		{"ptr-raw", func() interface{} { return new(inlPtrRaw) }, `{"ID":2,"z":3}`, `{"ID":2,"z":3}`, false},
++		{"two-in-struct", func() interface{} { return new(inlTwo) }, `{"ID":2,"z":3}`, `{"ID":2}`, false},
++		{"bad-type", func() interface{} { return new(inlBadType) }, `{"ID":2,"z":3}`, `{"ID":2}`, false},
++		{"struct-inline", func() interface{} { return new(inlStruct) }, `{"ID":2,"Z":3}`, `{"ID":2,"Z":3}`, false},
++		{"named", func() interface{} { return new(inlNamed) }, `{"ID":2,"Z":3}`, `{"ID":2}`, false},
++		{"hidden", func() interface{} { return new(inlHidden) }, `{"ID":2,"Z":3}`, `{"ID":2}`, false},
++		{"named-key", func() interface{} { return new(inlNamedKey) }, `{"ID":2,"Z":3}`, `{"ID":2,"Z":3}`, false},
++		{"recursive", func() interface{} { return new(inlRec) }, `{"x":1,"sub":{"y":2,"sub":{"z":3}}}`, `{"id":0,"sub":{"id":0,"sub":{"id":0,"sub":null,"z":3},"y":2},"x":1}`, false},
++		{"unknown-tag", func() interface{} { return new(inlUnknown) }, `{"id":1,"z":3}`, `{"id":1,"z":3}`, false},
++		{"deep", func() interface{} { return new(inlDeep) }, `{"N":1,"a":2}`, `{"N":1,"a":2}`, false},
++		{"typed-mismatch", func() interface{} { return new(inlStr) }, `{"id":1,"x":"s","y":2,"z":"t"}`, `{"ID":1,"x":"s","y":"","z":"t"}`, true},
++		{"known-mismatch", func() interface{} { return new(inlMapInt) }, `{"id":"s","x":2}`, `{"id":0,"x":2}`, true},
++		{"elem-mismatch", func() interface{} { return new(inlMapInt) }, `{"id":1,"x":"s","y":3}`, `{"id":1,"x":0,"y":3}`, true},
++		{"elem-null-ptr", func() interface{} { return new(inlMapPtr) }, `{"x":2,"x":3,"y":null}`, `{"id":0,"x":3,"y":null}`, false},
++		{"elem-merge-map", func() interface{} { return new(inlMapMap) }, `{"x":{"a":1},"x":{"b":2}}`, `{"id":0,"x":{"a":1,"b":2}}`, false},
++		{"elem-merge-struct", func() interface{} { return new(inlTypedMap) }, `{"x":{"A":1},"x":{"B":2}}`, `{"ID":0,"x":{"A":1,"B":2}}`, false},
++		{"elem-null-keeps", func() interface{} {
++			return &inlTypedMap{Extra: map[string]struct{ A, B int }{"x": {A: 5}}}
++		}, `{"x":null}`, `{"ID":0,"x":{"A":5,"B":0}}`, false},
++		{"elem-slice", func() interface{} { return &inlMapSlice{Extra: map[string][]int{"x": {5, 6, 7}}} }, `{"x":[1,2]}`, `{"ID":0,"x":[1,2]}`, false},
++		{"any", func() interface{} { return new(inlAny) }, `{"ID":1,"n":null,"m":{"z":1.5},"s":"x\"y","a":[1,"2",true]}`, `{"ID":1,"a":[1,"2",true],"m":{"z":1.5},"n":null,"s":"x\"y"}`, false},
++		{"case-insensitive", func() interface{} { return new(inlCI) }, `{"name":"a","NAME":"b","other":1}`, `{"Name":"b","other":1}`, false},
++		{"slice", func() interface{} { return new([]inlMap) }, `[{"id":1,"a":1},{"b":2},null,{"id":3}]`, `[{"id":1,"a":1},{"id":0,"b":2},{"id":0},{"id":3}]`, false},
++		{"array", func() interface{} { return new([2]inlRaw) }, `[{"id":1,"a":1},{"b":2}]`, `[{"id":1,"a":1},{"id":0,"b":2}]`, false},
++		{"map-of", func() interface{} { return new(map[string]inlMap) }, `{"k":{"id":1,"a":1}}`, `{"k":{"id":1,"a":1}}`, false},
++		{"ptr-slice", func() interface{} { return new([]*inlRaw) }, `[{"id":1,"a":1},null]`, `[{"id":1,"a":1},null]`, false},
++		{"in-struct", func() interface{} {
++			return new(struct {
++				A inlMap
++				B *inlRaw
++				C []inlMap
++			})
++		}, `{"A":{"x":1},"B":{"y":2},"C":[{"z":3}]}`, `{"A":{"id":0,"x":1},"B":{"id":0,"y":2},"C":[{"id":0,"z":3}]}`, false},
++		{"in-iface", func() interface{} {
++			var v interface{} = &inlMap{}
++			return &v
++		}, `{"x":1}`, `{"id":0,"x":1}`, false},
++		{"raw-escape-form", func() interface{} { return new(inlRaw) }, `{"a\u0062":1,"\ud83d\ude00":2,"":3,"\/":4}`, `{"id":0,"a\u0062":1,"\ud83d\ude00":2,"":3,"\/":4}`, false},
++		{"map-escape-form", func() interface{} { return new(inlMapInt) }, `{"a\u0062":1,"\ud83d\ude00":2,"":3,"\/":4,"\u0069d":5}`, `{"id":5,"":3,"/":4,"ab":1,"😀":2}`, false},
++		{"raw-numbers", func() interface{} { return new(inlRaw) }, `{"a":1E5,"b":-0.0,"c":[1e-2, 2 ],"d":true,"e":false}`, `{"id":0,"a":1E5,"b":-0.0,"c":[1e-2,2],"d":true,"e":false}`, false},
++		{"self", func() interface{} { return new(inlSelf) }, `{"N":1,"a":{"N":2,"b":{"c":{}}}}`, `{"N":1,"a":{"N":2,"b":{"N":0,"c":{"N":0}}}}`, false},
++		{"only", func() interface{} { return new(inlOnly) }, `{"a":1,"b":2}`, `{"a":1,"b":2}`, false},
++		{"only-null", func() interface{} { return new(inlOnly) }, `null`, `{}`, false},
++		{"only-empty", func() interface{} { return new(inlOnly) }, ` { } `, `{}`, false},
++		{"only-raw", func() interface{} { return new(inlOnlyRaw) }, `{"a":1,"b":[2]}`, `{"a":1,"b":[2]}`, false},
++		{"only-raw-slice", func() interface{} { return new([]inlOnlyRaw) }, `[{"a":1},{},{"b":[2]}]`, `[{"a":1},{},{"b":[2]}]`, false},
++		{"wide", func() interface{} { return new(inlWide) }, `{"A":1,"j":2,"K":"s","l":{"x":[]},"M":null,"I":9}`, `{"A":1,"B":0,"C":0,"D":0,"E":0,"F":0,"G":0,"H":0,"I":9,"J":2,"K":"s","M":null,"l":{"x":[]}}`, false},
++		{"nested-inline", func() interface{} { return new(inlNested) }, `{"A":{"x":1},"y":{"id":2,"z":3}}`, `{"A":{"id":0,"x":1},"y":{"id":2,"z":3}}`, false},
++	}
++}
++
++type inlMapInt struct {
++	ID    int            `json:"id"`
++	Extra map[string]int `json:",inline"`
++}
++
++type inlMapPtr struct {
++	ID    int             `json:"id"`
++	Extra map[string]*int `json:",inline"`
++}
++
++type inlMapMap struct {
++	ID    int                       `json:"id"`
++	Extra map[string]map[string]int `json:",inline"`
++}
++
++type inlMapSlice struct {
++	ID    int              `json:"ID"`
++	Extra map[string][]int `json:",inline"`
++}
++
++type inlNested struct {
++	A     inlMap
++	Extra map[string]inlMapInt `json:",inline"`
++}
++
++func TestInlineDecodeStd(t *testing.T) {
++	for _, c := range inlineDecodeCases() {
++		c := c
++		t.Run(c.name, func(t *testing.T) {
++			v := c.new()
++			err := ConfigStd.UnmarshalFromString(c.in, v)
++			if c.fail {
++				require.Error(t, err)
++			} else {
++				require.NoError(t, err)
++			}
++			if c.want != "" {
++				out, err := ConfigStd.MarshalToString(v)
++				require.NoError(t, err)
++				require.Equal(t, c.want, out)
++			}
++		})
++	}
++}
+diff --git a/inline_encode_test.go b/inline_encode_test.go
+new file mode 100644
+index 0000000..eb50752
+--- /dev/null
++++ b/inline_encode_test.go
+@@ -0,0 +1,123 @@
++/*
++ * Copyright 2026 ByteDance Inc.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package sonic
++
++import (
++	"encoding/json"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++func raw(s string) json.RawMessage { return json.RawMessage(s) }
++
++type inlineEncodeCase struct {
++	name string
++	val  interface{}
++	want string // "" means that an error is expected
++}
++
++func inlineEncodeCases() []inlineEncodeCase {
++	rm := json.RawMessage(`{}`)
++	return []inlineEncodeCase{
++		{"map-nil", inlMap{ID: 1}, `{"id":1}`},
++		{"map-empty", inlMap{ID: 1, Extra: map[string]json.RawMessage{}}, `{"id":1}`},
++		{"map", inlMap{ID: 1, Extra: map[string]json.RawMessage{"b": raw(` [1, 2 ] `), "a": nil}}, `{"id":1,"a":null,"b":[1,2]}`},
++		{"map-dup", inlMap{ID: 1, Extra: map[string]json.RawMessage{"id": raw(`3`)}}, `{"id":1,"id":3}`},
++		{"map-html", inlMap{ID: 1, Extra: map[string]json.RawMessage{"<&>": raw(`"<&>"`)}}, `{"id":1,"\u003c\u0026\u003e":"\u003c\u0026\u003e"}`},
++		{"map-ptr", &inlMap{ID: 1, Extra: map[string]json.RawMessage{"a": raw("1")}}, `{"id":1,"a":1}`},
++		{"map-slice", []inlMap{{ID: 1, Extra: map[string]json.RawMessage{"a": raw("1")}}, {ID: 2}}, `[{"id":1,"a":1},{"id":2}]`},
++		{"map-array", [2]inlMap{{ID: 1, Extra: map[string]json.RawMessage{"a": raw("1")}}, {ID: 2}}, `[{"id":1,"a":1},{"id":2}]`},
++		{"map-in-map", map[string]inlMap{"k": {ID: 1, Extra: map[string]json.RawMessage{"a": raw("1")}}}, `{"k":{"id":1,"a":1}}`},
++		{"map-in-iface", []interface{}{inlMap{ID: 1, Extra: map[string]json.RawMessage{"a": raw("1")}}}, `[{"id":1,"a":1}]`},
++		{"map-in-struct", struct {
++			A inlMap
++			B *inlMap
++			C []*inlMap
++		}{inlMap{ID: 1, Extra: map[string]json.RawMessage{"a": raw("1")}}, &inlMap{ID: 2, Extra: map[string]json.RawMessage{"b": raw("2")}}, []*inlMap{nil, {ID: 3, Extra: map[string]json.RawMessage{"c": raw("3")}}}},
++			`{"A":{"id":1,"a":1},"B":{"id":2,"b":2},"C":[null,{"id":3,"c":3}]}`},
++
++		{"raw-nil", inlRaw{ID: 1}, `{"id":1}`},
++		{"raw-empty-obj", inlRaw{ID: 1, Extra: raw(`{}`)}, `{"id":1}`},
++		{"raw", inlRaw{ID: 1, Extra: raw(` { "a" : [ 1 , 2 ] , "b<" :"<&> " , "a":3} `)}, `{"id":1,"a":[1,2],"b\u003c":"\u003c\u0026\u003e ","a":3}`},
++		{"raw-null", inlRaw{ID: 1, Extra: raw(`null`)}, ``},
++		{"raw-array", inlRaw{ID: 1, Extra: raw(`[1]`)}, ``},
++		{"raw-invalid", inlRaw{ID: 1, Extra: raw(`{"a":}`)}, ``},
++		{"raw-trailing", inlRaw{ID: 1, Extra: raw(`{"a":1} x`)}, ``},
++		{"raw-blank", inlRaw{ID: 1, Extra: raw(` `)}, ``},
++		{"raw-number", inlRaw{ID: 1, Extra: raw(`{"a":1.50E+2, "b":"é\/\"\\"}`)}, `{"id":1,"a":1.50E+2,"b":"é\/\"\\"}`},
++		{"raw-nested", inlRaw{ID: 1, Extra: raw(`{"a":{"b":[{"c":"}"}]}}`)}, `{"id":1,"a":{"b":[{"c":"}"}]}}`},
++		{"raw-ptr", &inlRaw{ID: 1, Extra: raw(`{"a":1}`)}, `{"id":1,"a":1}`},
++		{"raw-slice", []inlRaw{{ID: 1, Extra: raw(`{"a":1}`)}, {ID: 2}}, `[{"id":1,"a":1},{"id":2}]`},
++		{"raw-in-iface", map[string]interface{}{"k": inlRaw{ID: 1, Extra: raw(`{"a":1}`)}}, `{"k":{"id":1,"a":1}}`},
++		{"raw-only-fallback", struct {
++			Extra json.RawMessage `json:",inline"`
++		}{raw(`{"a":1,"b":2}`)}, `{"a":1,"b":2}`},
++		{"map-only-fallback", struct {
++			Extra map[string]int `json:",inline"`
++		}{map[string]int{"b": 2, "a": 1}}, `{"a":1,"b":2}`},
++
++		{"first-field", inlFirst{ID: 1, Extra: map[string]interface{}{"b": 1, "a": []int{1}, "id": 3}}, `{"ID":1,"a":[1],"b":1,"id":3}`},
++		{"ptr-emb-nil", inlPtrEmb{A: 1}, `{"A":1}`},
++		{"ptr-emb", inlPtrEmb{A: 1, InlEmb: &InlEmb{X: 1, Extra: map[string]int{"q": 1}}}, `{"A":1,"X":1,"q":1}`},
++		{"outer-wins", inlOuter{InlEmb: InlEmb{X: 1, Extra: map[string]int{"q": 1}}, Y: map[string]interface{}{"r": 1}}, `{"X":1,"r":1}`},
++		{"outer-nil", inlOuter{InlEmb: InlEmb{X: 1, Extra: map[string]int{"q": 1}}}, `{"X":1}`},
++		{"siblings-cancel", inlSiblings{InlSib1{map[string]int{"q": 1}}, InlSib2{map[string]string{"q": "1"}}}, `{}`},
++		{"opts-stripped", inlOpts{ID: 1, Extra: map[string]int{"a": 1}}, `{"ID":1,"a":1}`},
++		{"ptr-map-nil", inlPtrMap{ID: 1}, `{"ID":1}`},
++		{"ptr-map", inlPtrMap{ID: 1, Extra: &map[string]int{"a": 1}}, `{"ID":1,"a":1}`},
++		{"ptr-raw-nil", inlPtrRaw{ID: 1}, `{"ID":1}`},
++		{"ptr-raw", inlPtrRaw{ID: 1, Extra: &rm}, `{"ID":1}`},
++		{"two-in-struct", inlTwo{ID: 1, E1: map[string]int{"a": 1}, E2: map[string]int{"b": 2}}, `{"ID":1}`},
++		{"bad-type", inlBadType{ID: 1, Extra: []int{1}}, `{"ID":1}`},
++		{"struct-inline", inlStruct{ID: 1}, `{"ID":1,"Z":0}`},
++		{"named", inlNamed{ID: 1, Extra: map[string]int{"a": 1}}, `{"ID":1}`},
++		{"hidden", inlHidden{ID: 1}, `{"ID":1}`},
++		{"named-key", inlNamedKey{ID: 1, Extra: map[inlKey]int{"a": 1}}, `{"ID":1,"a":1}`},
++		{"recursive", inlRec{ID: 1, Extra: map[string]int{"a": 1}, Sub: &inlRec{Extra: map[string]int{"b": 2}}}, `{"id":1,"sub":{"id":0,"sub":null,"b":2},"a":1}`},
++		{"unknown-tag", inlUnknown{ID: 1, Extra: map[string]json.RawMessage{"a": raw("1")}}, `{"id":1,"a":1}`},
++		{"deep", inlDeep{InlDeepA{&InlDeepB{N: 1, Extra: map[string]string{"s": "t"}}}, map[string]int{"o": 1}}, `{"N":1,"o":1}`},
++		{"deep-only-inner", InlDeepA{&InlDeepB{N: 1, Extra: map[string]string{"s": "t"}}}, `{"N":1,"s":"t"}`},
++		{"typed-map", inlTypedMap{ID: 1, Extra: map[string]struct{ A, B int }{"b": {1, 2}, "a": {3, 4}}}, `{"ID":1,"a":{"A":3,"B":4},"b":{"A":1,"B":2}}`},
++		{"any", inlAny{ID: 1, Extra: map[string]interface{}{"n": nil, "m": map[string]interface{}{"z": 1.5}, "s": "x\"y"}}, `{"ID":1,"m":{"z":1.5},"n":null,"s":"x\"y"}`},
++		{"self", inlSelf{N: 1, Extra: map[string]inlSelf{"a": {N: 2, Extra: map[string]inlSelf{"b": {}}}}}, `{"N":1,"a":{"N":2,"b":{"N":0}}}`},
++		{"only", inlOnly{Extra: map[string]int{"b": 1, "a": 2}}, `{"a":2,"b":1}`},
++		{"only-nil", inlOnly{}, `{}`},
++		{"only-raw", inlOnlyRaw{Extra: raw(`{ "a" : 1 }`)}, `{"a":1}`},
++		{"only-raw-slice", []inlOnlyRaw{{raw(`{"a":1}`)}, {}, {raw(`{}`)}}, `[{"a":1},{},{}]`},
++		{"wide", inlWide{A: 1, K: "s", Extra: map[string]interface{}{"x": []int{1}, "A": 2}}, `{"A":1,"B":0,"C":0,"D":0,"E":0,"F":0,"G":0,"H":0,"I":0,"J":0,"K":"s","A":2,"x":[1]}`},
++		{"str", inlStr{ID: 1, Extra: map[string]string{"": "", "k": "v"}}, `{"ID":1,"":"","k":"v"}`},
++	}
++}
++
++func TestInlineEncodeStd(t *testing.T) {
++	for _, c := range inlineEncodeCases() {
++		c := c
++		t.Run(c.name, func(t *testing.T) {
++			out, err := ConfigStd.MarshalToString(c.val)
++			if c.want == "" {
++				require.Error(t, err)
++				return
++			}
++			require.NoError(t, err)
++			require.Equal(t, c.want, out)
++			back, err := ConfigStd.Marshal(c.val)
++			require.NoError(t, err)
++			require.Equal(t, c.want, string(back))
++		})
++	}
++}
+diff --git a/inline_jsonv2_test.go b/inline_jsonv2_test.go
+new file mode 100644
+index 0000000..eaf4413
+--- /dev/null
++++ b/inline_jsonv2_test.go
+@@ -0,0 +1,71 @@
++//go:build goexperiment.jsonv2
++
++/*
++ * Copyright 2026 ByteDance Inc.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package sonic
++
++import (
++	"encoding/json"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++// With GOEXPERIMENT=jsonv2, encoding/json supports `inline` natively, and
++// ConfigStd must agree with it.
++
++func TestInlineEncodeMatchesStd(t *testing.T) {
++	for _, c := range inlineEncodeCases() {
++		c := c
++		t.Run(c.name, func(t *testing.T) {
++			want, werr := json.Marshal(c.val)
++			got, gerr := ConfigStd.Marshal(c.val)
++			require.Equal(t, werr != nil, gerr != nil, "std error: %v, sonic error: %v", werr, gerr)
++			if werr == nil {
++				require.Equal(t, string(want), string(got))
++				require.Equal(t, c.want, string(want), "the expectation of the case is wrong")
++			} else {
++				require.Equal(t, "", c.want, "the expectation of the case is wrong")
++			}
++		})
++	}
++}
++
++func TestInlineDecodeMatchesStd(t *testing.T) {
++	for _, c := range inlineDecodeCases() {
++		c := c
++		t.Run(c.name, func(t *testing.T) {
++			sv, wv := c.new(), c.new()
++			gerr := ConfigStd.UnmarshalFromString(c.in, sv)
++			werr := json.Unmarshal([]byte(c.in), wv)
++			require.Equal(t, werr != nil, gerr != nil, "std error: %v, sonic error: %v", werr, gerr)
++			require.Equal(t, werr != nil, c.fail, "the expectation of the case is wrong")
++			if werr != nil && gerr != nil && c.want == "" {
++				return
++			}
++			got, err := json.Marshal(sv)
++			require.NoError(t, err)
++			want, err := json.Marshal(wv)
++			require.NoError(t, err)
++			require.Equal(t, string(want), string(got))
++			require.Equal(t, wv, sv)
++			if c.want != "" {
++				require.Equal(t, c.want, string(want), "the expectation of the case is wrong")
++			}
++		})
++	}
++}
+diff --git a/inline_options_test.go b/inline_options_test.go
+new file mode 100644
+index 0000000..77e4126
+--- /dev/null
++++ b/inline_options_test.go
+@@ -0,0 +1,268 @@
++/*
++ * Copyright 2026 ByteDance Inc.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package sonic
++
++import (
++	"bytes"
++	"encoding/json"
++	"reflect"
++	"strings"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++type inlHolder struct {
++	In    struct{ A int }
++	Extra map[string]interface{} `json:",inline"`
++}
++
++type inlHolderRaw struct {
++	In    struct{ A int }
++	Extra json.RawMessage `json:",inline"`
++}
++
++type inlFields struct {
++	Value int
++	Extra map[string]int `json:",inline"`
++}
++
++func TestInlineDecodeOptions(t *testing.T) {
++	strict := Config{DisallowUnknownFields: true}.Froze()
++	num := Config{UseNumber: true}.Froze()
++	cs := Config{CaseSensitive: true}.Froze()
++	cp := Config{CopyString: true}.Froze()
++	vs := Config{ValidateString: true}.Froze()
++	i64 := Config{UseInt64: true}.Froze()
++
++	t.Run("DisallowUnknownFields", func(t *testing.T) {
++		var h inlHolder
++		require.NoError(t, strict.UnmarshalFromString(`{"In":{"A":1},"x":2,"y":{"z":3}}`, &h))
++		require.Equal(t, map[string]interface{}{"x": float64(2), "y": map[string]interface{}{"z": float64(3)}}, h.Extra)
++
++		/* the other structs are still strict */
++		h = inlHolder{}
++		require.Error(t, strict.UnmarshalFromString(`{"In":{"B":1},"x":2}`, &h))
++		h = inlHolder{}
++		require.Error(t, strict.UnmarshalFromString(`{"x":{"B":1},"In":{"B":1}}`, &h))
++		var hr inlHolderRaw
++		require.NoError(t, strict.UnmarshalFromString(`{"In":{"A":1},"x":2}`, &hr))
++		require.Equal(t, `{"x":2}`, string(hr.Extra))
++		require.Error(t, strict.UnmarshalFromString(`{"In":{"B":1},"x":2}`, &hr))
++
++		/* elements which are strict structs */
++		var m inlTypedMap
++		require.NoError(t, strict.UnmarshalFromString(`{"x":{"A":1}}`, &m))
++		require.Error(t, strict.UnmarshalFromString(`{"x":{"C":1}}`, &m))
++
++		/* inside other types */
++		var s []inlHolder
++		require.NoError(t, strict.UnmarshalFromString(`[{"x":1},{"In":{"A":1}}]`, &s))
++		require.Error(t, strict.UnmarshalFromString(`[{"x":1},{"In":{"C":1}}]`, &s))
++	})
++
++	t.Run("UseNumber", func(t *testing.T) {
++		var h inlHolder
++		require.NoError(t, num.UnmarshalFromString(`{"x":2,"y":[1.5]}`, &h))
++		require.Equal(t, map[string]interface{}{"x": json.Number("2"), "y": []interface{}{json.Number("1.5")}}, h.Extra)
++	})
++
++	t.Run("UseInt64", func(t *testing.T) {
++		var h inlHolder
++		require.NoError(t, i64.UnmarshalFromString(`{"x":2}`, &h))
++		require.Equal(t, map[string]interface{}{"x": int64(2)}, h.Extra)
++	})
++
++	t.Run("CaseSensitive", func(t *testing.T) {
++		var f inlFields
++		require.NoError(t, cs.UnmarshalFromString(`{"value":1,"Value":2,"VALUE":3}`, &f))
++		require.Equal(t, 2, f.Value)
++		require.Equal(t, map[string]int{"value": 1, "VALUE": 3}, f.Extra)
++
++		f = inlFields{}
++		require.NoError(t, ConfigStd.UnmarshalFromString(`{"value":1,"Value":2,"VALUE":3}`, &f))
++		require.Equal(t, 3, f.Value)
++		require.Nil(t, f.Extra)
++	})
++
++	t.Run("CopyString", func(t *testing.T) {
++		src := []byte(`{"key":"value","k2":{"a":"b"}}`)
++		var h inlHolder
++		require.NoError(t, cp.Unmarshal(src, &h))
++		for i := range src {
++			src[i] = 'X'
++		}
++		require.Equal(t, map[string]interface{}{"key": "value", "k2": map[string]interface{}{"a": "b"}}, h.Extra)
++
++		/* the raw message never refers to the input */
++		src = []byte(`{"key":"value"}`)
++		var r inlRaw
++		require.NoError(t, ConfigDefault.Unmarshal(src, &r))
++		for i := range src {
++			src[i] = 'X'
++		}
++		require.Equal(t, `{"key":"value"}`, string(r.Extra))
++
++		/* nor do the keys of the map */
++		src = []byte(`{"key":1}`)
++		var f inlFields
++		require.NoError(t, ConfigDefault.Unmarshal(src, &f))
++		for i := range src {
++			src[i] = 'X'
++		}
++		require.Equal(t, map[string]int{"key": 1}, f.Extra)
++	})
++
++	t.Run("ValidateString", func(t *testing.T) {
++		var f inlStr
++		require.NoError(t, vs.UnmarshalFromString("{\"a\":\"\xff\",\"b\xff\":\"c\"}", &f))
++		require.Equal(t, map[string]string{"a": "�", "b�": "c"}, f.Extra)
++	})
++}
++
++func TestInlineEncodeOptions(t *testing.T) {
++	v := inlMap{ID: 1, Extra: map[string]json.RawMessage{"b": raw(`"<&>"`), "a": raw(`"é"`), "c": nil}}
++	r := inlRaw{ID: 1, Extra: raw(` {"b":"<&>","a":  1}`)}
++	a := inlAny{ID: 1, Extra: map[string]interface{}{"z": []int(nil), "<": map[string]int(nil), "a": "<\xff>"}}
++
++	for _, c := range []struct {
++		name string
++		cfg  API
++		val  interface{}
++		want string
++	}{
++		{"std-map", ConfigStd, v, `{"id":1,"a":"é","b":"\u003c\u0026\u003e","c":null}`},
++		{"std-raw", ConfigStd, r, `{"id":1,"b":"\u003c\u0026\u003e","a":1}`},
++		{"no-html-map", Config{SortMapKeys: true}.Froze(), v, `{"id":1,"a":"é","b":"<&>","c":null}`},
++		{"no-html-raw", Config{}.Froze(), r, `{"id":1,"b":"<&>","a":1}`},
++		{"default-raw", ConfigDefault, r, `{"id":1,"b":"<&>","a":1}`},
++		{"fastest-raw", ConfigFastest, r, `{"id":1,"b":"<&>","a":1}`},
++		{"no-null", Config{SortMapKeys: true, NoNullSliceOrMap: true}.Froze(), a, "{\"ID\":1,\"<\":{},\"a\":\"<\xff>\",\"z\":[]}"},
++		{"null", Config{SortMapKeys: true}.Froze(), a, "{\"ID\":1,\"<\":null,\"a\":\"<\xff>\",\"z\":null}"},
++		{"validate", Config{SortMapKeys: true, ValidateString: true}.Froze(), inlStr{Extra: map[string]string{"\xff": "\xfe"}}, `{"ID":0,"\ufffd":"\ufffd"}`},
++	} {
++		c := c
++		t.Run(c.name, func(t *testing.T) {
++			out, err := c.cfg.MarshalToString(c.val)
++			require.NoError(t, err)
++			require.Equal(t, c.want, out)
++		})
++	}
++
++	t.Run("unsorted", func(t *testing.T) {
++		m := inlFields{Value: 1, Extra: map[string]int{}}
++		for _, k := range []string{"a", "b", "c", "d", "e", "f", "g", "h"} {
++			m.Extra[k] = 1
++		}
++		out, err := ConfigDefault.Marshal(m)
++		require.NoError(t, err)
++		var back map[string]int
++		require.NoError(t, json.Unmarshal(out, &back))
++		require.Equal(t, 9, len(back))
++		require.True(t, strings.HasPrefix(string(out), `{"Value":1,`))
++	})
++
++	t.Run("indent", func(t *testing.T) {
++		out, err := ConfigStd.MarshalIndent(v, "", " ")
++		require.NoError(t, err)
++		require.Equal(t, "{\n \"id\": 1,\n \"a\": \"é\",\n \"b\": \"\\u003c\\u0026\\u003e\",\n \"c\": null\n}", string(out))
++	})
++
++	t.Run("stream", func(t *testing.T) {
++		var buf bytes.Buffer
++		enc := ConfigStd.NewEncoder(&buf)
++		require.NoError(t, enc.Encode(v))
++		enc.SetEscapeHTML(false)
++		require.NoError(t, enc.Encode(r))
++		require.Equal(t, `{"id":1,"a":"é","b":"\u003c\u0026\u003e","c":null}`+"\n"+`{"id":1,"b":"<&>","a":1}`+"\n", buf.String())
++	})
++
++	t.Run("error", func(t *testing.T) {
++		for _, cfg := range []API{ConfigStd, ConfigDefault, ConfigFastest} {
++			_, err := cfg.Marshal(inlRaw{Extra: raw(`[1]`)})
++			require.Error(t, err)
++			_, err = cfg.Marshal(inlRaw{Extra: raw(`{"a":`)})
++			require.Error(t, err)
++			var buf bytes.Buffer
++			require.Error(t, cfg.NewEncoder(&buf).Encode(inlRaw{Extra: raw(`1`)}))
++		}
++	})
++}
++
++func TestInlineStreamDecoder(t *testing.T) {
++	in := `{"id":1,"x":1} {"id":2,"y":[1,2]}
++	{"id":3}`
++	dec := ConfigStd.NewDecoder(strings.NewReader(in))
++	var got []inlMap
++	for dec.More() {
++		var v inlMap
++		require.NoError(t, dec.Decode(&v))
++		got = append(got, v)
++	}
++	require.Equal(t, []inlMap{
++		{1, map[string]json.RawMessage{"x": raw("1")}},
++		{2, map[string]json.RawMessage{"y": raw("[1,2]")}},
++		{3, nil},
++	}, got)
++
++	strict := Config{DisallowUnknownFields: true}.Froze().NewDecoder(strings.NewReader(`{"In":{"A":1},"q":1}`))
++	var h inlHolder
++	require.NoError(t, strict.Decode(&h))
++	require.Equal(t, map[string]interface{}{"q": float64(1)}, h.Extra)
++}
++
++func TestInlinePretouch(t *testing.T) {
++	for _, v := range []interface{}{inlMap{}, &inlRaw{}, []inlMap{}, map[string]inlRec{}, inlNested{}, inlDeep{}, struct{ A *inlMap }{}} {
++		require.NoError(t, Pretouch(reflect.TypeOf(v)))
++	}
++	var m inlMap
++	require.NoError(t, ConfigStd.UnmarshalFromString(`{"id":1,"z":null}`, &m))
++	require.Equal(t, inlMap{1, map[string]json.RawMessage{"z": raw("null")}}, m)
++	out, err := ConfigStd.MarshalToString(m)
++	require.NoError(t, err)
++	require.Equal(t, `{"id":1,"z":null}`, out)
++}
++
++func TestInlineGeneric(t *testing.T) {
++	/* a struct nested in other containers and in interfaces, with different depths */
++	type deep struct {
++		L1 struct {
++			L2 struct {
++				L3 inlMap
++				P  *inlRaw
++			}
++			S []map[string]*inlMap
++		}
++	}
++	var d deep
++	in := `{"L1":{"L2":{"L3":{"id":1,"x":1},"P":{"id":2,"y":{"z":[]}}},"S":[{"k":{"id":3,"w":0}},{"k":null}]}}`
++	require.NoError(t, ConfigStd.UnmarshalFromString(in, &d))
++	require.Equal(t, 1, d.L1.L2.L3.ID)
++	require.Equal(t, `{"y":{"z":[]}}`, string(d.L1.L2.P.Extra))
++	require.Equal(t, "0", string(d.L1.S[0]["k"].Extra["w"]))
++	require.Nil(t, d.L1.S[1]["k"])
++	out, err := ConfigStd.MarshalToString(d)
++	require.NoError(t, err)
++	require.Equal(t, `{"L1":{"L2":{"L3":{"id":1,"x":1},"P":{"id":2,"y":{"z":[]}}},"S":[{"k":{"id":3,"w":0}},{"k":null}]}}`, out)
++
++	var anyv interface{}
++	anyv = &inlRaw{}
++	require.NoError(t, ConfigStd.UnmarshalFromString(`{"q":1}`, anyv))
++	out, err = ConfigStd.MarshalToString(anyv)
++	require.NoError(t, err)
++	require.Equal(t, `{"id":0,"q":1}`, out)
++}
+diff --git a/inline_types_test.go b/inline_types_test.go
+new file mode 100644
+index 0000000..08a905a
+--- /dev/null
++++ b/inline_types_test.go
+@@ -0,0 +1,176 @@
++/*
++ * Copyright 2026 ByteDance Inc.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package sonic
++
++import "encoding/json"
++
++// Types used by inline_test.go, covering the `json:",inline"` fallback field.
++
++type inlMap struct {
++	ID    int                        `json:"id"`
++	Extra map[string]json.RawMessage `json:",inline"`
++}
++
++type inlRaw struct {
++	ID    int             `json:"id"`
++	Extra json.RawMessage `json:",inline"`
++}
++
++type inlFirst struct {
++	Extra map[string]interface{} `json:",inline"`
++	ID    int
++}
++
++type InlEmb struct {
++	X     int
++	Extra map[string]int `json:",inline"`
++}
++
++type inlPtrEmb struct {
++	A int
++	*InlEmb
++}
++
++type inlOuter struct {
++	InlEmb
++	Y map[string]interface{} `json:",inline"`
++}
++
++type InlSib1 struct {
++	P map[string]int `json:",inline"`
++}
++
++type InlSib2 struct {
++	Q map[string]string `json:",inline"`
++}
++
++type inlSiblings struct {
++	InlSib1
++	InlSib2
++}
++
++type inlOpts struct {
++	ID    int
++	Extra map[string]int `json:",inline,omitempty"`
++}
++
++type inlPtrMap struct {
++	ID    int
++	Extra *map[string]int `json:",inline"`
++}
++
++type inlPtrRaw struct {
++	ID    int
++	Extra *json.RawMessage `json:",inline"`
++}
++
++type inlTwo struct {
++	ID int
++	E1 map[string]int `json:",inline"`
++	E2 map[string]int `json:",inline"`
++}
++
++type inlBadType struct {
++	ID    int
++	Extra []int `json:",inline"`
++}
++
++type inlStruct struct {
++	ID  int
++	Sub struct{ Z int } `json:",inline"`
++}
++
++type inlNamed struct {
++	ID    int
++	Extra map[string]int `json:"extra,inline"`
++}
++
++type inlHidden struct {
++	ID    int
++	extra map[string]int `json:",inline"`
++}
++
++type inlKey string
++
++type inlNamedKey struct {
++	ID    int
++	Extra map[inlKey]int `json:",inline"`
++}
++
++type inlRec struct {
++	ID    int            `json:"id"`
++	Extra map[string]int `json:",inline"`
++	Sub   *inlRec        `json:"sub"`
++}
++
++type inlUnknown struct {
++	ID    int                        `json:"id"`
++	Extra map[string]json.RawMessage `json:",unknown"`
++}
++
++type inlDeep struct {
++	InlDeepA
++	Extra map[string]int `json:",inline"`
++}
++
++type InlDeepA struct {
++	*InlDeepB
++}
++
++type InlDeepB struct {
++	N     int
++	Extra map[string]string `json:",inline"`
++}
++
++type inlTypedMap struct {
++	ID    int
++	Extra map[string]struct{ A, B int } `json:",inline"`
++}
++
++type inlAny struct {
++	ID    int
++	Extra map[string]interface{} `json:",inline"`
++}
++
++type inlCI struct {
++	Name  string
++	Extra map[string]int `json:",inline"`
++}
++
++type inlStr struct {
++	ID    int
++	Extra map[string]string `json:",inline"`
++}
++
++type inlSelf struct {
++	N     int
++	Extra map[string]inlSelf `json:",inline"`
++}
++
++type inlOnly struct {
++	Extra map[string]int `json:",inline"`
++}
++
++type inlOnlyRaw struct {
++	Extra json.RawMessage `json:",inline"`
++}
++
++type inlWide struct {
++	A, B, C, D, E, F, G, H, I, J int
++	K                            string
++	Extra                        map[string]interface{} `json:",inline"`
++}
+diff --git a/internal/caching/fcache.go b/internal/caching/fcache.go
+index a0ce05e..9d6d8d5 100644
+--- a/internal/caching/fcache.go
++++ b/internal/caching/fcache.go
+@@ -27,6 +27,11 @@ type FieldMap struct {
+ 	N uint64
+ 	b unsafe.Pointer
+ 	m map[string]int
++
++	// AllowUnknown tells that the unknown fields are not errors, even if the
++	// decoder is configured to disallow them, since they are handled elsewhere
++	// (the `inline` fallback field).
++	AllowUnknown bool
+ }
+ 
+ type FieldEntry struct {
+diff --git a/internal/decoder/inline/inline.go b/internal/decoder/inline/inline.go
+new file mode 100644
+index 0000000..3087859
+--- /dev/null
++++ b/internal/decoder/inline/inline.go
+@@ -0,0 +1,115 @@
++/**
++ * Copyright 2026 ByteDance Inc.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     https://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// Package inline implements the storing part of decoding the `json:",inline"`
++// fallback field of a struct, which is shared by all the decoders. It follows
++// encoding/json/v2.
++package inline
++
++import (
++	"errors"
++	"reflect"
++	"unsafe"
++
++	"github.com/bytedance/sonic/internal/resolver"
++)
++
++var errNotObject = errors.New("inlined raw value must be a JSON object")
++
++// Locate returns the address of the map or of the json.RawMessage of the
++// fallback field of the struct at vp, allocating any nil pointer on the way.
++func Locate(vp unsafe.Pointer, fb *resolver.InlineMeta) unsafe.Pointer {
++	p := vp
++	for _, o := range fb.Path {
++		p = unsafe.Add(p, o.Size)
++		if o.Kind == resolver.F_deref {
++			p = deref(p, o.Type)
++		}
++	}
++	if fb.Ptr {
++		p = deref(p, fb.Value)
++	}
++	return p
++}
++
++// deref loads the pointer at p, allocating a new value of type vt if it is nil.
++func deref(p unsafe.Pointer, vt reflect.Type) unsafe.Pointer {
++	pp := (*unsafe.Pointer)(p)
++	if *pp == nil {
++		*pp = reflect.New(vt).UnsafePointer()
++	}
++	return *pp
++}
++
++// SetEntry decodes the value of the member name into the map at field, using
++// decode to fill the element. The existing element is kept so the values merge.
++func SetEntry(field unsafe.Pointer, mt reflect.Type, name string, decode func(elem unsafe.Pointer) error) error {
++	m := reflect.NewAt(mt, field).Elem()
++	if m.IsNil() {
++		m.Set(reflect.MakeMap(mt))
++	}
++
++	/* the key, which may be a named string type */
++	key := reflect.ValueOf(name)
++	if mt.Key() != key.Type() {
++		key = key.Convert(mt.Key())
++	}
++
++	/* decode into a copy of the element, and store it back, even if failed */
++	elem := reflect.New(mt.Elem())
++	if old := m.MapIndex(key); old.IsValid() {
++		elem.Elem().Set(old)
++	}
++	err := decode(elem.UnsafePointer())
++	m.SetMapIndex(key, elem.Elem())
++	return err
++}
++
++// AppendRaw appends the member to the json.RawMessage at field, which is
++// then a JSON object, name is the member name as it is written in the input.
++func AppendRaw(field unsafe.Pointer, name string, value string) error {
++	b := *(*[]byte)(field)
++	if len(b) == 0 {
++		b = append(b, '{')
++	} else {
++		b = trimSpace(b)
++		if len(b) == 0 || b[len(b)-1] != '}' {
++			return errNotObject
++		}
++		b = trimSpace(b[:len(b)-1])
++		if n := len(b); n == 0 || (b[n-1] != ',' && b[n-1] != '{') {
++			b = append(b, ',')
++		}
++	}
++	b = append(b, name...)
++	b = append(b, ':')
++	b = append(b, value...)
++	b = append(b, '}')
++	*(*[]byte)(field) = b
++	return nil
++}
++
++func trimSpace(b []byte) []byte {
++	for len(b) > 0 {
++		switch b[len(b)-1] {
++		case ' ', '\t', '\r', '\n':
++			b = b[:len(b)-1]
++		default:
++			return b
++		}
++	}
++	return b
++}
+diff --git a/internal/decoder/jitdec/assembler_regabi_amd64.go b/internal/decoder/jitdec/assembler_regabi_amd64.go
+index ca2a538..333728a 100644
+--- a/internal/decoder/jitdec/assembler_regabi_amd64.go
++++ b/internal/decoder/jitdec/assembler_regabi_amd64.go
+@@ -1857,8 +1857,10 @@ func (self *_Assembler) _asm_OP_struct_field(p *_Instr) {
+ 	// HACK: because `_VAR_sr` maybe used in `F_vstring`, so we should clear here again for `_OP_switch`.
+ 	self.Emit("MOVQ", jit.Imm(-1), _AX)                    // MOVQ    $-1, AX
+ 	self.Emit("MOVQ", _AX, _VAR_sr)                        // MOVQ    AX, sr
+-	self.Emit("BTQ", jit.Imm(_F_disable_unknown), _ARG_fv) // BTQ     ${_F_disable_unknown}, fv
+-	self.Sjmp("JC", _LB_field_error)                       // JC      _field_error
++	if !p.vf().AllowUnknown {
++		self.Emit("BTQ", jit.Imm(_F_disable_unknown), _ARG_fv) // BTQ     ${_F_disable_unknown}, fv
++		self.Sjmp("JC", _LB_field_error)                       // JC      _field_error
++	}
+ 	self.Link("_end_{n}")                                  // _end_{n}:
+ }
+ 
+diff --git a/internal/decoder/jitdec/compiler.go b/internal/decoder/jitdec/compiler.go
+index 684064c..483b685 100644
+--- a/internal/decoder/jitdec/compiler.go
++++ b/internal/decoder/jitdec/compiler.go
+@@ -572,6 +572,9 @@ type _Compiler struct {
+ 	opts option.CompileOptions
+ 	tab  map[reflect.Type]bool
+ 	rec  map[reflect.Type]bool
++
++	// root is the struct type which is being compiled as the top level one
++	root reflect.Type
+ }
+ 
+ func newCompiler() *_Compiler {
+@@ -599,6 +602,9 @@ func (self *_Compiler) rescue(ep *error) {
+ 
+ func (self *_Compiler) compile(vt reflect.Type) (ret _Program, err error) {
+ 	defer self.rescue(&err)
++	if vt.Kind() == reflect.Struct {
++		self.root = vt
++	}
+ 	self.compileOne(&ret, 0, vt)
+ 	return
+ }
+@@ -1010,6 +1016,15 @@ func (self *_Compiler) compileStringBody(vt reflect.Type, p *_Program) {
+ }
+ 
+ func (self *_Compiler) compileStruct(p *_Program, sp int, vt reflect.Type) {
++	/* a struct with the `inline` fallback field is decoded by its own decoder,
++	 * see wrapInline(), so it can never be inlined into another program */
++	if vt != self.root && resolver.ResolveInline(vt) != nil {
++		p.rtt(_OP_recurse, vt)
++		if self.opts.RecursiveDepth > 0 {
++			self.rec[vt] = true
++		}
++		return
++	}
+ 	if sp >= self.opts.MaxInlineDepth || p.pc() >= _MAX_ILBUF || (sp > 0 && vt.NumField() >= _MAX_FIELDS) {
+ 		p.rtt(_OP_recurse, vt)
+ 		if self.opts.RecursiveDepth > 0 {
+@@ -1023,6 +1038,7 @@ func (self *_Compiler) compileStruct(p *_Program, sp int, vt reflect.Type) {
+ func (self *_Compiler) compileStructBody(p *_Program, sp int, vt reflect.Type) {
+ 	fv := resolver.ResolveStruct(vt)
+ 	fm, sw := caching.CreateFieldMap(len(fv)), make([]int, len(fv))
++	fm.AllowUnknown = resolver.ResolveInline(vt) != nil
+ 
+ 	/* start of object */
+ 	p.tag(sp)
+diff --git a/internal/decoder/jitdec/decoder.go b/internal/decoder/jitdec/decoder.go
+index 83a0fa8..f4226be 100644
+--- a/internal/decoder/jitdec/decoder.go
++++ b/internal/decoder/jitdec/decoder.go
+@@ -133,7 +133,7 @@ func pretouchType(_vt reflect.Type, opts option.CompileOptions) (map[reflect.Typ
+ 		} else {
+ 			as := newAssembler(pp)
+ 			as.name = _vt.String()
+-			return as.Load(), nil
++			return wrapInline(vt, as.Load()), nil
+ 		}
+ 	}
+ 
+@@ -206,7 +206,7 @@ func pretouchRec(vtm map[reflect.Type]bool, opts option.CompileOptions) error {
+ 
+ 	loaded := decoderJitLoader.LoadMany(items)
+ 	for i, p := range entries {
+-		dec := ptodec(loaded[i])
++		dec := wrapInline(p.vt, ptodec(loaded[i]))
+ 		_, err := programCache.Compute(p.vt, func(*rt.GoType, ...interface{}) (interface{}, error) {
+ 			return dec, nil
+ 		})
+diff --git a/internal/decoder/jitdec/inline.go b/internal/decoder/jitdec/inline.go
+new file mode 100644
+index 0000000..3aa2be3
+--- /dev/null
++++ b/internal/decoder/jitdec/inline.go
+@@ -0,0 +1,173 @@
++/**
++ * Copyright 2026 ByteDance Inc.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     https://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package jitdec
++
++import (
++	"strings"
++	"unsafe"
++
++	"github.com/bytedance/sonic/internal/decoder/inline"
++	"github.com/bytedance/sonic/internal/native"
++	"github.com/bytedance/sonic/internal/native/types"
++	caching "github.com/bytedance/sonic/internal/optcaching"
++	"github.com/bytedance/sonic/internal/resolver"
++	"github.com/bytedance/sonic/internal/rt"
++	"github.com/bytedance/sonic/unquote"
++)
++
++// wrapInline returns the decoder of vt, if it is a struct with a `json:",inline"`
++// fallback field, which is the JIT decoder dec of the other fields followed by a
++// pass over the members of the object, to collect those matching no field.
++//
++// The JIT decoder is compiled to ignore (without any error) the unknown members.
++func wrapInline(vt *rt.GoType, dec _Decoder) _Decoder {
++	st := vt.Pack()
++	fb := resolver.ResolveInline(st)
++	if fb == nil {
++		return dec
++	}
++
++	fields := caching.NewFieldCache(resolver.ResolveStruct(st))
++	return func(s string, i int, vp unsafe.Pointer, sb *_Stack, fv uint64, _ string, _ unsafe.Pointer) (int, error) {
++		rt.MoreStack(_FP_size + _VD_size + native.MaxFrameSize)
++		ret, err := dec(s, i, vp, sb, fv, "", nil)
++		if err != nil {
++			if _, ok := err.(*MismatchTypeError); !ok {
++				return ret, err
++			}
++		}
++
++		/* only an object has members */
++		p := skipSpace(s, i)
++		if p >= len(s) || s[p] != '{' {
++			return ret, err
++		}
++
++		/* the object is valid, otherwise the decoder above had failed */
++		if e := decodeInline(s, p+1, vp, sb, fv, fb, fields); e != nil {
++			if err == nil {
++				err = e
++			}
++			if _, ok := e.(*MismatchTypeError); !ok {
++				return ret, e
++			}
++		}
++		return ret, err
++	}
++}
++
++func skipSpace(s string, p int) int {
++	for p < len(s) && (s[p] == ' ' || s[p] == '\t' || s[p] == '\r' || s[p] == '\n') {
++		p++
++	}
++	return p
++}
++
++// skipString skips the string at s[p:], returns the index after it.
++func skipString(s string, p int) (int, bool) {
++	if p >= len(s) || s[p] != '"' {
++		return p, false
++	}
++	for p++; p < len(s); p++ {
++		switch s[p] {
++		case '\\':
++			p++
++		case '"':
++			return p + 1, true
++		}
++	}
++	return p, false
++}
++
++func decodeInline(s string, p int, vp unsafe.Pointer, sb *_Stack, fv uint64, fb *resolver.InlineMeta, fields *caching.FieldCache) (err error) {
++	cs := fv&(1<<_F_case_sensitive) != 0
++	for {
++		/* the end of the object */
++		if p = skipSpace(s, p); p >= len(s) {
++			return error_wrap(s, p, types.ERR_EOF)
++		} else if s[p] == '}' {
++			return err
++		}
++
++		/* the name of the member */
++		q, ok := skipString(s, p)
++		if !ok {
++			return error_wrap(s, p, types.ERR_INVALID_CHAR)
++		}
++		raw := s[p:q]
++		if p = skipSpace(s, q); p >= len(s) || s[p] != ':' {
++			return error_wrap(s, p, types.ERR_INVALID_CHAR)
++		}
++		p = skipSpace(s, p+1)
++
++		/* the unquoted name */
++		name := raw[1 : len(raw)-1]
++		if strings.IndexByte(name, '\\') >= 0 || fv&(1<<_F_validate_string) != 0 {
++			var code types.ParsingError
++			if name, code = unquote.String(name); code != 0 {
++				return error_wrap(s, p, code)
++			}
++		}
++
++		/* the value of the member */
++		if fields.Get(name, cs) >= 0 {
++			if y := native.SkipOneFast(&s, &p); y < 0 {
++				return error_wrap(s, p, types.ParsingError(-y))
++			}
++		} else if e := decodeInlineMember(s, &p, vp, sb, fv, fb, raw, name); e != nil {
++			if _, ok := e.(*MismatchTypeError); !ok {
++				return e
++			}
++			if err == nil {
++				err = e
++			}
++		}
++
++		/* the next member */
++		if p = skipSpace(s, p); p >= len(s) {
++			return error_wrap(s, p, types.ERR_EOF)
++		} else if s[p] == ',' {
++			p++
++		} else if s[p] != '}' {
++			return error_wrap(s, p, types.ERR_INVALID_CHAR)
++		}
++	}
++}
++
++func decodeInlineMember(s string, p *int, vp unsafe.Pointer, sb *_Stack, fv uint64, fb *resolver.InlineMeta, raw string, name string) (err error) {
++	field := inline.Locate(vp, fb)
++
++	/* the raw value, kept as it is */
++	if fb.Raw {
++		start := *p
++		if y := native.SkipOneFast(&s, p); y < 0 {
++			return error_wrap(s, *p, types.ParsingError(-y))
++		}
++		if e := inline.AppendRaw(field, raw, s[start:*p]); e != nil {
++			return e
++		}
++		return nil
++	}
++
++	/* decode the value into the map */
++	vt := rt.UnpackType(fb.Value.Elem())
++	return inline.SetEntry(field, fb.Value, strings.Clone(name), func(elem unsafe.Pointer) error {
++		end, e := decodeTypedPointer(s, *p, vt, elem, sb, fv)
++		*p = end
++		return e
++	})
++}
+diff --git a/internal/decoder/jitdec/pools.go b/internal/decoder/jitdec/pools.go
+index 7d9d23b..ab4aee0 100644
+--- a/internal/decoder/jitdec/pools.go
++++ b/internal/decoder/jitdec/pools.go
+@@ -130,7 +130,7 @@ func makeDecoder(vt *rt.GoType, _ ...interface{}) (interface{}, error) {
+ 	if pp, err := newCompiler().compile(vt.Pack()); err != nil {
+ 		return nil, err
+ 	} else {
+-		return newAssembler(pp).Load(), nil
++		return wrapInline(vt, newAssembler(pp).Load()), nil
+ 	}
+ }
+ 
+diff --git a/internal/decoder/optdec/compile_struct.go b/internal/decoder/optdec/compile_struct.go
+index 543493d..72dbeec 100644
+--- a/internal/decoder/optdec/compile_struct.go
++++ b/internal/decoder/optdec/compile_struct.go
+@@ -168,10 +168,19 @@ func (c *compiler) compileStructBody(vt reflect.Type) decFunc {
+ 			fieldDec:  dec,
+ 		})
+ 	}
+-	return &structDecoder{
++	dec := &structDecoder{
+ 		fieldMap:   caching.NewFieldCache(fv),
+ 		fields:     entries,
+ 		structName: vt.Name(),
+ 		typ:        vt,
+ 	}
++
++	/* the members matching no field go to the `inline` field */
++	if fb := resolver.ResolveInline(vt); fb != nil {
++		dec.fallback = &inlineFallback{meta: fb}
++		if !fb.Raw {
++			dec.fallback.elem = c.compile(fb.Value.Elem())
++		}
++	}
++	return dec
+ }
+diff --git a/internal/decoder/optdec/structs.go b/internal/decoder/optdec/structs.go
+index 4397abe..8a21b50 100644
+--- a/internal/decoder/optdec/structs.go
++++ b/internal/decoder/optdec/structs.go
+@@ -2,9 +2,11 @@ package optdec
+ 
+ import (
+ 	"reflect"
++	"strings"
+ 	"unsafe"
+ 
+ 	"github.com/bytedance/sonic/internal/decoder/consts"
++	"github.com/bytedance/sonic/internal/decoder/inline"
+ 	caching "github.com/bytedance/sonic/internal/optcaching"
+ 	"github.com/bytedance/sonic/internal/resolver"
+ )
+@@ -19,6 +21,23 @@ type structDecoder struct {
+ 	fields     []fieldEntry
+ 	structName string
+ 	typ        reflect.Type
++	fallback   *inlineFallback
++}
++
++// inlineFallback decodes the members matching no field into the `inline` field.
++type inlineFallback struct {
++	meta *resolver.InlineMeta
++	elem decFunc // the decoder of the map elements
++}
++
++func (f *inlineFallback) decode(vp unsafe.Pointer, key Node, name string, val Node, ctx *context) error {
++	field := inline.Locate(vp, f.meta)
++	if f.meta.Raw {
++		return inline.AppendRaw(field, key.AsRaw(ctx), val.AsRaw(ctx))
++	}
++	return inline.SetEntry(field, f.meta.Value, strings.Clone(name), func(elem unsafe.Pointer) error {
++		return f.elem.FromDom(elem, val, ctx)
++	})
+ }
+ 
+ func (d *structDecoder) FromDom(vp unsafe.Pointer, node Node, ctx *context) error {
+@@ -34,13 +53,20 @@ func (d *structDecoder) FromDom(vp unsafe.Pointer, node Node, ctx *context) erro
+ 
+ 	next := obj.Children()
+ 	for i := 0; i < obj.Len(); i++ {
+-		key, _ := NewNode(next).AsStrRef(ctx)
++		keyNode := NewNode(next)
++		key, _ := keyNode.AsStrRef(ctx)
+ 		val := NewNode(PtrOffset(next, 1))
+ 		next = val.Next()
+ 
+ 		// find field idx
+ 		idx := d.fieldMap.Get(key, ctx.Options()&uint64(consts.OptionCaseSensitive) != 0)
+ 		if idx == -1 {
++			if d.fallback != nil {
++				if err := d.fallback.decode(vp, keyNode, key, val, ctx); gerr == nil && err != nil {
++					gerr = err
++				}
++				continue
++			}
+ 			if Options(ctx.Options())&OptionDisableUnknown != 0 {
+ 				return error_field(key)
+ 			}
+diff --git a/internal/encoder/compiler.go b/internal/encoder/compiler.go
+index bfb71bb..abd9f19 100644
+--- a/internal/encoder/compiler.go
++++ b/internal/encoder/compiler.go
+@@ -514,11 +514,85 @@ func (self *Compiler) compileStructBody(p *ir.Program, sp int, vt reflect.Type)
+ 		p.Add(ir.OP_load)
+ 	}
+ 
++	/* the `inline` fallback field comes after all the others */
++	if fb := resolver.ResolveInline(vt); fb != nil {
++		self.compileInlineFallback(p, sp+1, fb)
++	}
++
+ 	/* end of object */
+ 	p.Add(ir.OP_drop)
+ 	p.Int(ir.OP_byte, '}')
+ }
+ 
++// compileInlineFallback writes the members of the `inline` field (a map or a
++// json.RawMessage) into the enclosing object, see resolver.InlineMeta.
++func (self *Compiler) compileInlineFallback(p *ir.Program, sp int, fb *resolver.InlineMeta) {
++	var s []int
++
++	/* index to the field, skip it if any pointer on the path is nil */
++	for _, o := range fb.Path {
++		if p.Int(ir.OP_index, int(o.Size)); o.Kind == resolver.F_deref {
++			s = append(s, p.PC())
++			p.Add(ir.OP_is_nil)
++			p.Add(ir.OP_deref)
++		}
++	}
++	if fb.Ptr {
++		s = append(s, p.PC())
++		p.Add(ir.OP_is_nil)
++		p.Add(ir.OP_deref)
++	}
++
++	if fb.Raw {
++		p.Add(ir.OP_inline_raw)
++	} else {
++		/* nil or empty map */
++		s = append(s, p.PC())
++		p.Add(ir.OP_is_zero_map)
++
++		/* the first member, comma is only needed if it is not the first one in the object */
++		vt := fb.Value
++		p.Tag(sp + 1)
++		p.Add(ir.OP_save)
++		p.Rtt(ir.OP_map_iter, vt)
++		p.Add(ir.OP_save)
++		i := p.PC()
++		p.Add(ir.OP_map_check_key)
++		c := p.PC()
++		p.Add(ir.OP_cond_testc)
++		p.Int(ir.OP_byte, ',')
++		p.Pin(c)
++		u := p.PC()
++		p.Add(ir.OP_map_write_key)
++		self.compileMapBodyKey(p, vt.Key())
++		p.Pin(u)
++		p.Int(ir.OP_byte, ':')
++		p.Add(ir.OP_map_value_next)
++		self.compileOne(p, sp+2, vt.Elem(), false)
++
++		/* the remaining members */
++		j := p.PC()
++		p.Add(ir.OP_map_check_key)
++		p.Int(ir.OP_byte, ',')
++		v := p.PC()
++		p.Add(ir.OP_map_write_key)
++		self.compileMapBodyKey(p, vt.Key())
++		p.Pin(v)
++		p.Int(ir.OP_byte, ':')
++		p.Add(ir.OP_map_value_next)
++		self.compileOne(p, sp+2, vt.Elem(), false)
++		p.Int(ir.OP_goto, j)
++		p.Pin(i)
++		p.Pin(j)
++		p.Add(ir.OP_map_stop)
++		p.Add(ir.OP_drop_2)
++	}
++
++	/* patch the skipping jumps and reload the struct pointer */
++	p.Rel(s)
++	p.Add(ir.OP_load)
++}
++
+ func (self *Compiler) compileStructFieldStr(p *ir.Program, sp int, vt reflect.Type) {
+ 	// NOTICE: according to encoding/json, Marshaler type has higher priority than string option
+ 	// see issue:
+diff --git a/internal/encoder/ir/op.go b/internal/encoder/ir/op.go
+index 0e4448c..edfecdb 100644
+--- a/internal/encoder/ir/op.go
++++ b/internal/encoder/ir/op.go
+@@ -83,6 +83,7 @@ const (
+ 	OP_cond_testc
+ 	OP_unsupported
+ 	OP_is_zero
++	OP_inline_raw
+ )
+ 
+ const (
+@@ -145,6 +146,7 @@ var OpNames = [256]string{
+ 	OP_cond_set:       "cond_set",
+ 	OP_cond_testc:     "cond_testc",
+ 	OP_unsupported:    "unsupported type",
++	OP_inline_raw:     "inline_raw",
+ }
+ 
+ func (self Op) String() string {
+diff --git a/internal/encoder/prim/primitives.go b/internal/encoder/prim/primitives.go
+index 74bbe2e..970f578 100644
+--- a/internal/encoder/prim/primitives.go
++++ b/internal/encoder/prim/primitives.go
+@@ -19,6 +19,7 @@ package prim
+ import (
+ 	"encoding"
+ 	"encoding/json"
++	"errors"
+ 	"reflect"
+ 	"unsafe"
+ 
+@@ -103,3 +104,73 @@ func IsZero(val unsafe.Pointer, fv *resolver.FieldMeta) bool {
+ 	b2 := fv.IsZero != nil && fv.IsZero(rv)
+ 	return b1 || b2
+ }
++
++var errInlineRawNotObject = errors.New("json: unsupported value: inlined raw value must be a JSON object")
++
++// EncodeInlineRaw writes the members of the `json:",inline"` json.RawMessage
++// pointed by p into the object being encoded, in the same way as encoding/json
++// does with GOEXPERIMENT=jsonv2: the value must be a JSON object, its members
++// are written as they are (but compacted) and in order, after the other fields.
++//
++// first is non-zero if no member has been written into the object yet.
++func EncodeInlineRaw(buf *[]byte, p unsafe.Pointer, opt uint64, first uint64) error {
++	raw := *(*[]byte)(p)
++	if len(raw) == 0 {
++		return nil
++	}
++
++	/* the value must be one valid JSON object */
++	ok, start := alg.Valid(raw)
++	if !ok {
++		if start < 0 || start >= len(raw) {
++			return vars.Error_marshaler(raw, 0)
++		}
++		return vars.Error_marshaler(raw, start)
++	}
++	if raw[start] != '{' {
++		return errInlineRawNotObject
++	}
++
++	/* skip the leading and the trailing blank characters, and the braces */
++	end := len(raw)
++	for end > start && isBlank(raw[end-1]) {
++		end--
++	}
++	body := raw[start+1 : end-1]
++
++	/* compact the members */
++	out := *buf
++	n := len(out)
++	if first == 0 {
++		out = append(out, ',')
++	}
++	str := false
++	for i := 0; i < len(body); i++ {
++		c := body[i]
++		if str {
++			out = append(out, c)
++			if c == '\\' && i+1 < len(body) {
++				i++
++				out = append(out, body[i])
++			} else if c == '"' {
++				str = false
++			}
++		} else if c == '"' {
++			str = true
++			out = append(out, c)
++		} else if !isBlank(c) {
++			out = append(out, c)
++		}
++	}
++
++	/* no members at all */
++	if len(out) == n+1 && first == 0 || len(out) == n {
++		out = out[:n]
++	}
++	*buf = out
++	return nil
++}
++
++func isBlank(c byte) bool {
++	return c == ' ' || c == '\t' || c == '\r' || c == '\n'
++}
+diff --git a/internal/encoder/vm/vm.go b/internal/encoder/vm/vm.go
+index 8cc6cc6..a3ab167 100644
+--- a/internal/encoder/vm/vm.go
++++ b/internal/encoder/vm/vm.go
+@@ -348,6 +348,10 @@ func Execute(b *[]byte, p unsafe.Pointer, s *vars.Stack, flags uint64, prog *ir.
+ 			if err := prim.EncodeJsonMarshaler(&buf, *(*json.Marshaler)(unsafe.Pointer(&it)), (flags)); err != nil {
+ 				return err
+ 			}
++		case ir.OP_inline_raw:
++			if err := prim.EncodeInlineRaw(&buf, p, flags, f&(1<<_S_cond)); err != nil {
++				return err
++			}
+ 		case ir.OP_unsupported:
+ 			return vars.Error_unsuppoted(ins.GoType())
+ 		default:
+diff --git a/internal/encoder/x86/assembler_regabi_amd64.go b/internal/encoder/x86/assembler_regabi_amd64.go
+index 9800911..5acf7e6 100644
+--- a/internal/encoder/x86/assembler_regabi_amd64.go
++++ b/internal/encoder/x86/assembler_regabi_amd64.go
+@@ -268,6 +268,7 @@ var _OpFuncTab = [256]func(*Assembler, *ir.Instr){
+ 	ir.OP_cond_set:       (*Assembler)._asm_OP_cond_set,
+ 	ir.OP_cond_testc:     (*Assembler)._asm_OP_cond_testc,
+ 	ir.OP_unsupported:    (*Assembler)._asm_OP_unsupported,
++	ir.OP_inline_raw:     (*Assembler)._asm_OP_inline_raw,
+ 	ir.OP_is_zero:        (*Assembler)._asm_OP_is_zero,
+ }
+ 
+@@ -1205,6 +1206,22 @@ func (self *Assembler) _asm_OP_cond_testc(p *ir.Instr) {
+ 	self.Xjmp("JC", p.Vi())
+ }
+ 
++var _F_encodeInlineRaw = jit.Func(prim.EncodeInlineRaw)
++
++// OP_inline_raw writes the members of the json.RawMessage at SP.p into the
++// object being encoded, see prim.EncodeInlineRaw.
++func (self *Assembler) _asm_OP_inline_raw(_ *ir.Instr) {
++	self.prep_buffer_AX()                       // MOVE {buf}, (SP)
++	self.Emit("MOVQ", _SP_p, _BX)               // MOVQ SP.p, BX
++	self.Emit("MOVQ", _ARG_fv, _CX)             // MOVQ ARG.fv, CX
++	self.Emit("MOVQ", _SP_f, _DI)               // MOVQ SP.f, DI
++	self.Emit("ANDL", jit.Imm(1<<_S_cond), _DI) // ANDL $(1<<_S_cond), DI
++	self.call_go(_F_encodeInlineRaw)            // CALL  $fn
++	self.Emit("TESTQ", _ET, _ET)                // TESTQ ET, ET
++	self.Sjmp("JNZ", _LB_error)                 // JNZ   _error
++	self.load_buffer_AX()
++}
++
+ var _F_error_unsupported = jit.Func(vars.Error_unsuppoted)
+ 
+ func (self *Assembler) _asm_OP_unsupported(i *ir.Instr) {
+diff --git a/internal/resolver/fields.go b/internal/resolver/fields.go
+index 01b2122..60be5d8 100644
+--- a/internal/resolver/fields.go
++++ b/internal/resolver/fields.go
+@@ -96,6 +96,21 @@ func typeFields(t reflect.Type) StdStructFields {
+ 					continue
+ 				}
+ 				name, opts := parseTag(tag)
++
++				// `inline` and `unknown` are handled as in encoding/json/v2: a named
++				// field is ignored, a struct is flattened like an embedded one, and
++				// any other type is a fallback member collected by ResolveInline.
++				inlineStruct := false
++				if inl := parseInlineOptions(opts); inl.present() {
++					if name != "" || inl.unknown {
++						continue
++					}
++					if indirectStruct(sf.Type) == nil {
++						continue
++					}
++					inlineStruct = true
++				}
++
+ 				if !isValidTag(name) {
+ 					name = ""
+ 				}
+@@ -123,7 +138,7 @@ func typeFields(t reflect.Type) StdStructFields {
+ 				}
+ 
+ 				// Record found field and index sequence.
+-				if name != "" || !sf.Anonymous || ft.Kind() != reflect.Struct {
++				if name != "" || !(sf.Anonymous || inlineStruct) || ft.Kind() != reflect.Struct {
+ 					tagged := name != ""
+ 					if name == "" {
+ 						name = sf.Name
+diff --git a/internal/resolver/inline.go b/internal/resolver/inline.go
+new file mode 100644
+index 0000000..c1062fc
+--- /dev/null
++++ b/internal/resolver/inline.go
+@@ -0,0 +1,240 @@
++/**
++ * Copyright 2026 ByteDance Inc.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     https://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package resolver
++
++import (
++	"encoding/json"
++	"reflect"
++	"strings"
++	"sync"
++)
++
++// InlineMeta describes the `json:",inline"` fallback field of a struct, which
++// holds all the object members that match no other field when decoding, and
++// whose members are written into the enclosing object when encoding.
++//
++// The semantics follow encoding/json/v2 (as used by encoding/json when built
++// with GOEXPERIMENT=jsonv2):
++//   - the field type is `map[~string]T` or `json.RawMessage`, or a pointer to one;
++//   - the field must be exported and must not carry a name;
++//   - the shallowest field wins, and there is no fallback if the two shallowest
++//     ones are at the same depth.
++type InlineMeta struct {
++	FieldMeta
++
++	// Raw is true if the field is a json.RawMessage, otherwise it is a map.
++	Raw bool
++
++	// Ptr is true if the field is a pointer to the map or the RawMessage.
++	Ptr bool
++
++	// Value is the type of the map or of the RawMessage, after the pointer.
++	Value reflect.Type
++}
++
++var rawMessageType = reflect.TypeOf(json.RawMessage(nil))
++
++type inlineOptions struct {
++	inline  bool
++	unknown bool
++}
++
++func (self inlineOptions) present() bool {
++	return self.inline || self.unknown
++}
++
++func parseInlineOptions(opts tagOptions) (ret inlineOptions) {
++	ret.inline = opts.Contains("inline")
++	ret.unknown = opts.Contains("unknown")
++	return
++}
++
++// hasOtherOptions tells if there are any tag options besides `inline` and `unknown`.
++func hasOtherOptions(opts tagOptions) bool {
++	for _, v := range strings.Split(string(opts), ",") {
++		switch name, _, _ := strings.Cut(v, ":"); name {
++		case "case", "omitzero", "omitempty", "string", "format":
++			return true
++		}
++	}
++	return false
++}
++
++func indirectType(t reflect.Type) reflect.Type {
++	if t.Kind() == reflect.Pointer && t.Name() == "" {
++		return t.Elem()
++	}
++	return t
++}
++
++func indirectStruct(t reflect.Type) reflect.Type {
++	if t = indirectType(t); t.Kind() == reflect.Struct {
++		return t
++	}
++	return nil
++}
++
++type inlineCandidate struct {
++	index []int
++	meta  InlineMeta
++}
++
++func findInline(root reflect.Type) *InlineMeta {
++	type entry struct {
++		typ   reflect.Type
++		index []int
++		visit bool
++	}
++
++	queue := []entry{{root, nil, true}}
++	seen := map[reflect.Type]bool{root: true}
++	found := []inlineCandidate(nil)
++
++	/* breadth-first search, so the shallowest fields come first */
++	for n := 0; n < len(queue); n++ {
++		qe := queue[n]
++		t := qe.typ
++		last := false
++
++		for i := 0; i < t.NumField(); i++ {
++			sf := t.Field(i)
++			tag, hasTag := sf.Tag.Lookup("json")
++			if tag == "-" {
++				continue
++			}
++			if !sf.IsExported() && !sf.Anonymous {
++				continue
++			}
++
++			/* parse the options */
++			name, opts := parseTag(tag)
++			inl := parseInlineOptions(opts)
++			if sf.Anonymous && name == "" && (!hasTag || !inl.present()) {
++				if indirectStruct(sf.Type) != nil {
++					inl.inline = true
++				}
++			}
++			if !inl.present() {
++				continue
++			}
++			if name != "" {
++				continue
++			}
++			if inl.inline && inl.unknown {
++				inl.inline = false
++			}
++
++			/* flatten the struct */
++			index := append(append(make([]int, 0, len(qe.index)+1), qe.index...), i)
++			if st := indirectStruct(sf.Type); st != nil {
++				if inl.unknown {
++					continue
++				}
++				if qe.visit {
++					queue = append(queue, entry{st, index, !seen[st]})
++				}
++				seen[st] = true
++				continue
++			}
++			if !sf.IsExported() {
++				continue
++			}
++
++			/* the fallback field */
++			ft := indirectType(sf.Type)
++			meta := InlineMeta{Ptr: ft != sf.Type, Value: ft}
++			switch {
++			case ft == rawMessageType:
++				meta.Raw = true
++			case ft.Kind() == reflect.Map && ft.Key().Kind() == reflect.String && !hasMethods(ft.Key()):
++			default:
++				continue
++			}
++
++			/* only one fallback in a struct, otherwise they all cancel out */
++			if last {
++				found = append(found, inlineCandidate{index: index})
++				continue
++			}
++			last = true
++			found = append(found, inlineCandidate{index, meta})
++		}
++	}
++
++	/* select the dominant one */
++	if n := len(found); n == 1 || (n > 1 && len(found[0].index) != len(found[1].index)) {
++		if found[0].index == nil || found[0].meta.Value == nil {
++			return nil
++		}
++		ret := found[0].meta
++		resolvePath(root, found[0].index, &ret.FieldMeta)
++		ret.optimize()
++		return &ret
++	}
++	return nil
++}
++
++var (
++	marshalerTypes = []reflect.Type{
++		reflect.TypeOf((*json.Marshaler)(nil)).Elem(),
++		reflect.TypeOf((*json.Unmarshaler)(nil)).Elem(),
++		reflect.TypeOf((*textMarshaler)(nil)).Elem(),
++		reflect.TypeOf((*textUnmarshaler)(nil)).Elem(),
++	}
++)
++
++type textMarshaler interface {
++	MarshalText() ([]byte, error)
++}
++
++type textUnmarshaler interface {
++	UnmarshalText([]byte) error
++}
++
++func hasMethods(t reflect.Type) bool {
++	for _, mt := range marshalerTypes {
++		if t.Implements(mt) || reflect.PtrTo(t).Implements(mt) {
++			return true
++		}
++	}
++	return false
++}
++
++var (
++	inlineLock  = sync.RWMutex{}
++	inlineCache = map[reflect.Type]*InlineMeta{}
++)
++
++// ResolveInline returns the `inline` fallback field of vt, or nil if there is none.
++func ResolveInline(vt reflect.Type) *InlineMeta {
++	inlineLock.RLock()
++	fm, ok := inlineCache[vt]
++	inlineLock.RUnlock()
++	if ok {
++		return fm
++	}
++
++	/* the type is a struct, otherwise no fields at all */
++	if vt.Kind() == reflect.Struct {
++		fm = findInline(vt)
++	}
++
++	inlineLock.Lock()
++	inlineCache[vt] = fm
++	inlineLock.Unlock()
++	return fm
++}
+diff --git a/internal/resolver/resolver.go b/internal/resolver/resolver.go
+index 1327d29..a0e4bed 100644
+--- a/internal/resolver/resolver.go
++++ b/internal/resolver/resolver.go
+@@ -124,9 +124,6 @@ func resolveFields(vt reflect.Type) []FieldMeta {
+ 		ret = append(ret, FieldMeta{})
+ 		fm := &ret[len(ret)-1]
+ 
+-		item := vt
+-		path := []Offset(nil)
+-
+ 		/* check for "string" */
+ 		if fv.quoted {
+ 			fm.Opts |= F_stringize
+@@ -140,38 +137,8 @@ func resolveFields(vt reflect.Type) []FieldMeta {
+ 		/* handle the "omitzero" */
+ 		handleOmitZero(fv, fm)
+ 
+-		/* dump the field path */
+-		for _, i := range fv.index {
+-			kind := F_offset
+-			fval := item.Field(i)
+-			item = fval.Type
+-
+-			/* deref the pointer if needed */
+-			if item.Kind() == reflect.Ptr {
+-				kind = F_deref
+-				item = item.Elem()
+-			}
+-
+-			/* add to path */
+-			path = append(path, Offset{
+-				Kind: kind,
+-				Type: item,
+-				Size: fval.Offset,
+-			})
+-		}
+-
+-		/* get the index to the last offset */
+-		idx := len(path) - 1
+-		fvt := path[idx].Type
+-
+-		/* do not dereference into fields */
+-		if path[idx].Kind == F_deref {
+-			fvt = reflect.PtrTo(fvt)
+-			path[idx].Kind = F_offset
+-		}
+-
+-		fm.Type = fvt
+-		fm.Path = path
++		/* resolve the path and the type */
++		resolvePath(vt, fv.index, fm)
+ 		fm.Name = fv.name
+ 	}
+ 
+@@ -184,6 +151,45 @@ func resolveFields(vt reflect.Type) []FieldMeta {
+ 	return ret
+ }
+ 
++/* resolvePath fills in fm.Path and fm.Type for the field at index in vt */
++func resolvePath(vt reflect.Type, index []int, fm *FieldMeta) {
++	item := vt
++	path := []Offset(nil)
++
++	/* dump the field path */
++	for _, i := range index {
++		kind := F_offset
++		fval := item.Field(i)
++		item = fval.Type
++
++		/* deref the pointer if needed */
++		if item.Kind() == reflect.Ptr {
++			kind = F_deref
++			item = item.Elem()
++		}
++
++		/* add to path */
++		path = append(path, Offset{
++			Kind: kind,
++			Type: item,
++			Size: fval.Offset,
++		})
++	}
++
++	/* get the index to the last offset */
++	idx := len(path) - 1
++	fvt := path[idx].Type
++
++	/* do not dereference into fields */
++	if path[idx].Kind == F_deref {
++		fvt = reflect.PtrTo(fvt)
++		path[idx].Kind = F_offset
++	}
++
++	fm.Type = fvt
++	fm.Path = path
++}
++
+ var (
+ 	fieldLock  = sync.RWMutex{}
+ 	fieldCache = map[reflect.Type][]FieldMeta{}
