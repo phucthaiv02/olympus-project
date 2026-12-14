@@ -26,11 +26,11 @@ Giống một run Vega trên platform (harness `claude_code`):
 
 Còn khác platform: phiên bản Claude Code (cài lại bằng `--update-harness`), và giới hạn CPU/RAM của container (platform chạy trên Modal, không rõ cấu hình). `--open-network` bỏ giới hạn mạng; chỉ dùng khi cần gỡ lỗi, và ghi rõ trong log nếu dùng.
 
-**Đã đối chiếu với trajectory thật** (Vega, challenge kh720vmd… v1, lưu ở `platform-trajectories/llgo/`):
-- Message đầu tiên agent nhận giống hệt `description.md`, không có lớp bọc nào. Vì vậy `prompt_template.md` chỉ là `{{DESCRIPTION}}` (đã đánh dấu `.verified`).
-- Agent chạy trong `/app`, dùng Bash/Read/Write/Edit, không có web. Run đó kéo dài 100 phút, 246 request, và không compact dù context lên tới 575K. Vậy Vega dùng context 1M, nên rollout mặc định là `--model "sonnet[1m]"`; compact chỉ xảy ra gần 1M.
-- `seqlen.js` chạy trên trajectory đó cho 576.092, đúng bằng `sequence_length` của platform (rule `window_peaks_2026_11b`: mỗi request tính `prompt_tokens + completion_tokens`, lấy đỉnh của từng cửa sổ giữa các lần compact rồi cộng lại).
-- Orion (harness `codex_cli`, cùng task, run giải được): prompt người dùng cũng giống hệt description. Harness có system prompt riêng, mở đầu bằng câu báo không có người trong phiên, phải làm ngay không hỏi lại. Run đó 33 phút, 138 request, compact ở khoảng 232K context → 2 cửa sổ 242.926 + 198.364 = 441.290 (khớp `seqlen.js`). Vì Orion compact quanh 240K, mọi run Orion ≥ 256K đều phải có ít nhất một lần compact.
+**Đã đối chiếu với trajectory thật của platform:**
+- Message đầu tiên agent nhận giống hệt `description.md`, nên `prompt_template.md` chỉ là `{{DESCRIPTION}}` (đã đánh dấu `.verified`).
+- Agent chạy trong `/app`, dùng Bash/Read/Write/Edit, không có web. Vega dùng context 1M và chỉ compact gần 1M, nên rollout mặc định là `--model "sonnet[1m]"`.
+- `seqlen.js` cho đúng `sequence_length` của platform (rule `window_peaks_2026_11b`: mỗi request tính `prompt_tokens + completion_tokens`, lấy đỉnh của từng cửa sổ giữa các lần compact rồi cộng lại).
+- Orion (harness `codex_cli`) nhận cùng prompt, kèm system prompt riêng yêu cầu làm ngay, không hỏi lại. Orion compact quanh 240K, nên mọi run Orion ≥ 256K đều có ít nhất một lần compact.
 - Muốn kiểm lại khi platform đổi: `shipd runs download <id> --run <runId> --artifact trajectory -d <dir>`, rồi `node scripts/seqlen.js <dir>/<runId>/trajectory.json` và `node scripts/capture_prompt.js <trajectory> <description.md>`.
 
 ## Chạy
@@ -72,7 +72,7 @@ Ghi đánh giá vào `<run>/evaluation.md`, dựa trên:
 
 - **Đạt** khi ≥ 500K và con số do chính task tạo ra.
 - **Bị thổi lên:** nếu con số chỉ đạt nhờ môi trường hoặc lặp vô ích, sửa Dockerfile rồi chạy lại.
-- **Sát ngưỡng:** rollout local giống Vega (context 1M), còn Orion compact quanh 240K, và trên cùng một task Orion thường ngắn hơn (llgo: 441K so với 576K). Con số từ 500K đến khoảng 600K là sát ngưỡng: chạy thêm một rollout xem có ổn định không.
+- **Sát ngưỡng:** rollout local giống Vega (context 1M), còn Orion compact quanh 240K, và trên cùng một task Orion thường ngắn hơn Vega. Con số từ 500K đến khoảng 600K là sát ngưỡng: chạy thêm một rollout xem có ổn định không.
 - **Run bị cắt hoặc bế tắc** ở chỗ không liên quan đến task: chạy lại trước khi kết luận.
 
 ### 3. Sửa description hay tìm task khác

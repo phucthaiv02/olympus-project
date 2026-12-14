@@ -34,7 +34,7 @@ if [ -f test.patch ]; then
   # test.sh lives inside test.patch for these tasks: inspect its added lines
   added=$(grep -E '^\+' test.patch | grep -vE '^\+\+\+')
   if echo "$added" | grep -qE 'go install|pip install|npm (install|i |ci)|yarn (add|install)|pnpm (add|install)|cargo (install|add)|apt(-get)? install'; then f "install step added in test.patch (test.sh must not install)"; fi
-  # building the patched tool in new mode (e.g. 'go build ./cmd/llgo') is legitimate; the platform never flagged it
+  # building the patched tool in new mode is legitimate
   echo "$added" | grep -qE 'go build|cargo build|mvn (install|package)|gradle(w)? build|cmake --build|make( |$)' && w "build step in test.patch: only OK if the test runner needs it and the image can't prebuild it"
   # test.sh must be executable in the patch header (precheck test_patch_format WARN otherwise)
   grep -A1 -E '^diff --git a/(.*/)?test\.sh b/' test.patch | grep -q 'new file mode 100644' && f "test.sh is added with mode 100644; it must be 100755"

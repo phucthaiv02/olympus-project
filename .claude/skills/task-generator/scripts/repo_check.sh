@@ -4,7 +4,7 @@
 # license, archived flag, last commit on the default branch, and its SHA.
 set -uo pipefail
 
-# Allow-list from the platform docs (Creating Challenges > Pick a repo), 2026-12-09.
+# Allow-list from the platform docs (Creating Challenges > Pick a repo).
 # Anything else (ISC, 0BSD, Unlicense, Zlib, MPL, GPL family, NOASSERTION...) is not allowed: the repo is dropped.
 ALLOWED_LICENSES="MIT
 BSD-1-Clause BSD-2-Clause BSD-2-Clause-Flex BSD-2-Clause-FreeBSD BSD-2-Clause-Modification BSD-2-Clause-Patent BSD-2-Clause-Views

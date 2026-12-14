@@ -28,7 +28,7 @@ if [ -s task.json ]; then
   title=$(get title); lang=$(get language); cat=$(get category)
   url=$(get githubRepoUrl); sha=$(get githubCommitHash); mode=$(get testOutputMode)
   [ -n "$title" ] && p "title: $title" || f "task.json thiếu title"
-  # CLI nhận mã viết thường; tên hiển thị ("Go", "Feature Request") làm `problems create` trả Server Error (icalendar, fastjsonschema)
+  # CLI nhận mã viết thường; tên hiển thị ("Go", "Feature Request") làm `problems create` trả Server Error
   case "$lang" in python|typescript|javascript|go|rust|cpp|java) p "language: $lang" ;; *) f "language '$lang' phải là mã viết thường: python/typescript/javascript/go/rust/cpp/java" ;; esac
   case "$cat" in feature_request|bugfix|refactor) p "category: $cat" ;; *) f "category '$cat' phải là mã viết thường: feature_request/bugfix/refactor" ;; esac
   [[ "$url" =~ ^https://github\.com/[^/]+/[^/]+$ ]] && p "repo: $url" || f "githubRepoUrl phải dạng https://github.com/owner/repo (đang là '$url')"

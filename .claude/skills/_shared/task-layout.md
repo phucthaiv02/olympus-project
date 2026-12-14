@@ -14,7 +14,7 @@ Một task `tasks/<trạng-thái>/<slug>/`:
 - `version/`: mọi phiên bản của 4 file, đánh số:
   - `dockerfile/vN.Dockerfile`, `description/vN.md`: N = 1, 2, ... theo thứ tự;
   - `test/vX.Y.Z.patch`, `solution/vX.Y.Z.patch`: X = phiên bản Dockerfile, Y = phiên bản description đi cùng, Z = lần sửa thứ mấy trong cặp (X, Y). Test và solution đánh số riêng;
-  - `MAPPING.md`: tên file cũ (trong CHECK-LOG trước 2026-12-14) ứng với phiên bản mới nào;
+  - `MAPPING.md`: tên file cũ (trước khi đổi bố cục) ứng với phiên bản mới nào;
   - `<kind>/other/`: bản hỏng hoặc bản thử không đánh số.
 - `ISSUE.md`, `TASK.md`, `CHECK-LOG.md`, `desc-vi/` (description tiếng Việt), `checks/`, `rollouts/`, `runs/`, `work/`, `image.json`, bản clone upstream (bị ignore): giữ ở gốc thư mục task.
 
