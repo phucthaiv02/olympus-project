@@ -12,17 +12,8 @@ import argparse, os, re, sys
 
 
 def _limits():
-    """Description limits shared with the bash gates: .claude/skills/_shared/desc_limits.env."""
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "_shared", "desc_limits.env")
-    out = {"WORDS_TARGET": 330, "WORDS_HARD": 1000, "CLAUSES_MAX": 15}
-    try:
-        for line in open(path, encoding="utf-8"):
-            k, _, v = line.strip().partition("=")
-            if k in out and v.isdigit():
-                out[k] = int(v)
-    except OSError:
-        pass
-    return out
+    """Description limits: target word count, hard cap incl. title, max requirement clauses."""
+    return {"WORDS_TARGET": 330, "WORDS_HARD": 1000, "CLAUSES_MAX": 15}
 
 
 LIM = _limits()

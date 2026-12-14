@@ -8,7 +8,7 @@
 # Có <repo-clone> thì kiểm thêm: test.patch và solution.patch apply sạch tại commit, và solution apply sau test.
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
-. "$HERE/../../_shared/desc_limits.env"
+WORDS_TARGET=330; WORDS_HARD=1000   # giới hạn description (WORDS_HARD tính cả title)
 existing=0; args=(); for a in "$@"; do [ "$a" = "--existing" ] && existing=1 || args+=("$a"); done
 D="${args[0]:?usage: local_prechecks.sh <task-dir> [repo-clone] [--existing]}"; REPO="${args[1]:-}"
 [ -n "$REPO" ] && REPO="$(cd "$REPO" && pwd)"

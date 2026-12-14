@@ -7,7 +7,7 @@ Description là thứ duy nhất người giải có ngoài repo, và là hợp 
 1. Viết `desc-vi/description_vi.md` bằng tiếng Việt, câu ngắn.
 2. Dịch và kiểm: `uv run --no-project .claude/skills/task-generator/scripts/make_description.py desc-vi/description_vi.md --out description.md --title "<title>"` (hoặc chạy bằng `python`).
 3. Đọc bản tiếng Anh. Sai nghĩa thì sửa ở bản tiếng Việt rồi dịch lại; chỉ sửa tay chỗ dịch sai nghĩa, giữ bản dịch thô ở `desc-vi/description.gtx-raw.md`, ghi chỗ sửa tay vào `TASK.md`.
-4. Đếm nhóm tính năng và mệnh đề yêu cầu (giới hạn trong `.claude/skills/_shared/desc_limits.env`).
+4. Đếm nhóm tính năng và mệnh đề yêu cầu (giới hạn ở mục "Nội dung").
 5. Sau khi có test: lập bảng câu ↔ test.
 
 ## Giọng văn

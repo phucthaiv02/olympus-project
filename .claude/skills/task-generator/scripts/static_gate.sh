@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Static gate for a task submission folder (prompt, test.patch, solution.patch, Dockerfile). Prints PASS/WARN/FAIL lines, exits 1 on any FAIL.
 set -u
-. "$(cd "$(dirname "$0")" && pwd)/../../_shared/desc_limits.env"
+WORDS_TARGET=330 WORDS_HARD=1000 CLAUSES_MAX=15   # description limits (hard cap counts the title)
 D="$(cd "${1:?usage: static_gate.sh <task-dir>}" && pwd)" || exit 2
 . "$(cd "$(dirname "$0")" && pwd)/../../_shared/task_files.sh"
 cd "$(task_files_dir "$D")" || exit 2   # <task>/submission when present
