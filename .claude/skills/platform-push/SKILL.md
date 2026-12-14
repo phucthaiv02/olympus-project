@@ -10,7 +10,7 @@ Mọi bước đều là lệnh script hoặc CLI `shipd` (`npm install -g @ship
 ## 0. Điều kiện trước khi push
 
 - Thư mục task có `TASK.md`, `description.md` (tiếng Anh), `Dockerfile`, `test.patch` (gồm cả `test.sh`) và `solution.patch`.
-- Entry mới nhất của `quality-check` trong `CHECK-LOG.md` là PASS (không còn HIGH), và được chạy trên đúng các file hiện tại. Nếu sau lần đó có file nào bị sửa, chạy lại `quality-check`.
+- Entry mới nhất của `task-generator` trong `CHECK-LOG.md` có phần tự kiểm PASS (không còn HIGH), và được chạy trên đúng các file hiện tại. Nếu sau lần đó có file nào bị sửa, chạy lại bước tự kiểm của `task-generator` (`references/self-check.md`).
 
 ## 1. Tạo `task.json`
 
@@ -19,8 +19,8 @@ Lấy thông tin từ `TASK.md`:
 ```json
 {
   "title": "<title>",
-  "language": "<Python|TypeScript|JavaScript|Go|Rust|C++|Java>",
-  "category": "<Feature Request|Bugfix|Refactor>",
+  "language": "<python|typescript|javascript|go|rust|cpp|java>",
+  "category": "<feature_request|bugfix|refactor>",
   "githubRepoUrl": "https://github.com/owner/repo",
   "githubCommitHash": "<40 ký tự>",
   "testOutputMode": "junit_xml"
@@ -32,7 +32,7 @@ Không ghi `githubIssueUrl`, vì issue là `ISSUE.md` ở local. CLI chỉ đọ
 ## 2. Kiểm ở local (phải PASS hết)
 
 ```bash
-P=.claude/skills/platform-push/scripts; Q=.claude/skills/quality-check/scripts
+P=.claude/skills/platform-push/scripts; Q=.claude/skills/task-generator/scripts
 bash $P/local_prechecks.sh <task-dir> <clone-tại-commit> [--existing]   # thêm --existing nếu task đã có Challenge ID
 bash $Q/static_gate.sh <task-dir>
 bash $Q/verify.sh <task-dir> --repeat 3                                  # base pass / new fail; có solution thì cả hai pass

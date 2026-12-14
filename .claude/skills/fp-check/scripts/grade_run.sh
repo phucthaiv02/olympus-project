@@ -15,7 +15,7 @@ D="$(cd "$D" && wpwd)"; HERE="$(cd "$(dirname "$0")" && wpwd)"
 repo=$(cd "$D" && ls -d */.git 2>/dev/null | head -1 | xargs -r dirname)
 [ -n "$repo" ] || { echo "no cloned repo in $D"; exit 2; }
 OUT="$D/fp-grade-$(date +%F-%H%M)"; mkdir -p "$OUT"
-# the task's single image (shared with quality-check and local-rollout; rebuilt only when Dockerfile/commit/base change)
+# the task's single image (shared with task-generator self-check and local-rollout; rebuilt only when Dockerfile/commit/base change)
 TAG=$(bash "$HERE/../../_shared/task_image.sh" "$D" --repo "$D/$repo" 2>"$OUT/build.log") \
   || { echo "FAIL docker build, see $OUT/build.log and $D/image-build.log"; cat "$OUT/build.log"; exit 1; }
 cp "$D/image.json" "$OUT/image.json"; echo "image $TAG"

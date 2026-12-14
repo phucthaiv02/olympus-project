@@ -16,7 +16,7 @@ Mục đích: biết trước task có đủ dài hay không (sequence length �
 ## Agent nhận gì
 
 Giống một run Vega trên platform (harness `claude_code`):
-- repo ở `/app` tại commit, trong **image duy nhất của task** (`_shared/task_image.sh`, cùng image với quality-check và fp-check), chưa apply patch nào. Như trên platform: shallow clone đúng một commit, rồi commit `pre-agent baseline` lúc container khởi động, nên `git log` chỉ có hai commit và `git status` sạch;
+- repo ở `/app` tại commit, trong **image duy nhất của task** (`_shared/task_image.sh`, cùng image với bước tự kiểm của task-generator và fp-check), chưa apply patch nào. Như trên platform: shallow clone đúng một commit, rồi commit `pre-agent baseline` lúc container khởi động, nên `git log` chỉ có hai commit và `git status` sạch;
 - chạy bằng user `model` (uid 1000, `HOME=/home/model`); Claude Code không nằm trong image mà mount read-only từ volume `olympus-claude-code` ở `/opt/harness`;
 - mạng: container nằm trong network nội bộ `olympus-rollout-int`, chỉ ra được `api.anthropic.com` qua proxy `olympus-egress` (`local-rollout/egress/`); host khác bị chặn, giống platform (proxy tới model gateway, host khác trả Forbidden). Request bị chặn ghi ở `egress.log`;
 - prompt = `prompt_template.md` với `{{DESCRIPTION}}` thay bằng `description.md`;

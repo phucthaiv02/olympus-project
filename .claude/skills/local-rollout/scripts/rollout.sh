@@ -4,7 +4,7 @@
 #
 # Rollout ở local, mô phỏng một run Vega (harness claude_code) trên platform:
 #   1. lấy image duy nhất của task (_shared/task_image.sh: build từ Dockerfile trên bản clone sạch tại commit trong
-#      task.json, dùng lại nếu Dockerfile/commit/base image không đổi); đây cũng là image quality-check và fp-check dùng;
+#      task.json, dùng lại nếu Dockerfile/commit/base image không đổi); đây cũng là image task-generator (tự kiểm) và fp-check dùng;
 #   2. không build image phái sinh: Claude Code nằm trong docker volume olympus-claude-code, mount read-only ở
 #      /opt/harness và thêm vào đầu PATH (platform cũng gắn harness từ ngoài vào, không cài bằng Dockerfile);
 #      agent chạy bằng user model (uid 1000, HOME=/home/model) như trên platform;
@@ -58,7 +58,7 @@ else
   cp "$S/description.md" "$OUT/prompt.md"; log "CẢNH BÁO: không có prompt_template.md, dùng nguyên description"
 fi
 
-# --- image của task (một image duy nhất, dùng chung với quality-check và fp-check) -------------
+# --- image của task (một image duy nhất, dùng chung với task-generator (tự kiểm) và fp-check) -------------
 cleanup() { docker rm -f "$C" >/dev/null 2>&1; }; trap cleanup EXIT
 IMG=$(bash "$HERE/../../_shared/task_image.sh" "$TASK" --repo "$REPO" 2> "$OUT/build.log") || { cat "$OUT/build.log"; log "image task FAIL (xem build.log, $TASK/image-build.log)"; exit 1; }
 cp "$TASK/image.json" "$OUT/image.json"

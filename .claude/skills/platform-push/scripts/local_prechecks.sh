@@ -28,8 +28,9 @@ if [ -s task.json ]; then
   title=$(get title); lang=$(get language); cat=$(get category)
   url=$(get githubRepoUrl); sha=$(get githubCommitHash); mode=$(get testOutputMode)
   [ -n "$title" ] && p "title: $title" || f "task.json thiếu title"
-  case "$lang" in Python|TypeScript|JavaScript|Go|Rust|C++|Java) p "language: $lang" ;; *) f "language '$lang' không thuộc Python/TypeScript/JavaScript/Go/Rust/C++/Java" ;; esac
-  case "$cat" in "Feature Request"|Bugfix|Refactor) p "category: $cat" ;; *) f "category '$cat' không thuộc Feature Request/Bugfix/Refactor" ;; esac
+  # CLI nhận mã viết thường; tên hiển thị ("Go", "Feature Request") làm `problems create` trả Server Error (icalendar, fastjsonschema)
+  case "$lang" in python|typescript|javascript|go|rust|cpp|java) p "language: $lang" ;; *) f "language '$lang' phải là mã viết thường: python/typescript/javascript/go/rust/cpp/java" ;; esac
+  case "$cat" in feature_request|bugfix|refactor) p "category: $cat" ;; *) f "category '$cat' phải là mã viết thường: feature_request/bugfix/refactor" ;; esac
   [[ "$url" =~ ^https://github\.com/[^/]+/[^/]+$ ]] && p "repo: $url" || f "githubRepoUrl phải dạng https://github.com/owner/repo (đang là '$url')"
   [[ "$sha" =~ ^[0-9a-f]{40}$ ]] && p "commit: $sha" || f "githubCommitHash phải là SHA 40 ký tự (đang là '$sha')"
   [ "$mode" = "junit_xml" ] && p "testOutputMode: junit_xml" || f "testOutputMode phải là junit_xml (đang là '$mode')"

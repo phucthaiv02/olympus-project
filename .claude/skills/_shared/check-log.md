@@ -1,6 +1,6 @@
 # Check log: định dạng chung
 
-Dùng chung cho mọi skill ghi `CHECK-LOG.md` (`quality-check`, `fp-check`, `task-generator`, `platform-push`, `local-rollout`). Mức độ finding và mẫu entry riêng của từng skill nằm trong `references/severity-and-log.md` của skill đó.
+Dùng chung cho mọi skill ghi `CHECK-LOG.md` (`task-generator`, `fp-check`, `platform-push`, `local-rollout`). Mức độ finding và mẫu entry riêng của từng skill nằm trong `references/severity-and-log.md` của skill đó.
 
 ## The check log
 Each task keeps its own log as `CHECK-LOG.md` in the task's folder (the folder that holds its prompt, tests and solution). Every stage of the task's pipeline appends one entry per run, newest last. Create the file from the header below if it doesn't exist. Never mix tasks in one file. Never rewrite earlier entries, except to fill the lines left empty on purpose (`Reference result`, `Agreement`) once an independent result is known.

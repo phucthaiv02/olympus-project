@@ -44,11 +44,11 @@ Wrapper rollout (lấy `CLAUDE_CODE_OAUTH_TOKEN` từ biến môi trường User
 
    Sau mỗi run, viết `evaluation.md` và ghi entry stage 4b vào CHECK-LOG.
 2. **bramble-defer:** `test.patch` đang tạo `test.sh` với mode 100644 (precheck WARNING). Bản sửa nằm ở `bramble-defer/work/test.patch.mode-fixed`. Push bản sửa sẽ làm prechecks và Scope Gate thành stale, nên chỉ push cùng lần sửa tiếp theo (sau rollout, nếu phải Mode B), rồi chạy lại prechecks và Scope Gate.
-3. **Task nào rollout đạt ≥ 500K:** chạy quality-check đầy đủ (check 4–7; hiện stage 2 mới PARTIAL), rồi build image và quality checks trên platform.
+3. **Task nào rollout đạt ≥ 500K:** chạy bước tự kiểm của task-generator đầy đủ (trước là quality-check check 4–7, khi đó stage 2 mới PARTIAL), rồi build image và quality checks trên platform.
 4. **Task nào rollout dưới ngưỡng:** làm theo bảng quyết định của `local-rollout`, tức là Mode B nếu còn chỗ đào sâu, ngược lại Mode A.
 5. **Sửa skill** (người dùng chưa quyết):
    - `platform-push/scripts/local_prechecks.sh` vẫn kiểm `language`/`category` theo tên hiển thị. Mã đúng của platform là `go`, `python`, `java`, `feature_request`, `bugfix` (không phải `bug_fix`).
-   - `quality-check/scripts/verify.sh` hỏng trên Git Bash/Windows. Bản dùng được: `<task>/work/verify-win.sh` (dùng `cygpath -w`, clone với `core.autocrlf=false`).
+   - `task-generator/scripts/verify.sh` (trước là quality-check) hỏng trên Git Bash/Windows. Bản dùng được: `<task>/work/verify-win.sh` (dùng `cygpath -w`, clone với `core.autocrlf=false`).
    - Bước kiểm trùng #7 của `task-generator`: fork PR tính là đã có lời giải công khai.
 
 ## Lưu ý khi chạy trên máy khác

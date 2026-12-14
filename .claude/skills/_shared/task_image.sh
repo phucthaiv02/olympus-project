@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One Docker image per task version, shared by every skill that runs code (quality-check, fp-check, local-rollout),
+# One Docker image per task version, shared by every skill that runs code (task-generator self-check, fp-check, local-rollout),
 # the same way the platform builds one image and uses it for the checks and every agent rollout.
 #
 # usage: task_image.sh <task-dir> [--repo <clone>] [--pull]
