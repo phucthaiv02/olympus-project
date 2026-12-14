@@ -38,6 +38,15 @@ Mức độ: HIGH (chặn, phải sửa) / MEDIUM (reviewer có thể bắt, nê
 | R7 | sửa solution theo SQ3 | 2026-12-11 | solution v7 + test.patch v8 | PASS (local) | 0 | 0 | 0 | |
 | R7 | verify local | 2026-12-11 | solution v7 + test.patch v8 | PASS | 0 | 0 | 0 | |
 | R7 | platform Verify Solution + Solution Quality (SQ4) | 2026-12-11 | solution v7 + test.patch v8 | PASS | 0 | 0 | 2 | |
+| R8 | platform Solution Quality (lượt 2026-12-14, bản sửa ngoài phiên này) | 2026-12-14 | platform v0 (test/solution/description sửa sau 12-11) | FAIL (3 blocking) | 3 | 0 | 5 | |
+| R8 | sửa solution theo SQ 2026-12-14 | 2026-12-14 | solution v9 + test.patch v10 | PASS (local) | 0 | 0 | 1 | |
+| R8 | verify local | 2026-12-14 | solution v9 + test.patch v10 | FAIL (base không solution: TestPlainCFuncSupported) | 1 | 0 | 0 | |
+| R8 | platform Verify Solution | 2026-12-14 | solution v9 + test.patch v10 | FAIL (base: TestPlainCFuncSupported) — SQ không chạy | 1 | 0 | 0 | |
+| R9 | sửa test.patch (TestPlainCFuncSupported) | 2026-12-14 | solution v9 + test.patch v11 | đã push, đang verify | 0 | 0 | 0 | |
+| R9 | verify local | 2026-12-14 | solution v9 + test.patch v11 | PASS | 0 | 0 | 0 | |
+| R9 | platform Verify Solution + Solution Quality | 2026-12-14 | solution v9 + test.patch v11 | PASS | 0 | 0 | 5 | |
+| R9 | platform Test Quality (TQ1) | 2026-12-14 | solution v9 + test.patch v11 | FAIL (2 blocking) | 2 | 0 | 4 | |
+| R10 | sửa test theo TQ1 | 2026-12-14 | solution v9 + test.patch v12 | PASS (local) | 0 | 0 | 0 | |
 
 ## Entries
 
@@ -407,3 +416,96 @@ Mức độ: HIGH (chặn, phải sửa) / MEDIUM (reviewer có thể bắt, nê
 - Ghi chú: hai finding HIGH của review local lượt 2 vẫn chưa sửa và platform không nêu: F1 (`runtime.KeepAlive(ref)` trước `_call`, segfault khi nhiều thread Python gọi callback — có probe 15/15 trên pybindgen) và F2 (callable Go trả về đôi khi thành None, 7–11/20000). Rủi ro: chúng có thể lộ ở Verify Flakiness, Reward Hacking, Test Quality hay Trial QA, hoặc làm agent run fail không công bằng nếu test chạm tới.
 - Counts: HIGH 0, MEDIUM 0, LOW 2
 - Next: các check bước 2–3 còn lại (Reward Hacking, Test Quality), Verify Flakiness và Verify Tests trên version hiện tại — chờ người dùng.
+
+### [R8] platform Solution Quality — platform v0 (bản 2026-12-14) — 2026-12-14 09:39
+- Result: FAIL (3 blocking, 5 non-blocking)
+- Bối cảnh: nội dung trên platform đã đổi sau lần push cuối của phiên này (2026-12-11 R7); không có entry nào cho các lần đổi đó trong log này. Pull về `work/pull-2026-12-14/`: description thêm "including one that takes a `func`" vào đoạn 3; test.patch thêm `_examples/funcvals_3fa2c9/funcvals_3fa2c9_test.go` và `variadic.py`, chuyển test từ `funcvals_3fa2c9_test.go` gốc sang `main_test.go` + package example (f2p 56); solution.patch thêm class cho func type của package ngoài (module `go`), cờ `keep_callbacks` tường minh cho cffi, comment `gopyFuncAddr`. Trạng thái check lúc đó: Task Prompt Quality PASS (12-12), Verify Tests PASS, Verify Solution PASS (12-14, p2p 56, f2p 56); Reward Hacking, Test Quality, Verify Flakiness PASS nhưng stale.
+- Solution Quality job `nx76eddkjc4stkr5azz52d8ypd8m25y3`, JSON `checks/view-2026-12-14.json`: "Found 3 blocking issues and 5 non-blocking issues."
+- Findings:
+  - [HIGH] blocking[0] cffi/pybind11/nanobind bỏ qua hàm có tham số func mà callback không hỗ trợ — evidence: "`fpkg.ApplyS(fpkg.MakeS(), 7)` … cffi, pybind11 and nanobind raise `AttributeError: module 'fpkg' has no attribute 'ApplyS'`" — fix (platform): "bind/plainc.go:85-88 (plainCShim.funcSupported) … drop that case". (= F3 review local lượt 2.)
+  - [HIGH] blocking[1] cffi abort khi 8 thread gọi callback — evidence: "On cffi the interpreter aborts (exit status 134) in nearly every run with `… PyTuple_GET_SIZE: Assertion … failed.`"; "Changing only that line … to `defer runtime.KeepAlive(ref)` makes 6 of 6 runs print `calls 24000 wrong 0`" — fix (platform): đặt KeepAlive sau lời gọi. (= F1 review local lượt 2.)
+  - [HIGH] blocking[2] pybind11/nanobind chậm vì finalizer lấy GIL — evidence: "11.40 us/call on pybind11 and 11.54 us/call on nanobind, about 15x and 21x the cost before the change … about 8.7 us of each call goes into releasing callables" — fix (platform): "return nil there and let `_func_forget` in go.py … unregister the C++ registry entry".
+  - [LOW] notBlocking[0] cùng nội dung blocking[0].
+  - [LOW] notBlocking[1] nhận diện closure qua `(*[2]uintptr)(unsafe.Pointer(&f))[1]`.
+  - [LOW] notBlocking[2] `gopy_cb_release` lấy GIL trên goroutine finalizer; vòng chờ 1 ms × 1000 lúc thoát.
+  - [LOW] notBlocking[3] method của func type tra handle hai lần (`_ = vifc`).
+  - [LOW] notBlocking[4] cặp `"..."` của `strings.NewReplacer` không bao giờ khớp vì `"."` đứng trước.
+- Counts: HIGH 3, MEDIUM 0, LOW 5
+- Next: sửa trên bản platform.
+
+### [R8] sửa solution theo SQ 2026-12-14 — solution v9 / test.patch v10 — 2026-12-14 11:00
+- Result: PASS (local)
+- Gốc: đúng `test.patch`/`solution.patch`/`description.md` pull từ platform (lưu `test.v9-platform.patch`, `solution.v8-platform.patch`; bản local cũ `test.v8-local.patch`, `solution.v7-local.patch`, `description.v5-local.md`). `description.md` local = bản platform.
+- Sửa solution:
+  1. blocking[1]: closure của `<id>_FromCallable` dùng `defer runtime.KeepAlive(ref)`.
+  2. blocking[0] + notBlocking[0]: `plainCShim.funcSupported` không còn chặn tham số func; chỉ callable Python cho kiểu callback không hỗ trợ bị `go.func_handle` từ chối (TypeError).
+  3. blocking[2] + một phần notBlocking[2]: pybind11/nanobind đăng ký callable trong registry C++ dưới chính id của go.py (cờ `keep_callbacks='pyid'` cho mọi backend plain-C), `_func_forget` trong go.py gọi `_gopy_cb_forget(id)` (có GIL) khi dọn; bỏ `gopy_cb_release`, `cbRelease` C++ trả nil, bỏ hook `cbDecls`. Vòng chờ lúc thoát giữ nguyên.
+  4. notBlocking[4]: đặt `"..."` trước `"."` trong replacer.
+- Sửa test (test.patch, theo hành vi mới): `bind/callback_test.go` `TestPlainCFuncSupported` 4 case Variadic/SliceArg/ComplexArg/StringResult đổi kỳ vọng sang true (không bỏ assertion); `_examples/callbacks/test_callback_rval.py` chấp nhận TypeError khi plain-C từ chối callable Python cho `Label`; comment của `Label` trong `_examples/callbacks/callbacks.go`; `calls.py` thêm "Go func values passed back: 6 6" (`MakeAt(Maker(), 5, 6).Y`, `ApplySum(Summer())`), fixture thêm `MakeAt`, `ApplySum`.
+- Run (Docker Desktop phải khởi động lại): `go test ./bind/` PASS; `TestFuncValues3fa2c9` 2 lượt PASS; TestBindCallbacks/TestBindFuncs/TestCallbackRvalGIL PASS trên cả 5 backend. Kịch bản blocking[1] (8 thread × 3000 `Apply(lambda)`): cffi 3/3, pybindgen 3/3 "calls 24000 wrong 0", rc 0. Kịch bản blocking[2] (100000 × `Apply(f, i)`, best of 3): pybind11 4,85 µs, nanobind 3,76 µs, pybindgen 5,55 µs, cffi 17,26 µs (máy local chậm hơn platform khoảng 2×: pybindgen platform 2,9 µs).
+- Push: description `ea393280…`, test.patch `c85a0a13…`, solution.patch `b6d54cf6…`; pull khớp 5 file. Verify Solution job `nx70ds854r4sj4d9kwzf4j71js8m33zw`, Solution Quality xếp hàng; verify local chạy song song.
+- Findings:
+  - [LOW] cffi vẫn ~17 µs mỗi lời gọi có truyền callable (mỗi lần tạo một `ffi.callback` mới) — evidence: `bench_probe.py` — platform chưa nêu.
+- Next: chờ verify local + platform.
+
+### [R8] verify local — solution v9 / test.patch v10 — 2026-12-14 11:20
+- Result: FAIL
+- Run: `verify.sh --repeat 2` → `checks/verify-2026-12-14-0956`: base không solution 1 fail / 57 (cả 2 lượt): `github.com/go-python/gopy/bind::TestPlainCFuncSupported`; base có solution 0 fail; new 0/56 không solution, 56/56 có solution; 0 flaky.
+- Findings:
+  - [HIGH] test.patch đổi kỳ vọng 4 case (Variadic, SliceArg, ComplexArg, StringResult) của `TestPlainCFuncSupported` sang true, nhưng test này chạy ở mode base, nên fail khi chưa có solution — evidence: `tests-base-1.xml`, `tests-base-2.xml` — fix: bỏ 4 case khỏi test base, chuyển sang test mới chạy ở mode new (cách đã dùng ở R2).
+- Ghi chú: bản này đã push; Verify Solution (base + solution) không bắt được lỗi, Verify Tests trên platform sẽ bắt. Chưa push lại để không làm Solution Quality đang chạy bị stale.
+- Next: sửa test.patch.
+
+### [R9] sửa test.patch — test.patch v11 — 2026-12-14 11:30
+- Sửa: `TestPlainCFuncSupported` bỏ 4 case kể trên (comment trỏ sang test mới); thêm `bind/funcvals_3fa2c9_test.go` `TestPlainCFuncValueArgs3fa2c9` (4 hàm đó phải được bind); `test.sh` mode base `-skip '^TestPlainCFuncValueArgs3fa2c9$'` cho ./bind, mode new chạy nó sau test example (không ảnh hưởng `FAILED_PKG` của package example). `solution.patch` không đổi.
+- Next: verify local; đợi Solution Quality đang chạy rồi push gộp.
+
+### [R8] platform Verify Solution — solution v9 / test.patch v10 — 2026-12-14 11:40
+- Result: FAIL; Solution Quality không chạy lượt mới.
+- Job `nx70ds854r4sj4d9kwzf4j71js8m33zw`, JSON `checks/sq-2026-12-14-b.json`. Nguyên văn: "./test.sh base must have no failed or errored tests on the base repo (test.patch only). Skips are allowed for flaky tests, but failures and errors are not. Problematic tests (1): github.com/go-python/gopy/bind::TestPlainCFuncSupported (failed)".
+- Reference result (verify local R8): match.
+- Next: push test.patch v11 (R9): test.patch `5639bfeb…`, solution.patch `b6d54cf6…` (không đổi), description `ea393280…`; pull khớp 5 file; Verify Solution job `nx73tt62m8n7p89cmab1g9hjyx8m2aas`, Solution Quality xếp hàng; verify local v13 đang chạy.
+
+### [R9] verify local — solution v9 / test.patch v11 — 2026-12-14 12:00
+- Result: PASS
+- Run: `verify.sh --repeat 2` → `checks/verify-2026-12-14-1003`: base 57 pass (1 skip có sẵn) có/không solution; new 0/57 không solution, 57/57 có solution (56 test example + `TestPlainCFuncValueArgs3fa2c9`); 0 flaky.
+- Findings: không có.
+- Next: chờ Verify Solution + Solution Quality trên platform.
+
+### [R9] platform Verify Solution + Solution Quality — solution v9 / test.patch v11 — 2026-12-14 12:40
+- Result: PASS
+- Verify Solution PASS (job `nx73tt62m8n7p89cmab1g9hjyx8m2aas`): "Solution satisfies the verify_solution contract. p2p: 56 tests, f2p: 57 tests. Harbor oracle passed." Solution Quality PASS (job `nx7037pzed2mm26se7kqhs147s8m21kw`, JSON `checks/sq-2026-12-14-c.json`): "Found 0 blocking issues and 5 non-blocking issues."
+- Findings (non-blocking):
+  - [LOW] notBlocking[0] với riêng solution, `TestCallbackRvalGIL` (`Label`) và `TestBindCallbacks` ("zero value if refused") fail trên cffi/pybind11/nanobind — evidence: "`GOPY_BACKEND=cffi go test -run 'TestCallbackRvalGIL|TestBindCallbacks' .` fails" — ghi chú: test.patch đã cập nhật `_examples/callbacks/test_callback_rval.py`, `_examples/callbacks/test.py` và `main_test.go` theo hành vi mới; reviewer chỉ xét solution.
+  - [LOW] notBlocking[1] nhận diện closure qua `(*[2]uintptr)(unsafe.Pointer(&f))[1]`.
+  - [LOW] notBlocking[2] mỗi lần đăng ký callable thêm một lần gọi qua biên (`GopyTakeReleasedPyFunc`) — evidence: "On cffi … `Apply(f, i)` with a Python callback costs 10.4 us/call against 2.72 us/call before the change (pybindgen 2.77 vs 0.90, pybind11 3.40 vs 0.77, nanobind 3.16 vs 0.55)".
+  - [LOW] notBlocking[3] vòng chờ 1 ms × 1000 lúc thoát (hằng số cứng).
+  - [LOW] notBlocking[4] method của func type tra handle hai lần (`_ = vifc`).
+- Reference result (verify local R9 PASS): match.
+- Counts: HIGH 0, MEDIUM 0, LOW 5
+- Next: các check còn lại trên version này (Verify Tests, Verify Flakiness, Reward Hacking, Test Quality đang stale; Task Prompt Quality PASS 12-12 không stale), prechecks + Scope Gate stale — chờ người dùng.
+
+### [R9] platform Test Quality (TQ1) — solution v9 / test.patch v11 — 2026-12-14 13:30
+- Result: FAIL (2 blocking, 4 non-blocking)
+- Job `nx7f92th3btqxqk1y5ky4ze9018m3axs`, JSON `checks/tq-2026-12-14.json`: "Found 2 blocking fairness issues and 4 non-blocking." (lượt trước 12-12 trên bản cũ: PASS, 0 blocking / 3 non-blocking.)
+- Findings:
+  - [HIGH] blocking[0] thiếu test func value chờ callable Python chạy trên goroutine khác — evidence: "A solution whose generated `__call__` for func values skips the PyEval_SaveThread/PyEval_RestoreThread pair … passes all tests, yet with `func Async() …` the python call `m.Async()(lambda x: x + 1)` hangs forever under GOPY_BACKEND=capi and pybindgen" — fix (platform): thêm `Async` vào fixture và một dòng pycallables.py mong 2.
+  - [HIGH] blocking[1] thiếu test giải phóng callable khi Go không còn giữ — evidence: "A solution that registers each python callable in a module-level table … and never removes it passes every test, yet after `for i in range(200): funcvals.Apply(F(), i)` … all 200 callables are still alive" — fix (platform): đếm weakref còn sống sau `Keep(None)`, `gc.collect()`, `funcvals.GC()` và một lời gọi Go, mong 0.
+  - [LOW] notBlocking[0] `except TypeError: pass` của `test_callback_rval.py` không phân biệt backend — fix: chỉ chấp nhận TypeError trên cffi/pybind11/nanobind.
+  - [LOW] notBlocking[1] `TestPlainCFuncValueArgs3fa2c9` gọi hàm nội bộ `funcSupported`; nên kiểm qua gopy build với `func([]int)`, `func(complex128)`, `func() string`.
+  - [LOW] notBlocking[2] harness riêng (TestMain, `writeGoMod` chép lại, danh sách backend tự viết) trong `_examples/` mà `go list ./...` bỏ qua.
+  - [LOW] notBlocking[3] tiến trình con chờ `called.wait(60)` theo thời gian thực, goroutine `CallKeptForever` chạy tới khi thoát.
+- Counts: HIGH 2, MEDIUM 0, LOW 4
+- Next: sửa test.
+
+### [R10] sửa test theo TQ1 — test.patch v12 — 2026-12-14 13:50
+- Sửa: fixture thêm `Async()`; `pycallables.py` thêm "func value waiting on another goroutine: 2" và "callables still alive after Go let go of them: 0" (200 callable qua `Apply`, `Keep(None)`, lặp tối đa 500 lần `gc.collect()` + `funcvals.GC()` + một lời gọi `Apply` rồi đếm weakref, dừng khi về 0); `test_callback_rval.py` chỉ nuốt TypeError khi `GOPY_BACKEND` là cffi/pybind11/nanobind (notBlocking[0]). `solution.patch` không đổi. Không sửa notBlocking[1]–[3].
+- Run: `TestFuncValues3fa2c9` 3 lượt × 5 backend PASS; `TestCallbackRvalGIL` PASS trên pybindgen, cffi.
+- Push: test.patch `69ce5985…`, pull khớp 5 file; Verify Solution job `nx7atz50jjv9ccn71p12z439d98m2cj6`, Test Quality xếp hàng; verify local chạy song song. Solution Quality (PASS 12-14) thành stale vì nội dung đổi.
+- Next: chờ platform + verify local; review test độc lập (`work/review-tq/`) đang chạy trên test.patch v11.
+
+### [R10] dừng theo yêu cầu người dùng — 2026-12-14 14:00
+- Result: PARTIAL
+- Đã dừng: verify local trên test.patch v12, vòng chờ kết quả platform, review test độc lập (`work/review-tq/`, chưa xong).
+- Còn chạy trên platform (không huỷ): Verify Solution job `nx7atz50jjv9ccn71p12z439d98m2cj6` và Test Quality xếp hàng sau, trên test.patch v12 / solution v9.
+- Next: đọc kết quả Test Quality khi tiếp tục.

@@ -7,7 +7,7 @@
 - Title: Support Go func values as Python callables in gopy bindings
 - Language: go — Category: feature_request
 - Challenge ID: kh7bhj8ssft2hqmb9p0mkc8yfx8kshny — https://shipd.ai/quests/olympus/challenges/kh7bhj8ssft2hqmb9p0mkc8yfx8kshny (ghi đè bản nháp goawk cũ đã archive, theo yêu cầu người dùng)
-- Trạng thái: solution v7 + test.patch v8 (platform v0) — Verify Solution PASS, Solution Quality PASS (SQ4, 2026-12-11, 0 blocking / 2 non-blocking). Còn: Reward Hacking, Test Quality, Verify Flakiness/Verify Tests trên version này; F1/F2 của review lượt 2 chưa sửa.
+- Trạng thái: solution v9 + test.patch v11 (gốc là bản platform 2026-12-14) — Verify Solution PASS, Solution Quality PASS (2026-12-14, 0 blocking / 5 non-blocking). Stale: prechecks, Scope Gate, Verify Tests/Flakiness, Reward Hacking, Test Quality.
 
 ## Description
 v3 (2026-12-11): người dùng tự viết 2 đoạn đầu; chỉ thay dấu `—` (U+2014, 2 chỗ) bằng dấu phẩy; đoạn 3 (oracle 5 backend) giữ từ v2. 278 từ, chỉ ASCII. v2 lưu ở `description.v2.md`.

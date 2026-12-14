@@ -13,22 +13,56 @@ index c48873c..845549e 100644
  
  ## Installation
 diff --git a/bind/cffi_build.py b/bind/cffi_build.py
-index 68c3283..c7cc233 100644
+index 68c3283..441da38 100644
 --- a/bind/cffi_build.py
 +++ b/bind/cffi_build.py
-@@ -154,6 +154,11 @@ def wrapper(name, ret, params, cargs):
+@@ -32,15 +32,15 @@ class Module(object):
+         self.header = inc.strip('"')
+ 
+     def add_function(self, name, ret, params, *a, **kw):
+-        self.funcs.append((name, ret, params))
++        self.funcs.append((name, ret, params, kw.get("keep_callbacks")))
+ 
+     def generate(self):
+         here = os.path.dirname(os.path.abspath(__file__))
+         with open(os.path.join(here, self.header)) as f:
+             typedefs, cdefs, cargs = go_decls(f.read())
+         out = [MODULE_HEAD.replace("@CDEFS@", repr("\n".join(typedefs + list(cdefs.values()))))]
+-        for name, ret, params in self.funcs:
+-            out.append(wrapper(name, ret, params, cargs.get(name)))
++        for name, ret, params, keep in self.funcs:
++            out.append(wrapper(name, ret, params, cargs.get(name), keep))
+         # Slice_byte's converters exchange a raw pointer+length instead of a
+         # PyObject* (see gen_slice.go); they are recognized by name here
+         # rather than recorded via add_function, since their python bodies
+@@ -117,10 +117,12 @@ def go_decls(header):
+     return typedefs, decls, cargs
+ 
+ 
+-def wrapper(name, ret, params, cargs):
++def wrapper(name, ret, params, cargs, keep=None):
+     """Returns the python source of the function name, which calls the cgo
+     export of that name; cargs is the C type name of each of the export's
+-    parameters (see go_decls), or None if cgo doesn't export it.
++    parameters (see go_decls), or None if cgo doesn't export it.  keep, if
++    set, names the parameter whose value the ffi.callbacks made for the call
++    are kept under in _gopy_cbs (see <id>_FromCallable in gen_functype.go).
+     """
+     names = [p[1] for p in params]
+     sig = ", ".join(names)
+@@ -154,6 +156,11 @@ def wrapper(name, ret, params, cargs):
              args.append("_index(%s)" % pname)
          else:
              args.append(pname)
-+    if name.endswith("_FromCallable") and "pyid" in names:
++    if keep is not None:
 +        # Go keeps the func value made from the callable: so does python, its
-+        # ffi.callback, until go.func_handle's registry lets go of pyid
++        # ffi.callback, until go.func_handle's registry lets go of the id
 +        cbs = ["_cb_" + p[1] for p in params if p[0].startswith("callback:")]
-+        setup.append("    _gopy_cbs[pyid] = (%s,)" % ", ".join(cbs))
++        setup.append("    _gopy_cbs[%s] = (%s,)" % (keep, ", ".join(cbs)))
      body = ["def %s(%s):" % (name, sig)] + setup + ["    _r = _lib.%s(%s)" % (name, ", ".join(args))]
      if ret == "char*":
          body.append("    _r = _dec(_r)")
-@@ -174,9 +179,9 @@ def callback_setup(pname, ctype, argn):
+@@ -174,9 +181,9 @@ def callback_setup(pname, ctype, argn):
      ffi.callback, for the C signature in ctype
      ("callback:<result or void>(<parameter types>)", see callbackSig.pyType
      in callback.go).
@@ -41,7 +75,7 @@ index 68c3283..c7cc233 100644
  
      If the callable raises, cffi prints the traceback and returns 0 to Go.
      """
-@@ -225,6 +230,16 @@ _ffi = cffi.FFI()
+@@ -225,6 +232,16 @@ _ffi = cffi.FFI()
  _ffi.cdef(@CDEFS@)
  _path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "@NAME@_go@LIBEXT@")
  _lib = _ffi.dlopen(_path)
@@ -59,7 +93,7 @@ index 68c3283..c7cc233 100644
  # ctypes never unloads, so this second handle keeps the library loaded until
  # the process exits, as for an extension module.
 diff --git a/bind/cffi_callback.go b/bind/cffi_callback.go
-index 145b906..daac174 100644
+index 145b906..d115085 100644
 --- a/bind/cffi_callback.go
 +++ b/bind/cffi_callback.go
 @@ -15,9 +15,11 @@ import (
@@ -77,7 +111,7 @@ index 145b906..daac174 100644
  //
  // Which callback types are supported, and how their parameters and result
  // cross, is shared with the C++ backends (see callback.go).
-@@ -27,12 +29,19 @@ import (
+@@ -27,12 +29,16 @@ import (
  func (cffiBackend) cbGoParam() string { return "unsafe.Pointer" }
  
  // cbPrologue keeps the function pointer as _cbfp_<anm>, and opens the
@@ -94,14 +128,11 @@ index 145b906..daac174 100644
 +// the ffi.callback itself, with the registered callable.
 +func (cffiBackend) cbRelease(anm string) string { return "_cbs_" + anm + ".close" }
 +
-+// cbDecls returns nothing: the trampolines are all cffi needs.
-+func (cffiBackend) cbDecls() string { return "" }
-+
  // cbLit returns a closure that calls the function pointer through
  // trampoline n while _cbs_<anm> is open, and otherwise does nothing (and
  // returns the zero value).
 diff --git a/bind/gen.go b/bind/gen.go
-index 99ef005..dd2bcb6 100644
+index 99ef005..bfee498 100644
 --- a/bind/gen.go
 +++ b/bind/gen.go
 @@ -62,7 +62,7 @@ static inline PyObject* gopy_build_bool(uint8_t val) {
@@ -113,10 +144,14 @@ index 99ef005..dd2bcb6 100644
  }
  static inline PyObject* gopy_build_uint64(uint64_t val) {
  	return Py_BuildValue("K", val);
-@@ -424,6 +424,89 @@ class GoClass(object):
+@@ -424,6 +424,96 @@ class GoClass(object):
  # use go.nil for nil pointers 
  nil = GoClass()
  
++# go is this module, for the code generated for the types it defines, which
++# names the go module as the other modules do
++go = sys.modules[__name__]
++
 +class GoFunc(GoClass):
 +	"""GoFunc is the base class of the wrappers of Go func values: calling one calls the Go func"""
 +	_gotype = ''    # the Go type
@@ -149,8 +184,11 @@ index 99ef005..dd2bcb6 100644
 +
 +def _func_forget(i):
 +	_py_funcs.pop(i, None)
-+	# what the backend keeps for Go to call it (cffi: its ffi.callback)
++	# what the backend keeps for Go to call it (cffi: its ffi.callback;
++	# pybind11, nanobind: its registry entry)
 +	getattr(_%[1]s, '_gopy_cbs', {}).pop(i, None)
++	if hasattr(_%[1]s, '_gopy_cb_forget'):
++		_%[1]s._gopy_cb_forget(i)
 +
 +def _func_take_released():
 +	while True:
@@ -203,7 +241,7 @@ index 99ef005..dd2bcb6 100644
  # need to explicitly initialize it
  def main():
  	global nil
-@@ -655,6 +738,8 @@ func (g *pyGen) genPre() {
+@@ -655,6 +745,8 @@ func (g *pyGen) genPre() {
  	}
  	g.genGoPreamble()
  	g.genPyBuildPreamble()
@@ -212,7 +250,7 @@ index 99ef005..dd2bcb6 100644
  	if !NoMake {
  		g.genMakefile()
  	}
-@@ -732,6 +817,7 @@ func (g *pyGen) genGoPreamble() {
+@@ -732,6 +824,7 @@ func (g *pyGen) genGoPreamble() {
  		}
  	}
  	g.shim.genGoPreamble(g, pkgimport)
@@ -367,10 +405,10 @@ index 0814d93..4d486e7 100644
  			funCall = fmt.Sprintf("vifc.(%s).%s(%s)", symNm, fsym.GoName(), strings.Join(callArgs, ", "))
 diff --git a/bind/gen_functype.go b/bind/gen_functype.go
 new file mode 100644
-index 0000000..62326a1
+index 0000000..12669f2
 --- /dev/null
 +++ b/bind/gen_functype.go
-@@ -0,0 +1,368 @@
+@@ -0,0 +1,389 @@
 +// Copyright 2026-present, The go-python Authors.  All rights reserved.
 +// Use of this source code is governed by a BSD-style
 +// license that can be found in the LICENSE file.
@@ -450,6 +488,11 @@ index 0000000..62326a1
 +// __call__ and the methods of a named func type.
 +func (g *pyGen) genFuncType(sym *symbol) {
 +	clsNm := sym.pyPkgId(g.pkg.pkg)
++	if g.pkg == goPackage {
++		// a func type of a package outside the targeted ones: its class is
++		// defined in the go module itself
++		clsNm = sym.id
++	}
 +	sig := sym.gotyp.Underlying().(*types.Signature)
 +
 +	g.pywrap.Printf(`
@@ -511,7 +554,9 @@ index 0000000..62326a1
 +		g.genMethod(sym, call)
 +	}
 +
-+	if ntyp, ok := sym.gotyp.(*types.Named); ok && g.pkg != nil {
++	// the methods of a named func type of a package outside the targeted
++	// ones are not bound, as for the other external types
++	if ntyp, ok := sym.gotyp.(*types.Named); ok && g.pkg != nil && ntyp.Obj().Pkg() == g.pkg.pkg {
 +		sname := ntyp.Obj().Name()
 +		for i := 0; i < ntyp.NumMethods(); i++ {
 +			meth := ntyp.Method(i)
@@ -613,14 +658,24 @@ index 0000000..62326a1
 +	}
 +	g.gofile.Printf("var f %s = func(%s)%s {\n", sym.goname, strings.Join(params, ", "), result)
 +	g.gofile.Indent()
-+	g.gofile.Printf("runtime.KeepAlive(ref)\n")
++	// ref stays reachable until the call returns, so that its finalizer
++	// can't let python drop the callable while Go is still calling it
++	g.gofile.Printf("defer runtime.KeepAlive(ref)\n")
 +	g.gofile.Printf("%s_call(%s)\n", ret, strings.Join(args, ", "))
 +	g.gofile.Outdent()
 +	g.gofile.Printf("}\n")
 +	g.gofile.Printf("gopyKeepPyFunc(f, ref)\n")
 +	g.gofile.Outdent()
 +	g.gofile.Printf("}\n")
-+	g.pybuild.Printf("mod.add_function('%s', None, [%s, param('%s', 'pyid')])\n", fnm, pyArg, PyHandle)
++	keep := ""
++	if _, plainC := g.shim.(plainCShim); plainC {
++		// the module keeps what Go calls the callable through (cffi: its
++		// ffi.callback; C++: its registry entry) under the id pyid, for as
++		// long as Go holds the func value made from it, until go.py lets go
++		// of that id (see cffi_build.py, pybind11_build.py)
++		keep = ", keep_callbacks='pyid'"
++	}
++	g.pybuild.Printf("mod.add_function('%s', None, [%s, param('%s', 'pyid')]%s)\n", fnm, pyArg, PyHandle, keep)
 +}
 +
 +// goFuncValuesGo is the part of the cgo shim, the same for every backend,
@@ -641,6 +696,10 @@ index 0000000..62326a1
 +
 +// gopyFuncAddr returns the address of the closure of the func value f, which
 +// tells it apart from every other func value that is still alive, or 0.
++// Go func values are not comparable and reflect has no identity for them
++// (Value.Pointer gives the code, shared by every closure of one func
++// literal), so this reads the data word of the interface holding f, as the
++// gc toolchain lays it out.
 +func gopyFuncAddr(f interface{}) uintptr {
 +	v := reflect.ValueOf(f)
 +	if v.Kind() != reflect.Func || v.IsNil() {
@@ -938,10 +997,10 @@ index ebda25d..959b29d 100644
  	g.gofile.Printf("//export %s\n", cgoFn)
  	g.gofile.Printf("func %s(handle CGoHandle, %s) {\n", cgoFn, g.cgoParam("val", ret))
 diff --git a/bind/gen_type.go b/bind/gen_type.go
-index c96fbe2..cc57219 100644
+index c96fbe2..6b0d198 100644
 --- a/bind/gen_type.go
 +++ b/bind/gen_type.go
-@@ -19,8 +19,13 @@ func (g *pyGen) genType(sym *symbol, extTypes, pyWrapOnly bool) {
+@@ -19,8 +19,15 @@ func (g *pyGen) genType(sym *symbol, extTypes, pyWrapOnly bool) {
  		return
  	}
  
@@ -950,13 +1009,15 @@ index c96fbe2..cc57219 100644
 +		if !pyWrapOnly {
 +			g.genTypeHandleFunc(sym)
 +		}
-+		if !extTypes {
++		// a func type of a package outside the targeted ones gets its class
++		// in the go module, with the other external types' python wrappers
++		if !extTypes || pyWrapOnly {
 +			g.genFuncType(sym)
 +		}
  		return
  	}
  
-@@ -208,9 +213,12 @@ handle=A Go-side object is always initialized with an explicit handle=arg
+@@ -208,9 +215,12 @@ handle=A Go-side object is always initialized with an explicit handle=arg
  	g.pywrap.Outdent()
  	g.pywrap.Outdent()
  
@@ -1022,20 +1083,56 @@ index b7f1aab..cc2a8f6 100644
  	g.pywrap.Printf("\n")
  
 diff --git a/bind/nanobind_build.py b/bind/nanobind_build.py
-index 5f4e0b1..ddfaefb 100644
+index 5f4e0b1..b90aea2 100644
 --- a/bind/nanobind_build.py
 +++ b/bind/nanobind_build.py
-@@ -114,8 +114,7 @@ def wrapper(name, ret, params, callback_kinds):
+@@ -29,7 +29,7 @@ class Module(object):
+         self.header = inc.strip('"')
+ 
+     def add_function(self, name, ret, params, *a, **kw):
+-        self.funcs.append((name, ret, params))
++        self.funcs.append((name, ret, params, kw.get("keep_callbacks")))
+ 
+     def generate(self):
+         import os
+@@ -41,7 +41,7 @@ class Module(object):
+         # "gopy_cb_<i>" means the same thing on both sides without the two
+         # ever exchanging it.
+         callback_kinds = {}
+-        defs = [d for d in (wrapper(name, ret, params, callback_kinds) for name, ret, params in self.funcs) if d]
++        defs = [d for d in (wrapper(name, ret, params, callback_kinds, keep) for name, ret, params, keep in self.funcs) if d]
+         trampolines = "\n".join(callback_trampoline(ctype, i) for ctype, i in callback_kinds.items())
+         cpp = (
+             MODULE_TEMPLATE.replace("@HEADER@", self.header)
+@@ -83,7 +83,15 @@ ARG_CONV = {
+ }
+ 
+ 
+-def wrapper(name, ret, params, callback_kinds):
++def keep_key(keep):
++    """Returns the C++ expression for the registry handle of a callable: the
++    id that the parameter keep carries (go.py registers the callable under
++    it, and unregisters it through _gopy_cb_forget once Go lets go of the
++    func value made from it, see gen_functype.go)."""
++    return "PyLong_AsLongLong(%s.ptr())" % keep
++
++
++def wrapper(name, ret, params, callback_kinds, keep=None):
+     """Returns the m.def(...) call binding name, or "" if its signature
+     isn't supported yet (a raw PyObject*): the .cpp simply never binds it, so
+     calling it from python raises AttributeError instead of
+@@ -114,8 +122,8 @@ def wrapper(name, ret, params, callback_kinds):
              args.append("nb::handle " + pname)
              setup.append(
                  "gopy_arg_callable(%s.ptr(), %d);\n"
 -                "        int64_t _h_%s = gopy_cb_register(nb::borrow<nb::callable>(%s));\n"
 -                "        GopyCBGuard _g_%s{_h_%s};" % (pname, i + 1, pname, pname, pname, pname)
-+                "        int64_t _h_%s = gopy_cb_register(nb::borrow<nb::callable>(%s));" % (pname, i + 1, pname, pname)
++                "        int64_t _h_%s = %s;\n"
++                "        gopy_cb_register(_h_%s, nb::borrow<nb::callable>(%s));" % (pname, i + 1, pname, keep_key(keep), pname, pname)
              )
              call_args.append("_h_%s" % pname)
          else:
-@@ -232,6 +231,13 @@ def callback_trampoline(ctype, idx):
+@@ -232,6 +240,13 @@ def callback_trampoline(ctype, idx):
          # the GIL held for its own destructor -- declared the other way
          # around, gil would release it first, and fn would decref without it.
          'extern "C" %s gopy_cb_%d(int64_t h%s) {\n'
@@ -1049,7 +1146,7 @@ index 5f4e0b1..ddfaefb 100644
          "    nb::gil_scoped_acquire gil;\n"
          "    nb::callable fn;\n"
          "    try {\n"
-@@ -249,7 +255,7 @@ def callback_trampoline(ctype, idx):
+@@ -249,7 +264,7 @@ def callback_trampoline(ctype, idx):
          "    }\n"
          "    PyErr_Print();\n"
          "    return%s;\n"
@@ -1058,7 +1155,7 @@ index 5f4e0b1..ddfaefb 100644
      )
  
  
-@@ -260,7 +266,10 @@ MODULE_TEMPLATE = '''// python bindings for package @NAME@ using nanobind.
+@@ -260,7 +275,10 @@ MODULE_TEMPLATE = '''// python bindings for package @NAME@ using nanobind.
  #include <cstdint>
  #include <cstdlib>
  #include <cstring>
@@ -1069,7 +1166,7 @@ index 5f4e0b1..ddfaefb 100644
  #include <string>
  #include <unordered_map>
  
-@@ -303,15 +312,47 @@ static inline void _check() {
+@@ -303,20 +321,49 @@ static inline void _check() {
      throw nb::python_error();
  }
  
@@ -1084,16 +1181,16 @@ index 5f4e0b1..ddfaefb 100644
  // nanobind_build.py) look it up by handle each time Go calls back in.
  static std::mutex gopy_cb_mutex;
 -static std::unordered_map<int64_t, nb::callable> gopy_cb_registry;
+-static int64_t gopy_cb_next = 1;
 +// Never destroyed: callables Go still holds when the process exits must
 +// not be dropped after the interpreter is gone.
 +static auto& gopy_cb_registry = *new std::unordered_map<int64_t, nb::callable>();
- static int64_t gopy_cb_next = 1;
- 
++
 +// Set when the interpreter starts to exit (gopy_at_exit, registered with
 +// atexit by the module): from then on, Go's calls into a registered callable
 +// and its releases leave Python alone, since a thread that takes the GIL
 +// while the interpreter finalizes is ended by CPython, and C++ frames can't
-+// unwind through that.  gopy_inflight counts the calls and releases that
++// unwind through that.  gopy_inflight counts the calls that
 +// got in before, which gopy_at_exit lets finish first.
 +static std::atomic<bool> gopy_exiting{false};
 +static std::atomic<int> gopy_inflight{0};
@@ -1106,7 +1203,8 @@ index 5f4e0b1..ddfaefb 100644
 +    }
 +    ~GopyInflight() { gopy_inflight.fetch_sub(1); }
 +};
-+
+ 
+-static int64_t gopy_cb_register(nb::callable fn) {
 +// Runs, with the GIL held, as the interpreter starts to exit: refuses new
 +// calls, and gives those already in (waiting for the GIL, maybe) up to a
 +// second to finish.
@@ -1118,10 +1216,15 @@ index 5f4e0b1..ddfaefb 100644
 +    }
 +}
 +
- static int64_t gopy_cb_register(nb::callable fn) {
++static void gopy_cb_register(int64_t h, nb::callable fn) {
      std::lock_guard<std::mutex> lock(gopy_cb_mutex);
-     int64_t h = gopy_cb_next++;
-@@ -324,17 +365,20 @@ static void gopy_cb_unregister(int64_t h) {
+-    int64_t h = gopy_cb_next++;
+     gopy_cb_registry[h] = std::move(fn);
+-    return h;
+ }
+ 
+ static void gopy_cb_unregister(int64_t h) {
+@@ -324,17 +371,8 @@ static void gopy_cb_unregister(int64_t h) {
      gopy_cb_registry.erase(h);
  }
  
@@ -1132,18 +1235,7 @@ index 5f4e0b1..ddfaefb 100644
 -    int64_t h;
 -    ~GopyCBGuard() { gopy_cb_unregister(h); }
 -};
-+// Unregisters the handle h once Go no longer holds the func value made from
-+// it: Go's finalizer calls this, on a thread that doesn't hold the GIL, which
-+// dropping the callable needs.
-+extern "C" void gopy_cb_release(int64_t h) {
-+    GopyInflight inflight;
-+    if (!inflight.ok || !Py_IsInitialized()) {
-+        return;
-+    }
-+    nb::gil_scoped_acquire gil;
-+    gopy_cb_unregister(h);
-+}
- 
+-
 -// Looks up the callable registered under h, or returns false if the call it
 -// was passed to has already returned (h was never valid, or was already
 -// unregistered).  The caller must already hold the GIL (see
@@ -1152,10 +1244,12 @@ index 5f4e0b1..ddfaefb 100644
  // callback_trampoline in nanobind_build.py for why it acquires that itself,
  // rather than here).
  static bool gopy_cb_lookup(int64_t h, nb::callable& out) {
-@@ -350,6 +394,7 @@ static bool gopy_cb_lookup(int64_t h, nb::callable& out) {
+@@ -350,6 +388,9 @@ static bool gopy_cb_lookup(int64_t h, nb::callable& out) {
  @CALLBACK_TRAMPOLINES@
  
  NB_MODULE(_@NAME@, m) {
++    // go.py lets go of a callable Go no longer holds (see gen_functype.go)
++    m.def("_gopy_cb_forget", [](int64_t h) { gopy_cb_unregister(h); });
 +    nb::module_::import_("atexit").attr("register")(nb::cpp_function(&gopy_at_exit));
      // plainCShim.genBytesFuncs (plainc.go) always exports these 4 for the
      // built-in byte slice, regardless of whether the package uses []byte;
@@ -1174,10 +1268,10 @@ index cf346c6..9618c8d 100644
  			return ""
  		}
 diff --git a/bind/plainc.go b/bind/plainc.go
-index 8a209fc..375de20 100644
+index 8a209fc..9caf3e5 100644
 --- a/bind/plainc.go
 +++ b/bind/plainc.go
-@@ -32,10 +32,16 @@ type callbackABI interface {
+@@ -32,6 +32,10 @@ type callbackABI interface {
  	// as the argument named anm, ahead of the call cbLit's result is
  	// passed to.
  	cbPrologue(anm string) string
@@ -1188,22 +1282,31 @@ index 8a209fc..375de20 100644
  	// cbLit returns a Go func literal, of the callback type cb describes,
  	// that calls the callable passed as the argument named anm through
  	// trampoline n (gopy_cb_<n>, see pyGen.trampoline).
- 	cbLit(cb *callbackSig, n int, anm string) string
-+	// cbDecls returns any other C declarations the cgo preamble needs.
-+	cbDecls() string
- 	// cbTrampolines returns the C code for the cgo preamble that lets Go
- 	// call each of cbs, numbered gopy_cb_<index>.
- 	cbTrampolines(cbs []*callbackSig) string
-@@ -59,7 +65,7 @@ func (plainCShim) genGoPreamble(g *pyGen, pkgimport string) {
- 
- // finishGo writes the callback trampolines in place of trampolinesKey.
- func (s plainCShim) finishGo(g *pyGen) {
--	b := bytes.Replace(g.gofile.buf.Bytes(), []byte(trampolinesKey), []byte(s.cb.cbTrampolines(g.cbs)), 1)
-+	b := bytes.Replace(g.gofile.buf.Bytes(), []byte(trampolinesKey), []byte(s.cb.cbDecls()+s.cb.cbTrampolines(g.cbs)), 1)
- 	g.gofile.buf = bytes.NewBuffer(b)
+@@ -68,18 +72,16 @@ func (plainCShim) pyGenerate(g *pyGen) string {
  }
  
-@@ -120,19 +126,22 @@ func (plainCShim) complexParts(sym *symbol) (string, bool) {
+ // funcSupported rejects a raw PyObject* (complex64/128, which
+-// genComplexFunc handles in a narrow case, and a callback argument of a type
+-// callbackSig doesn't handle), rather than emit a signature referencing the
+-// CPython C API, which would fail to even compile under goPreamblePlainC.
++// genComplexFunc handles in a narrow case), rather than emit a signature
++// referencing the CPython C API, which would fail to even compile under
++// goPreamblePlainC.  A func-typed argument crosses as a handle whatever its
++// type: only a python callable for a type callbackSig doesn't handle is
++// refused, by go.func_handle (see genFuncType).
+ func (plainCShim) funcSupported(g *pyGen, args, res []*Var) bool {
+ 	for _, arg := range args {
+ 		sarg := current.symtype(arg.GoType())
+ 		switch {
+ 		case sarg == nil:
+-		case sarg.isSignature():
+-			if g.callbackSig(sarg) == nil {
+-				return false
+-			}
+ 		case sarg.cpyname == "PyObject*":
+ 			return false
+ 		}
+@@ -120,19 +122,22 @@ func (plainCShim) complexParts(sym *symbol) (string, bool) {
  	return "", false
  }
  
@@ -1231,7 +1334,7 @@ index 8a209fc..375de20 100644
  func (s plainCShim) callbackArg(g *pyGen, anm string, sym *symbol) string {
  	cb := g.callbackSig(sym)
  	return s.cb.cbLit(cb, g.trampoline(cb), anm)
-@@ -254,6 +263,9 @@ func (g *pyGen) cgoToGo(sym *symbol, name string) string {
+@@ -254,6 +259,9 @@ func (g *pyGen) cgoToGo(sym *symbol, name string) string {
  	if _, ok := g.shim.complexParts(sym); ok {
  		return sym.goname + "PyToGoPlainC(" + name + "_re, " + name + "_im)"
  	}
@@ -1241,7 +1344,7 @@ index 8a209fc..375de20 100644
  	if sym.py2go != "" {
  		return sym.py2go + "(" + name + ")" + sym.py2goParenEx
  	}
-@@ -399,8 +411,8 @@ func GopyFreeString(s *C.char) {
+@@ -399,8 +407,8 @@ func GopyFreeString(s *C.char) {
  }
  
  // gopyCallbackScope guards a python callback passed to Go, which only exists
@@ -1252,7 +1355,7 @@ index 8a209fc..375de20 100644
  type gopyCallbackScope struct {
  	mu   sync.RWMutex
  	done bool
-@@ -410,7 +422,7 @@ func (s *gopyCallbackScope) enter() bool {
+@@ -410,7 +418,7 @@ func (s *gopyCallbackScope) enter() bool {
  	s.mu.RLock()
  	if s.done {
  		s.mu.RUnlock()
@@ -1262,20 +1365,56 @@ index 8a209fc..375de20 100644
  	}
  	return true
 diff --git a/bind/pybind11_build.py b/bind/pybind11_build.py
-index 9ced20a..73d1c23 100644
+index 9ced20a..5336ef4 100644
 --- a/bind/pybind11_build.py
 +++ b/bind/pybind11_build.py
-@@ -112,8 +112,7 @@ def wrapper(name, ret, params, callback_kinds):
+@@ -28,7 +28,7 @@ class Module(object):
+         self.header = inc.strip('"')
+ 
+     def add_function(self, name, ret, params, *a, **kw):
+-        self.funcs.append((name, ret, params))
++        self.funcs.append((name, ret, params, kw.get("keep_callbacks")))
+ 
+     def generate(self):
+         import os
+@@ -39,7 +39,7 @@ class Module(object):
+         # same first-seen order Go numbered them in, so "gopy_cb_<i>" means
+         # the same thing on both sides without the two ever exchanging it.
+         callback_kinds = {}
+-        defs = [d for d in (wrapper(name, ret, params, callback_kinds) for name, ret, params in self.funcs) if d]
++        defs = [d for d in (wrapper(name, ret, params, callback_kinds, keep) for name, ret, params, keep in self.funcs) if d]
+         trampolines = "\n".join(callback_trampoline(ctype, i) for ctype, i in callback_kinds.items())
+         cpp = (
+             MODULE_TEMPLATE.replace("@HEADER@", self.header)
+@@ -81,7 +81,15 @@ ARG_CONV = {
+ }
+ 
+ 
+-def wrapper(name, ret, params, callback_kinds):
++def keep_key(keep):
++    """Returns the C++ expression for the registry handle of a callable: the
++    id that the parameter keep carries (go.py registers the callable under
++    it, and unregisters it through _gopy_cb_forget once Go lets go of the
++    func value made from it, see gen_functype.go)."""
++    return "PyLong_AsLongLong(%s.ptr())" % keep
++
++
++def wrapper(name, ret, params, callback_kinds, keep=None):
+     """Returns the m.def(...) call binding name, or "" if its signature
+     isn't supported yet (a raw PyObject*): the .cpp simply never binds it, so
+     calling it from python raises AttributeError instead of
+@@ -112,8 +120,8 @@ def wrapper(name, ret, params, callback_kinds):
              args.append("py::handle " + pname)
              setup.append(
                  "gopy_arg_callable(%s.ptr(), %d);\n"
 -                "        int64_t _h_%s = gopy_cb_register(py::reinterpret_borrow<py::function>(%s));\n"
 -                "        GopyCBGuard _g_%s{_h_%s};" % (pname, i + 1, pname, pname, pname, pname)
-+                "        int64_t _h_%s = gopy_cb_register(py::reinterpret_borrow<py::function>(%s));" % (pname, i + 1, pname, pname)
++                "        int64_t _h_%s = %s;\n"
++                "        gopy_cb_register(_h_%s, py::reinterpret_borrow<py::function>(%s));" % (pname, i + 1, pname, keep_key(keep), pname, pname)
              )
              call_args.append("_h_%s" % pname)
          else:
-@@ -218,6 +217,13 @@ def callback_trampoline(ctype, idx):
+@@ -218,6 +226,13 @@ def callback_trampoline(ctype, idx):
          # the GIL held for its own destructor -- declared the other way
          # around, gil would release it first, and fn would decref without it.
          'extern "C" %s gopy_cb_%d(int64_t h%s) {\n'
@@ -1289,7 +1428,7 @@ index 9ced20a..73d1c23 100644
          "    py::gil_scoped_acquire gil;\n"
          "    py::function fn;\n"
          "    try {\n"
-@@ -235,7 +241,7 @@ def callback_trampoline(ctype, idx):
+@@ -235,7 +250,7 @@ def callback_trampoline(ctype, idx):
          "    }\n"
          "    PyErr_Print();\n"
          "    return%s;\n"
@@ -1298,7 +1437,7 @@ index 9ced20a..73d1c23 100644
      )
  
  
-@@ -246,7 +252,10 @@ MODULE_TEMPLATE = '''// python bindings for package @NAME@ using pybind11.
+@@ -246,7 +261,10 @@ MODULE_TEMPLATE = '''// python bindings for package @NAME@ using pybind11.
  #include <cstdint>
  #include <cstdlib>
  #include <cstring>
@@ -1309,7 +1448,7 @@ index 9ced20a..73d1c23 100644
  #include <string>
  #include <unordered_map>
  
-@@ -289,15 +298,47 @@ static inline void _check() {
+@@ -289,20 +307,49 @@ static inline void _check() {
      throw py::error_already_set();
  }
  
@@ -1324,16 +1463,16 @@ index 9ced20a..73d1c23 100644
  // pybind11_build.py) look it up by handle each time Go calls back in.
  static std::mutex gopy_cb_mutex;
 -static std::unordered_map<int64_t, py::function> gopy_cb_registry;
+-static int64_t gopy_cb_next = 1;
 +// Never destroyed: callables Go still holds when the process exits must
 +// not be dropped after the interpreter is gone.
 +static auto& gopy_cb_registry = *new std::unordered_map<int64_t, py::function>();
- static int64_t gopy_cb_next = 1;
- 
++
 +// Set when the interpreter starts to exit (gopy_at_exit, registered with
 +// atexit by the module): from then on, Go's calls into a registered callable
 +// and its releases leave Python alone, since a thread that takes the GIL
 +// while the interpreter finalizes is ended by CPython, and C++ frames can't
-+// unwind through that.  gopy_inflight counts the calls and releases that
++// unwind through that.  gopy_inflight counts the calls that
 +// got in before, which gopy_at_exit lets finish first.
 +static std::atomic<bool> gopy_exiting{false};
 +static std::atomic<int> gopy_inflight{0};
@@ -1346,7 +1485,8 @@ index 9ced20a..73d1c23 100644
 +    }
 +    ~GopyInflight() { gopy_inflight.fetch_sub(1); }
 +};
-+
+ 
+-static int64_t gopy_cb_register(py::function fn) {
 +// Runs, with the GIL held, as the interpreter starts to exit: refuses new
 +// calls, and gives those already in (waiting for the GIL, maybe) up to a
 +// second to finish.
@@ -1358,10 +1498,15 @@ index 9ced20a..73d1c23 100644
 +    }
 +}
 +
- static int64_t gopy_cb_register(py::function fn) {
++static void gopy_cb_register(int64_t h, py::function fn) {
      std::lock_guard<std::mutex> lock(gopy_cb_mutex);
-     int64_t h = gopy_cb_next++;
-@@ -310,17 +351,20 @@ static void gopy_cb_unregister(int64_t h) {
+-    int64_t h = gopy_cb_next++;
+     gopy_cb_registry[h] = std::move(fn);
+-    return h;
+ }
+ 
+ static void gopy_cb_unregister(int64_t h) {
+@@ -310,17 +357,8 @@ static void gopy_cb_unregister(int64_t h) {
      gopy_cb_registry.erase(h);
  }
  
@@ -1372,18 +1517,7 @@ index 9ced20a..73d1c23 100644
 -    int64_t h;
 -    ~GopyCBGuard() { gopy_cb_unregister(h); }
 -};
-+// Unregisters the handle h once Go no longer holds the func value made from
-+// it: Go's finalizer calls this, on a thread that doesn't hold the GIL, which
-+// dropping the callable needs.
-+extern "C" void gopy_cb_release(int64_t h) {
-+    GopyInflight inflight;
-+    if (!inflight.ok || !Py_IsInitialized()) {
-+        return;
-+    }
-+    py::gil_scoped_acquire gil;
-+    gopy_cb_unregister(h);
-+}
- 
+-
 -// Looks up the callable registered under h, or returns false if the call it
 -// was passed to has already returned (h was never valid, or was already
 -// unregistered).  The caller must already hold the GIL (see
@@ -1392,19 +1526,21 @@ index 9ced20a..73d1c23 100644
  // callback_trampoline in pybind11_build.py for why it acquires that itself,
  // rather than here).
  static bool gopy_cb_lookup(int64_t h, py::function& out) {
-@@ -336,6 +380,7 @@ static bool gopy_cb_lookup(int64_t h, py::function& out) {
+@@ -336,6 +374,9 @@ static bool gopy_cb_lookup(int64_t h, py::function& out) {
  @CALLBACK_TRAMPOLINES@
  
  PYBIND11_MODULE(_@NAME@, m) {
++    // go.py lets go of a callable Go no longer holds (see gen_functype.go)
++    m.def("_gopy_cb_forget", [](int64_t h) { gopy_cb_unregister(h); });
 +    py::module_::import("atexit").attr("register")(py::cpp_function(&gopy_at_exit));
      // plainCShim.genBytesFuncs (plainc.go) always exports these 4 for the
      // built-in byte slice, regardless of whether the package uses []byte;
      // they exchange a raw pointer+length rather than a PyObject*, same as
 diff --git a/bind/pybind11_callback.go b/bind/pybind11_callback.go
-index 4d05161..d8ca157 100644
+index 4d05161..7987f23 100644
 --- a/bind/pybind11_callback.go
 +++ b/bind/pybind11_callback.go
-@@ -17,10 +17,9 @@ import (
+@@ -17,10 +17,10 @@ import (
  // static C++ trampoline exists per callback signature, shared by every
  // callable of that shape, and the actual py::function is looked up from a
  // registry by handle each time Go calls back in (see MODULE_TEMPLATE and
@@ -1412,13 +1548,14 @@ index 4d05161..d8ca157 100644
 -// handle around the call (there, not here) is what makes a callback stop
 -// working once the python call it was passed to returns, playing the same
 -// role gopyCallbackScope plays for cffi.
-+// callback_trampoline in pybind11_build.py).  The handle stays registered
-+// until Go no longer holds the func value made from it (see gen_functype.go):
-+// cbRelease's func then unregisters it, through gopy_cb_release.
++// callback_trampoline in pybind11_build.py).  The handle is the id go.py
++// registered the callable under (see gen_functype.go), and stays registered
++// until go.py lets go of that id, once Go no longer holds the func value
++// made from it (_gopy_cb_forget, with the GIL held).
  //
  // The parameter/result type rules are shared with cffi (callbackSig in
  // callback.go): the same Go types are supported, crossing as the same
-@@ -33,9 +32,7 @@ import (
+@@ -33,9 +33,7 @@ import (
  func (cxxBackend) cbGoParam() string { return "CGoHandle" }
  
  // cbPrologue keeps the handle as _cbh_<anm>, so that cbLit's closure still
@@ -1429,18 +1566,12 @@ index 4d05161..d8ca157 100644
  func (cxxBackend) cbPrologue(anm string) string {
  	return fmt.Sprintf("_cbh_%[1]s := %[1]s\n", anm)
  }
-@@ -64,6 +61,15 @@ func (cxxBackend) cbLit(cb *callbackSig, n int, anm string) string {
+@@ -64,6 +62,9 @@ func (cxxBackend) cbLit(cb *callbackSig, n int, anm string) string {
  	return fmt.Sprintf("func(%s)%s {\n%s%s\n}", strings.Join(decl, ", "), result, strings.Join(pre, ""), call)
  }
  
-+// cbRelease returns a func that unregisters the handle _cbh_<anm>.
-+func (cxxBackend) cbRelease(anm string) string {
-+	return fmt.Sprintf("func() { C.gopy_cb_release(C.int64_t(_cbh_%s)) }", anm)
-+}
-+
-+// cbDecls declares gopy_cb_release, defined in the .cpp as the trampolines
-+// are (see cbTrampolines).
-+func (cxxBackend) cbDecls() string { return "extern void gopy_cb_release(int64_t h);\n" }
++// cbRelease returns nil: go.py unregisters the handle itself.
++func (cxxBackend) cbRelease(anm string) string { return "nil" }
 +
  // cbTrampolines writes extern declarations only, so the C compiler accepts
  // calls to a function it never sees defined: the trampolines themselves are
@@ -1505,7 +1636,7 @@ index 5c77de4..fc0bb4b 100644
  	s := "_saved_thread := C.PyEval_SaveThread()\n"
  	if deferRestore {
 diff --git a/bind/symbols.go b/bind/symbols.go
-index fa0e031..3a44d07 100644
+index fa0e031..50a8962 100644
 --- a/bind/symbols.go
 +++ b/bind/symbols.go
 @@ -7,6 +7,7 @@ package bind
@@ -1618,7 +1749,7 @@ index fa0e031..3a44d07 100644
 +func funcIdName(idn string) string {
 +	h := fnv.New32a()
 +	h.Write([]byte(idn))
-+	r := strings.NewReplacer("func(", "Func_", ")", "_", ",", "", " ", "_", ".", "_", "...", "Ellipsis_")
++	r := strings.NewReplacer("func(", "Func_", ")", "_", ",", "", " ", "_", "...", "Ellipsis_", ".", "_")
 +	idn = r.Replace(idn)
 +	b := []byte(idn)
 +	for i, c := range b {

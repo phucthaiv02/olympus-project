@@ -89,6 +89,7 @@ Mức độ: HIGH (chặn, phải sửa) / MEDIUM (reviewer có thể bắt, nê
 | R25 | platform agent runs trên description d3 (2/4 Orion xong, đọc trajectory) | 2026-12-11 | d3 + test v8 + sq4 | PARTIAL (2 Orion: 31/31 test mới, fail do regression) | 1 | 0 | 0 | |
 | R25 | platform agent runs d3: 4/4 Orion xong | 2026-12-11 | d3 + test v8 + sq4 | Orion 1/4 PASS (25%) | 0 | 0 | 0 | |
 | R25 | FP check (local) run Orion rd7561 | 2026-12-11 | d3 + test v8 + sq4 | PASS (legitimate, không FP) | 0 | 0 | 3 | |
+| R26 | platform agent runs: phân tích 10 run trên bản test/solution hiện tại (đọc test-log, junit, eval) | 2026-12-14 | d3 + test `735746bb` + solution `af0c176f` | FAIL tiêu chí (0/9 giải; 1 Vega còn chạy) | 1 | 2 | 1 | |
 
 ## Entries
 
@@ -1305,5 +1306,35 @@ Tóm tắt: 7 vòng, blocking 3 → 2 → 1 → 1 → 1 → 1 → 0. Test mới 
 - Không kiểm: target ngoài linux/amd64; MakeFunc làm callback C; build -dce/c-shared; không chạy hidden test của run trên nhiều seed (verify trên platform đã có).
 - Counts: HIGH 0, MEDIUM 0, LOW 3
 - Next: tiêu chí còn thiếu: ≥ 4 run Vega trên d3 (Orion 1/4 đã đạt). Trial QA sau khi đủ run.
+- Reference result:
+- Agreement:
+
+### [R26] platform agent runs — phân tích 10 run trên bản hiện tại — description d3 + test `735746bb` + solution `af0c176f` (platform v0) — 2026-12-14
+- Result: FAIL theo Submission criteria (0/9 run xong giải; Vega `rd733z7zrpfwg3gp2szyw1gxz18m1f12` còn chạy). Run do người dùng khởi chạy.
+- Inputs: `shipd problems pull` → `work/pull-now/`: description giống d3, Dockerfile/task.json không đổi; **test.patch và solution.patch khác bản d3 (v8/sq4) và khác cả bản local chưa push** (`work/test.patch.local-unpushed`, `work/solution.patch.local-sq7`). Lần sửa này không có entry trong log. Test mới so với v8: thêm `armabi` (ARM 32/64 so IR với clang), `convert_b81c2e_test.go` (TestReflectConvertsAUnionAsTheCompilerDoes, TestConvertingBetweenUnionTypesKeepsTheBytes, TestWritingAMemberLeavesTheBytesAfterTheUnion), `reflcall_fd` (FloatFD); 38 test mới (trước là 31). Solution thêm `cl/compile.go`, `ssa/host_layout.go` và quy tắc trong doc: "A conversion or an assignment between them ... is accepted only when both lay out their fields alike ... Reflection agrees: `ConvertibleTo` and `AssignableTo` report true exactly in the first case." `shipd runs download` → `runs/<run>/`; tóm tắt bằng script inline (junit-new/junit-baseline, test-log, eval-result). Seq length Orion mới tính từ `steps[].metrics` (prompt+completion), tách cửa sổ ở bước system "Context compacted"; Vega không có metrics theo bước nên không tính được (tiêu chí không cần).
+- 4 run Orion `FAIL_UNVERIFIED` là **4 patch Orion đợt d3 chấm lại trên test mới** (md5 solution-patch trùng: rd783z7m = rd7561 (bản PASS_LEGITIMATE cũ), rd7afg5n = rd779wrt, rd7aq66t = rd7212gz, rd7d5fdg = rd75wfay; trajectory 5 bước, seq length trùng bản cũ). Không có eval-result.
+  | Run | Model | Verdict | Baseline | New | Test mới fail | Seq length (compact) |
+  |---|---|---|---|---|---|---|
+  | rd7422mk4cgasfrczw0w41khm98m05ap | Orion | FAIL_MISSED_REQUIREMENT | 2792/2792 | 35/38 | Convert, Writing, StructsHoldingUnions | 421.792 (1) |
+  | rd73wngw2yeeb3b7tey4a6gnz58m1pp6 | Orion | FAIL_MISSED_REQUIREMENT | 2792/2792 | 36/38 | Convert, Writing | 440.851 (1) |
+  | rd783z7m6r2yqcsgrggwqfqtgd8m01x3 (= rd7561) | Orion | FAIL_UNVERIFIED | 2792/2792 | 36/38 | Convert, Writing | 479.863 (1) |
+  | rd7afg5nyqanj09v81hmj5dreh8m0jp9 (= rd779wrt) | Orion | FAIL_UNVERIFIED | 531/2792 | 36/38 | Convert, Writing (+ regression stackRootOffsets) | 418.209 (1) |
+  | rd7aq66th85qtj9vkxys33sgpn8m0xmf (= rd7212gz) | Orion | FAIL_UNVERIFIED | 531/2792 | 36/38 | Convert, Writing (+ regression) | 403.356 (1) |
+  | rd7d5fdg9t437grf748357fas58m11xx (= rd75wfay) | Orion | FAIL_UNVERIFIED | 531/2792 | 37/38 | Convert (+ regression) | 449.556 (1) |
+  | rd79trrae7jk9528ejan14mty58m124w | Vega | FAIL_MISSED_REQUIREMENT | 2792/2792 | 35/38 | Convert, StructsHoldingUnions, AfterAFloat | không có số |
+  | rd7ejftekyxceh381mtyksm7s98m0hhw | Vega | FAIL_MISSED_REQUIREMENT | 2792/2792 | 33/38 | Convert, StructsHoldingUnions, DeclaredInFunctions, AfterAFloat, CCallsSmallAndOdd | không có số |
+  | rd70pxcsrh96rqm2ra7vnenqyh8m138c | Vega | FAIL_MISSED_REQUIREMENT | 2792/2792 | 35/38 | AfterAFloat, CCallsSmallAndOdd (KTwelve), UnionsOnLinuxARM | không có số |
+  (Convert = TestReflectConvertsAUnionAsTheCompilerDoes; Writing = TestWritingAMemberLeavesTheBytesAfterTheUnion; AfterAFloat = TestReflectCallWithAUnionAfterAFloat.)
+- Theo test (fail / 9 run): Convert 8/9 (6/6 Orion); Writing 5/9 (5/6 Orion, 0/3 Vega); StructsHoldingUnions 3/9; AfterAFloat 3/9 (3/3 Vega); CCallsSmallAndOdd 2/9 (Vega); ARM 1/9; DeclaredInFunctions 1/9. Regression `stackRootOffsets` chỉ còn ở 3 patch cũ; 2 Orion mới không regression.
+- Convert fail theo hai hướng ngược nhau: hướng 1 (5 run) coi union một field khác struct thường ("OneStruct and One: ConvertibleTo = false, false, want true, true", panic `reflect.Value.Convert`); hướng 2 (2 run) coi union như struct ("ValueStruct and Value: ConvertibleTo = true, true, want false, false"). Quy tắc kỳ vọng ("chỉ cho chuyển đổi khi hai bên xếp field giống nhau") chỉ có trong doc của reference, description không nói gì về conversion/assignability.
+- Writing fail cùng một kiểu ở 5 Orion: gán trực tiếp đúng, `reflect.Value.Set`/`SetUint` lên `U.T` ghi đè byte ngay sau union ("after reflect Set of U.T: ... Tail [230 9 9 9], want ... [9 9 9 9]"; `[3]ZU`: "B = 1, 228, 2, want 1, 4, 2"). `ZTail{B byte; Z [0]byte}` có cỡ Go 2 (padding sau mảng rỗng), `ZU` có cỡ 1 như C → reflect chép theo cỡ member. Lỗi nhất quán nội bộ thật (compiler và reflect cho kết quả khác nhau), thuộc "regardless of where that data type is used".
+- Nếu bỏ Convert: Orion vẫn 0/6 (5 fail Writing, rd7d5fdg regression); Vega 0/3. Nếu bỏ cả Convert lẫn Writing: rd73wng + rd783z giải → Orion 2/6 = 33% > 25%. Writing đang là test giữ Orion ≤ 25%.
+- Findings:
+  - [HIGH] fairness (rủi ro Trial QA "unfair fail") — TestReflectConvertsAUnionAsTheCompilerDoes đòi một quy ước của reference (ConvertibleTo/AssignableTo true chỉ khi union và struct xếp field giống nhau) mà description không nhắc; fail 8/9 run theo hai hướng ngược nhau → không suy ra được từ prompt — evidence: `test/cunion_4f7a/convert_b81c2e_test.go:24,27,43`, solution doc ("Reflection agrees: `ConvertibleTo` and `AssignableTo` report true exactly in the first case"), test-log các run.
+  - [MEDIUM] độ giải được — 0/9 giải; Vega fail 3–5 test mỗi run (AfterAFloat 3/3, StructsHoldingUnions 2/3); chỉ còn 1 Vega đang chạy; tiêu chí "Orion hoặc Vega giải ≥ 1" chưa đạt — evidence: bảng trên.
+  - [MEDIUM] fairness (biên) — Writing dựa vào ca rất hẹp (struct kết thúc bằng `[0]byte`, Go thêm padding); hợp lệ theo "regardless of where that data type is used" nhưng reviewer có thể coi là ca ngách — evidence: `convert_b81c2e_test.go:105-116`, kiểu `ZTail`/`ZU`.
+  - [LOW] fairness — `armabi` so IR linux/arm, linux/arm64 với clang, description không nói tới target khác; fail 1/9 — evidence: `armabi_b81c2e_test.go:36,38` (run rd70pxcs).
+- Counts: HIGH 1, MEDIUM 2, LOW 1
+- Next: quay về task generator (Mode B): bỏ TestReflectConvertsAUnionAsTheCompilerDoes (và phần reference chỉ phục vụ nó nếu muốn gọn), giữ Writing; ghi entry cho lần sửa test/solution chưa được log; sửa xong thì mọi check và run stale → chạy lại stage 2–6, quick check 1 run Orion, rồi batch.
 - Reference result:
 - Agreement:
