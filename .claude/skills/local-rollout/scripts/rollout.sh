@@ -38,9 +38,10 @@ while [ $# -gt 0 ]; do case "$1" in
 wpwd() { pwd -W 2>/dev/null || pwd; }
 HERE="$(cd "$(dirname "$0")" && wpwd)"
 TASK="$(cd "$TASK" && wpwd)"; REPO="$(cd "$REPO" && wpwd)"
-for f in task.json description.md Dockerfile; do [ -s "$TASK/$f" ] || { echo "thiếu $TASK/$f" >&2; exit 2; }; done
+. "$HERE/../../_shared/task_files.sh"; S="$(task_files_dir "$TASK")"   # pushed files: <task>/submission
+for f in task.json description.md Dockerfile; do [ -s "$S/$f" ] || { echo "thiếu $S/$f" >&2; exit 2; }; done
 [ -n "${ANTHROPIC_API_KEY:-}${CLAUDE_CODE_OAUTH_TOKEN:-}" ] || { echo "chưa có ANTHROPIC_API_KEY hoặc CLAUDE_CODE_OAUTH_TOKEN trong môi trường" >&2; exit 2; }
-grep -qE '"githubCommitHash" *: *"[0-9a-f]{40}"' "$TASK/task.json" || { echo "task.json thiếu githubCommitHash" >&2; exit 2; }
+grep -qE '"githubCommitHash" *: *"[0-9a-f]{40}"' "$S/task.json" || { echo "task.json thiếu githubCommitHash" >&2; exit 2; }
 
 slug=$(basename "$TASK" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9\n-' '-')
 C="rollout-$slug-$$"
@@ -51,10 +52,10 @@ log() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$OUT/summary.txt"; }
 # --- prompt -------------------------------------------------------------------
 TPL="$HERE/../prompt_template.md"
 if [ -s "$TPL" ] && grep -q '{{DESCRIPTION}}' "$TPL"; then
-  node -e 'const fs=require("fs");const [t,d]=process.argv.slice(1);process.stdout.write(fs.readFileSync(t,"utf8").replace("{{DESCRIPTION}}",fs.readFileSync(d,"utf8").trim()))' "$TPL" "$TASK/description.md" > "$OUT/prompt.md"
+  node -e 'const fs=require("fs");const [t,d]=process.argv.slice(1);process.stdout.write(fs.readFileSync(t,"utf8").replace("{{DESCRIPTION}}",fs.readFileSync(d,"utf8").trim()))' "$TPL" "$S/description.md" > "$OUT/prompt.md"
   [ -f "$TPL.verified" ] || log "CẢNH BÁO: prompt_template.md chưa được lấy từ trajectory thật của platform (chạy capture_prompt.js)"
 else
-  cp "$TASK/description.md" "$OUT/prompt.md"; log "CẢNH BÁO: không có prompt_template.md, dùng nguyên description"
+  cp "$S/description.md" "$OUT/prompt.md"; log "CẢNH BÁO: không có prompt_template.md, dùng nguyên description"
 fi
 
 # --- image của task (một image duy nhất, dùng chung với quality-check và fp-check) -------------

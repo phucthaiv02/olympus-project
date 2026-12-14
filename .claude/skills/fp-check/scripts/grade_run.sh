@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Grade agent runs on the current tests. usage: grade_run.sh <submission-dir> <run-dir>... [--modes "base new"] [--drop-regex RE]
+# Grade agent runs on the current tests. usage: grade_run.sh <task-dir> <run-dir>... [--modes "base new"] [--drop-regex RE]
 # --modes new skips the (slow) existing-suite run; base shows regressions in existing tests.
 # A run dir holds the run's workspace diff (first *.patch or *.diff found). Needs docker, a cloned repo dir in the
 # submission (see its Makefile 'clone'), Dockerfile, test.patch (adds test.sh <base|new>).
@@ -7,10 +7,11 @@ set -uo pipefail
 # Git Bash: docker gets C:/... paths and no MSYS path conversion (it mangles "-v /c/x:/out" into "C:\x;C")
 export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'
 wpwd() { pwd -W 2>/dev/null || pwd; }
-D="${1:?usage: grade_run.sh <submission-dir> <run-dir>... [--drop-regex RE]}"; shift
+D="${1:?usage: grade_run.sh <task-dir> <run-dir>... [--drop-regex RE]}"; shift
 RUNS=(); EXTRA=(); MODES="base new"
 while [ $# -gt 0 ]; do case "$1" in --modes) MODES="$2"; shift 2;; --drop-regex) EXTRA+=(--drop-regex "$2"); shift 2;; *) RUNS+=("$(cd "$1" && wpwd)"); shift;; esac; done
 D="$(cd "$D" && wpwd)"; HERE="$(cd "$(dirname "$0")" && wpwd)"
+. "$HERE/../../_shared/task_files.sh"; S="$(task_files_dir "$D")"   # test.patch: <task>/submission
 repo=$(cd "$D" && ls -d */.git 2>/dev/null | head -1 | xargs -r dirname)
 [ -n "$repo" ] || { echo "no cloned repo in $D"; exit 2; }
 OUT="$D/fp-grade-$(date +%F-%H%M)"; mkdir -p "$OUT"
@@ -37,7 +38,7 @@ for R in "${RUNS[@]}"; do
   name=$(basename "$R"); P=$(ls "$R"/*.patch "$R"/*.diff 2>/dev/null | head -1)
   [ -n "$P" ] || { echo "== $name: no patch found"; continue; }
   mkdir -p "$OUT/$name"
-  python3 -I "$HERE/strip_diff.py" "$P" "$OUT/$name/run.patch" --drop-from "$D/test.patch" "${EXTRA[@]}"
+  python3 -I "$HERE/strip_diff.py" "$P" "$OUT/$name/run.patch" --drop-from "$S/test.patch" "${EXTRA[@]}"
   echo "== $name"
   for mode in $MODES; do
     cat >"$OUT/$name/inner-$mode.sh" <<INNER
@@ -46,7 +47,7 @@ if git apply /out/run.patch >/out/apply.log 2>&1; then echo 'applied cleanly' >>
 git apply /in/test.patch || exit 97
 ulimit -s unlimited; chmod +x test.sh; ./test.sh --output_path /out/$mode.xml $mode
 INNER
-    docker run --rm --network none --user root -v "$D/test.patch:/in/test.patch:ro" -v "$OUT/$name:/out" "$TAG" bash -c "
+    docker run --rm --network none --user root -v "$S/test.patch:/in/test.patch:ro" -v "$OUT/$name:/out" "$TAG" bash -c "
       id model >/dev/null 2>&1 || useradd -m model; chown -R model /app /out 2>/dev/null
       su model -s /bin/bash -c 'bash /out/inner-$mode.sh'" >"$OUT/$name/$mode.log" 2>&1
     echo "  $mode (exit $?)"; summ "$OUT/$name/$mode.xml"

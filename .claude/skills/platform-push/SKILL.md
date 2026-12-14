@@ -5,7 +5,7 @@ description: Đẩy một task đã xong v1 (description, Dockerfile, test.patch
 
 # Platform push
 
-Mọi bước đều là lệnh script hoặc CLI `shipd` (`npm install -g @shipd-ai/cli`), không cần đọc code. Chạy trong thư mục task.
+Mọi bước đều là lệnh script hoặc CLI `shipd` (`npm install -g @shipd-ai/cli`), không cần đọc code. Chạy trong thư mục task. Bộ file push nằm ở `<task-dir>/submission/`; bố cục và cách đánh số phiên bản: `../_shared/task-layout.md`.
 
 ## 0. Điều kiện trước khi push
 
@@ -27,7 +27,7 @@ Lấy thông tin từ `TASK.md`:
 }
 ```
 
-Không ghi `githubIssueUrl`, vì issue là `ISSUE.md` ở local. CLI chỉ đọc đúng các tên file `task.json`, `description.md`, `Dockerfile`, `test.patch`, `solution.patch`; các file khác trong thư mục bị bỏ qua.
+Không ghi `githubIssueUrl`, vì issue là `ISSUE.md` ở local. CLI chỉ đọc đúng các tên file `task.json`, `description.md`, `Dockerfile`, `test.patch`, `solution.patch`; các file khác trong thư mục bị bỏ qua. Các file này nằm trong `<task-dir>/submission/` (chọn bằng `version.sh stage`), và `task.json` cũng ở đó.
 
 ## 2. Kiểm ở local (phải PASS hết)
 
@@ -46,7 +46,7 @@ bash $Q/verify.sh <task-dir> --repeat 3                                  # base 
   - Dockerfile dùng base image olympus, `WORKDIR /app`, kết thúc bằng `CMD ["/bin/bash"]`, không chạy test;
   - hai patch apply sạch tại commit.
 - Có FAIL thì sửa rồi chạy lại cả ba lệnh. Không push khi còn FAIL. WARN thì đọc và ghi lý do chấp nhận vào log.
-- Lưu output vào `checks/local-<YYYY-MM-DD>.txt`, kèm `sha256sum task.json description.md Dockerfile test.patch solution.patch`, để chứng minh nội dung push đúng là nội dung đã kiểm.
+- Lưu output vào `checks/local-<YYYY-MM-DD>.txt`, kèm `sha256sum` của 5 file trong `submission/` và các phiên bản ghi trong `submission/README.md`, để chứng minh nội dung push đúng là nội dung đã kiểm.
 
 ## 3. Đăng nhập
 
@@ -54,9 +54,9 @@ Chạy `shipd whoami`. Nếu chưa đăng nhập, dừng lại và nhờ ngườ
 
 ## 4. Push
 
-- Nếu `TASK.md` chưa có Challenge ID: `shipd problems create -d <task-dir> --json`. Ghi `Challenge ID` và URL `https://shipd.ai/quests/olympus/challenges/<id>` vào `TASK.md`.
-- Nếu đã có: `shipd problems push <id> -d <task-dir> --json`. Nếu bị từ chối vì version đã khóa, báo người dùng và dừng.
-- Kiểm tra lại nội dung trên platform: `shipd problems pull <id> -d <thư-mục-tạm>`, rồi `diff` 5 file với bản local. Phải giống hệt nhau.
+- Nếu `TASK.md` chưa có Challenge ID: `shipd problems create -d <task-dir>/submission --json`. Ghi `Challenge ID` và URL `https://shipd.ai/quests/olympus/challenges/<id>` vào `TASK.md`.
+- Nếu đã có: `shipd problems push <id> -d <task-dir>/submission --json`. Nếu bị từ chối vì version đã khóa, báo người dùng và dừng. Push xong chạy `bash .claude/skills/_shared/version.sh pushed <task-dir> <platform-version-id>`.
+- Kiểm tra lại nội dung trên platform: `shipd problems pull <id> -d <thư-mục-tạm>`, rồi `diff` 5 file với `submission/`. Phải giống hệt nhau.
 
 ## 5. Prechecks
 

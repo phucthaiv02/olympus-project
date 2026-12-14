@@ -2,8 +2,9 @@
 # Static gate for a task submission folder (prompt, test.patch, solution.patch, Dockerfile). Prints PASS/WARN/FAIL lines, exits 1 on any FAIL.
 set -u
 . "$(cd "$(dirname "$0")" && pwd)/../../_shared/desc_limits.env"
-D="${1:?usage: static_gate.sh <submission-dir>}"
-cd "$D" || exit 2
+D="${1:?usage: static_gate.sh <task-dir>}"
+. "$(cd "$(dirname "$0")" && pwd)/../../_shared/task_files.sh"
+cd "$(task_files_dir "$D")" || exit 2   # <task>/submission when present
 fail=0
 f() { echo "FAIL  $*"; fail=1; }
 w() { echo "WARN  $*"; }

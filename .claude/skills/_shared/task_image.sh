@@ -3,7 +3,7 @@
 # the same way the platform builds one image and uses it for the checks and every agent rollout.
 #
 # usage: task_image.sh <task-dir> [--repo <clone>] [--pull]
-#   <task-dir>  holds Dockerfile and (normally) task.json with githubCommitHash
+#   <task-dir>  task folder; Dockerfile and task.json (githubCommitHash) are read from <task-dir>/submission/ if it exists
 #   --repo      the repo clone to build from (default: the first <task-dir>/*/.git)
 #   --pull      pull the base image again before computing the key (base images are :latest)
 # stdout: the image tag, nothing else. Progress goes to stderr. Writes <task-dir>/image.json and,
@@ -37,7 +37,8 @@ while [ $# -gt 0 ]; do case "$1" in
   --pull) PULL=1; shift;;
   *) die "unknown arg $1";; esac; done
 D="$(wpath "$D")" || die "no task dir"
-[ -s "$D/Dockerfile" ] || die "missing $D/Dockerfile"
+. "$HERE/task_files.sh"; S="$(task_files_dir "$D")"   # pushed files live in <task>/submission
+[ -s "$S/Dockerfile" ] || die "missing $S/Dockerfile"
 if [ -z "$REPO" ]; then
   r=$(cd "$D" && ls -d */.git 2>/dev/null | head -1)
   [ -n "$r" ] || die "no repo clone in $D (pass --repo)"
@@ -46,17 +47,17 @@ fi
 REPO="$(wpath "$REPO")" || die "repo clone not found"
 
 sha=""
-[ -s "$D/task.json" ] && sha=$(tr -d '\r\n' < "$D/task.json" | grep -oE '"githubCommitHash" *: *"[0-9a-f]{40}"' | grep -oE '[0-9a-f]{40}')
+[ -s "$S/task.json" ] && sha=$(tr -d '\r\n' < "$S/task.json" | grep -oE '"githubCommitHash" *: *"[0-9a-f]{40}"' | grep -oE '[0-9a-f]{40}')
 if [ -z "$sha" ]; then sha=$(git -C "$REPO" rev-parse HEAD) || die "cannot read HEAD of $REPO"; log "no githubCommitHash in task.json, using clone HEAD $sha"; fi
 git -C "$REPO" cat-file -e "$sha^{commit}" 2>/dev/null || die "commit $sha is not in $REPO (fetch it first)"
 
-base=$(tr -d '\r' < "$D/Dockerfile" | awk 'toupper($1)=="FROM"{for(i=2;i<=NF;i++) if ($i !~ /^--/) {print $i; exit}}')
+base=$(tr -d '\r' < "$S/Dockerfile" | awk 'toupper($1)=="FROM"{for(i=2;i<=NF;i++) if ($i !~ /^--/) {print $i; exit}}')
 [ -n "$base" ] || die "no FROM in Dockerfile"
 if [ "$PULL" = 1 ] || ! docker image inspect "$base" >/dev/null 2>&1; then
   log "pull $base"; docker pull -q --platform linux/amd64 "$base" >&2 || die "cannot pull $base"
 fi
 base_id=$(docker image inspect --format '{{.Id}}' "$base") || die "cannot inspect $base"
-df_hash=$(tr -d '\r' < "$D/Dockerfile" | sha256sum | cut -c1-64)
+df_hash=$(tr -d '\r' < "$S/Dockerfile" | sha256sum | cut -c1-64)
 key=$(printf '%s\n%s\n%s\n%s\n' "$POLICY" "$sha" "$df_hash" "$base_id" | sha256sum | cut -c1-12)
 slug=$(basename "$D" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9\n-' '-')
 REPO_NAME="olympus-task-$slug"; TAG="$REPO_NAME:$key"
@@ -67,7 +68,7 @@ else
   log "build $TAG (commit ${sha:0:12})"
   docker image inspect "$BUILDER" >/dev/null 2>&1 || docker build -q -t "$BUILDER" "$HERE/builder" >&2 || die "cannot build $BUILDER"
   if ! MSYS_NO_PATHCONV=1 docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
-       -v "$REPO:/src:ro" -v "$D/Dockerfile:/in/Dockerfile:ro" \
+       -v "$REPO:/src:ro" -v "$S/Dockerfile:/in/Dockerfile:ro" \
        -e SHA="$sha" -e TAG="$TAG" -e SLUG="$slug" -e DFH="$df_hash" "$BUILDER" bash -c '
     set -e; git config --global --add safe.directory "*"; git config --global core.autocrlf false
     git init -q /w; cd /w

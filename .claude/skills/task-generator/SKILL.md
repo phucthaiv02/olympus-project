@@ -139,7 +139,7 @@ Các script nằm trong `.claude/skills/task-generator/scripts/`. Ghi từng bư
 
 ### Cổng đủ điều kiện trước khi viết v1
 
-Rút từ `CHECKLIST.md` mục 1, 2 và 6 (các lỗi thật của những task trước). Một ứng viên chưa qua cổng thì chưa viết `TASK.md`; mỗi dòng ghi PASS/RISK/DROP kèm bằng chứng vào `TASK.md`.
+Rút từ `docs/CHECKLIST.md` mục 1, 2 và 6 (các lỗi thật của những task trước). Một ứng viên chưa qua cổng thì chưa viết `TASK.md`; mỗi dòng ghi PASS/RISK/DROP kèm bằng chứng vào `TASK.md`.
 
 | # | Câu hỏi | DROP hoặc RISK khi |
 |---|---|---|
@@ -220,7 +220,7 @@ Chuyển mỗi finding thành một thay đổi, nhưng giữ nguyên repo, comm
 
 1. Viết `description_vi.md` bằng tiếng Việt.
 2. Dịch và chạy bước kiểm tra tự động: `uv run --no-project .claude/skills/task-generator/scripts/make_description.py description_vi.md --out description.md --title "<title>"`. Máy không có `uv` thì chạy cùng script bằng `python`.
-3. Đọc bản tiếng Anh để tìm lỗi nghĩa. Sửa ở bản tiếng Việt rồi dịch lại. Chỉ sửa tay những chỗ gtx dịch sai nghĩa (theo `CHECKLIST.md` mục 2); giữ bản gtx thô ở `desc-vi/description.gtx-raw.md` và ghi các chỗ đã sửa tay vào `TASK.md`. gtx dịch tệ với câu dài và thuật ngữ "hợp nhất"; chia câu ngắn trước khi sửa tay.
+3. Đọc bản tiếng Anh để tìm lỗi nghĩa. Sửa ở bản tiếng Việt rồi dịch lại. Chỉ sửa tay những chỗ gtx dịch sai nghĩa (theo `docs/CHECKLIST.md` mục 2); giữ bản gtx thô ở `desc-vi/description.gtx-raw.md` và ghi các chỗ đã sửa tay vào `TASK.md`. gtx dịch tệ với câu dài và thuật ngữ "hợp nhất"; chia câu ngắn trước khi sửa tay.
 4. Liệt kê các mệnh đề yêu cầu (giới hạn ở `.claude/skills/_shared/desc_limits.env`; `make_description.py` đã báo sẵn số từ và số mệnh đề gần đúng).
 5. Đọc lại với vai người giải chỉ có repo: có làm được mà không phải đoán không?
 
@@ -241,9 +241,10 @@ Quy tắc:
 
 ## Output
 
-Trong một thư mục đặt tên theo task (kebab-case), ghi:
+Trong `tasks/draft/<slug>/` (slug kebab-case; bố cục: `../_shared/task-layout.md`), ghi:
 - `ISSUE.md`;
-- `description_vi.md` và `description.md`. Khi sinh lại, giữ bản cũ thành `.vN.md`;
+- `desc-vi/description_vi.md` và description tiếng Anh. Lưu description tiếng Anh thành phiên bản mới bằng `version.sh save <task> description <file>` rồi `version.sh stage`; bản cũ nằm sẵn trong `version/description/`. Bản tiếng Việt cũ giữ thành `desc-vi/description_vi.vN.md` với N trùng số phiên bản tiếng Anh;
+- `README.md` (repo, commit, ngôn ngữ, category, trạng thái, Challenge ID khi có) và `submission/task.json`;
 - `TASK.md`, gồm:
   - URL repo, SHA đầy đủ 40 ký tự của commit, issue URL để trống;
   - slot của repo lúc chọn (`all_used/all_cap`, `mine_used/mine_cap`) và ngày kiểm, lấy từ `slots.sh usable`;

@@ -4,13 +4,15 @@ Instructions here apply to this project and are shared with team members.
 
 ## Context
 
+Bố cục repo: `docs/` (tài liệu platform, checklist, ghi chú), `tasks/{draft,accepted,rejected}/<slug>/` (mỗi task một thư mục), `misc/` (dữ liệu và công cụ phụ không phải tài liệu), `REPO-SLOTS.csv` ở gốc (skill `slot-check` dùng). Trong một task: `submission/` là bộ file push lên platform (mọi skill đọc file từ đây), `version/` chứa mọi phiên bản đã đánh số (Dockerfile, description: `vN`; test, solution: `vX.Y.Z` với X = Dockerfile, Y = description), `README.md` là thông tin task. Chi tiết và lệnh `version.sh`: `.claude/skills/_shared/task-layout.md`.
+
 ## Workflow
 
 Mỗi task đi qua pipeline theo thứ tự, mỗi stage phải PASS mới sang stage sau:
 
 | # | Stage | Ai chạy | PASS khi | Ghi vào log |
 |---|---|---|---|---|
-Quy trình theo docs platform cập nhật ngày 2026-12-09 (`OLYMPUS.md` = trang Creating Challenges, `PROCESS.md` = trang The Process). Platform chạy theo thứ tự: Prechecks → Scope Gate → Build → Quality checks (3 bước) → Agent rollouts → Trial QA → Submit. Không còn FP check riêng, Auto Review hay review của người: submit xong là được chấp nhận và trả tiền ngay, nên mọi thứ phải đúng trước khi submit.
+Quy trình theo docs platform cập nhật ngày 2026-12-09 (`docs/OLYMPUS.md` = trang Creating Challenges, `docs/PROCESS.md` = trang The Process). Platform chạy theo thứ tự: Prechecks → Scope Gate → Build → Quality checks (3 bước) → Agent rollouts → Trial QA → Submit. Không còn FP check riêng, Auto Review hay review của người: submit xong là được chấp nhận và trả tiền ngay, nên mọi thứ phải đúng trước khi submit.
 
 | # | Stage | Ai chạy | PASS khi | Ghi vào log |
 |---|---|---|---|---|
@@ -44,7 +46,7 @@ Quy tắc chạy:
 
 ## Check log
 
-- Mỗi task có một file log riêng, đặt trong thư mục của task: `<thư-mục-task>/CHECK-LOG.md` (ví dụ `jedi-overload-arguments/CHECK-LOG.md`). Không gộp nhiều task vào một file. Chưa có file thì tạo từ phần header trong `.claude/skills/quality-check/references/severity-and-log.md`.
+- Mỗi task có một file log riêng, đặt trong thư mục của task: `<thư-mục-task>/CHECK-LOG.md` (ví dụ `tasks/draft/gopy-func-values/CHECK-LOG.md`). Không gộp nhiều task vào một file. Chưa có file thì tạo từ phần header trong `.claude/skills/quality-check/references/severity-and-log.md`.
 - **Mọi stage đều ghi log**, kể cả stage do người hoặc platform chạy, và kể cả lượt bị bỏ dở (ghi rõ phần chưa chạy). Mỗi lượt là một entry ở cuối mục "Entries" kèm một dòng trong bảng tóm tắt; entry có Round (vòng), tên stage, version, Result (PASS / FAIL / PARTIAL), Next (sang stage nào hoặc quay về task generator vì lý do gì). Agent chạy skill hoặc stage nào thì agent đó ghi entry; stage do người chạy thì agent ghi hộ từ kết quả người dùng đưa.
 - Mỗi finding có đúng một mức độ HIGH / MEDIUM / LOW và một dòng bằng chứng (lệnh, file:dòng, probe id, câu trích hoặc nguyên văn từ platform). Không ghi finding không có bằng chứng. Với kết quả platform, quy đổi mức độ của platform sang HIGH/MEDIUM/LOW và giữ nguyên văn gốc trong phần bằng chứng.
 - Không sửa entry cũ. Chỉ điền hai dòng `Reference result` và `Agreement` (và cột "Đối chiếu" trong bảng) khi có kết quả độc lập để đối chiếu: stage 6 đối chiếu stage 2, stage 9 (Trial QA) đối chiếu stage 8.

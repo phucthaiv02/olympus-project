@@ -25,7 +25,7 @@ Details, typical failures and fixes for each check: `references/checks.md`. Lang
 
 ## Workflow
 
-1. **Collect the pieces and the language.** Folder with `Dockerfile`, prompt (`description.md`/`task.md`), `test.patch`, `solution.patch`, and the repo checked out at the pinned commit. If something is missing, say what, and still do every check that doesn't need it.
+1. **Collect the pieces and the language.** In this repo the pieces sit in `<task>/submission/` (layout: `../_shared/task-layout.md`; the scripts take `<task>` and read from there). Folder with `Dockerfile`, prompt (`description.md`/`task.md`), `test.patch`, `solution.patch`, and the repo checked out at the pinned commit. If something is missing, say what, and still do every check that doesn't need it.
 
 2. **Static gate** (seconds): `scripts/static_gate.sh <dir>`. Checks prompt size, forbidden commands in the test runner (installs, error-swallowing), hash suffixes on new test paths, Dockerfile pinning, and that the patches apply to a clean checkout. Fix every FAIL first.
 

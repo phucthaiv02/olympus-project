@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Usage: local_prechecks.sh <task-dir> [<repo-clone-at-commit>] [--existing]
+#   Kiểm các file trong <task-dir>/submission/ (nếu có), đúng thư mục truyền cho shipd -d.
 #   --existing: task đã có trên platform (đẩy bản cập nhật); slot chỉ còn là cảnh báo.
 # Kiểm ở local những gì prechecks của platform kiểm, trước khi push:
 #   task.json, description.md, Dockerfile, test.patch, solution.patch (đúng tên file CLI shipd đọc).
@@ -10,7 +11,9 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 . "$HERE/../../_shared/desc_limits.env"
 existing=0; args=(); for a in "$@"; do [ "$a" = "--existing" ] && existing=1 || args+=("$a"); done
 D="${args[0]:?usage: local_prechecks.sh <task-dir> [repo-clone] [--existing]}"; REPO="${args[1]:-}"
-cd "$D" || exit 2
+[ -n "$REPO" ] && REPO="$(cd "$REPO" && pwd)"
+. "$HERE/../../_shared/task_files.sh"
+cd "$(task_files_dir "$D")" || exit 2   # <task>/submission: the files shipd pushes
 fail=0
 f() { echo "FAIL  $*"; fail=1; }
 w() { echo "WARN  $*"; }

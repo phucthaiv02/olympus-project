@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Checks 1-3: tests fail without solution, solution passes all, no flakiness. Runs in an isolated container.
-# usage: verify.sh <submission-dir> [--repeat N] [--new-pkg PATTERN]...
+# usage: verify.sh <task-dir> [--repeat N] [--new-pkg PATTERN]...
 # Language-agnostic: relies only on test.sh <base|new> emitting junit. Needs: docker, a cloned repo dir (see Makefile 'clone'), test.patch containing test.sh, solution.patch.
 set -uo pipefail
 # Git Bash: docker gets C:/... paths and no MSYS path conversion (it mangles "-v /c/x:/out" into "C:\x;C")
@@ -15,6 +15,7 @@ while [ $# -gt 0 ]; do case "$1" in
 HERE="$(cd "$(dirname "$0")" && wpwd)"
 cd "$D" || exit 2
 D=$(wpwd)
+. "$HERE/../../_shared/task_files.sh"; S="$(task_files_dir "$D")"   # test.patch/solution.patch: <task>/submission
 repo=$(ls -d */.git 2>/dev/null | head -1 | xargs -r dirname)
 [ -n "$repo" ] || { echo "no cloned repo here; run: make clone"; exit 2; }
 OUT="$D/checks/verify-$(date +%F-%H%M)"; mkdir -p "$OUT"
@@ -33,7 +34,7 @@ git apply /patches/test.patch || exit 97
 ulimit -s unlimited
 chmod +x test.sh; ./test.sh --output_path /out/$(basename "$xml") $mode
 INNER
-  docker run --rm --network none --user root -v "$D:/patches:ro" -v "$OUT:/out" "$TAG" bash -c "
+  docker run --rm --network none --user root -v "$S:/patches:ro" -v "$OUT:/out" "$TAG" bash -c "
     id model >/dev/null 2>&1 || useradd -m model; chown -R model /app /out 2>/dev/null
     su model -s /bin/bash -c 'bash /out/inner-$label-$mode-$n.sh'" >"$OUT/$label-$mode-$n.log" 2>&1
   echo "      $label/$mode/run$n exit=$?"
