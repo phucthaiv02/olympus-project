@@ -1,0 +1,257 @@
+diff --git a/lib/thymeleaf/src/main/java/org/thymeleaf/standard/StandardDialect.java b/lib/thymeleaf/src/main/java/org/thymeleaf/standard/StandardDialect.java
+index 54845c887..3aae67f63 100644
+--- a/lib/thymeleaf/src/main/java/org/thymeleaf/standard/StandardDialect.java
++++ b/lib/thymeleaf/src/main/java/org/thymeleaf/standard/StandardDialect.java
+@@ -638,7 +638,7 @@ public static Set<IProcessor> createStandardProcessorsSet(final String dialectPr
+         processors.add(new StandardAssertTagProcessor(TemplateMode.TEXT, dialectPrefix));
+         processors.add(new StandardCaseTagProcessor(TemplateMode.TEXT, dialectPrefix));
+         processors.add(new StandardEachTagProcessor(TemplateMode.TEXT, dialectPrefix));
+-        // No th:fragment attribute in text modes: no fragment selection available!
++        processors.add(new StandardFragmentTagProcessor(TemplateMode.TEXT, dialectPrefix));
+         processors.add(new StandardIfTagProcessor(TemplateMode.TEXT, dialectPrefix));
+         // No th:include to be added here, as it is already deprecated since 3.0
+         processors.add(new StandardInlineTextualTagProcessor(TemplateMode.TEXT, dialectPrefix));
+@@ -690,7 +690,7 @@ public static Set<IProcessor> createStandardProcessorsSet(final String dialectPr
+         processors.add(new StandardAssertTagProcessor(TemplateMode.JAVASCRIPT, dialectPrefix));
+         processors.add(new StandardCaseTagProcessor(TemplateMode.JAVASCRIPT, dialectPrefix));
+         processors.add(new StandardEachTagProcessor(TemplateMode.JAVASCRIPT, dialectPrefix));
+-        // No th:fragment attribute in text modes: no fragment selection available!
++        processors.add(new StandardFragmentTagProcessor(TemplateMode.JAVASCRIPT, dialectPrefix));
+         processors.add(new StandardIfTagProcessor(TemplateMode.JAVASCRIPT, dialectPrefix));
+         // No th:include to be added here, as it is already deprecated since 3.0
+         processors.add(new StandardInlineTextualTagProcessor(TemplateMode.JAVASCRIPT, dialectPrefix));
+@@ -742,7 +742,7 @@ public static Set<IProcessor> createStandardProcessorsSet(final String dialectPr
+         processors.add(new StandardAssertTagProcessor(TemplateMode.CSS, dialectPrefix));
+         processors.add(new StandardCaseTagProcessor(TemplateMode.CSS, dialectPrefix));
+         processors.add(new StandardEachTagProcessor(TemplateMode.CSS, dialectPrefix));
+-        // No th:fragment attribute in text modes: no fragment selection available!
++        processors.add(new StandardFragmentTagProcessor(TemplateMode.CSS, dialectPrefix));
+         processors.add(new StandardIfTagProcessor(TemplateMode.CSS, dialectPrefix));
+         // No th:include to be added here, as it is already deprecated since 3.0
+         processors.add(new StandardInlineTextualTagProcessor(TemplateMode.CSS, dialectPrefix));
+diff --git a/lib/thymeleaf/src/main/java/org/thymeleaf/templateparser/text/AbstractTextTemplateParser.java b/lib/thymeleaf/src/main/java/org/thymeleaf/templateparser/text/AbstractTextTemplateParser.java
+index 4df741044..eef7dc9d9 100644
+--- a/lib/thymeleaf/src/main/java/org/thymeleaf/templateparser/text/AbstractTextTemplateParser.java
++++ b/lib/thymeleaf/src/main/java/org/thymeleaf/templateparser/text/AbstractTextTemplateParser.java
+@@ -81,9 +81,7 @@ public void parseStandalone(
+         // ownerTemplate CAN be null if this is a first-level template
+         Validate.notNull(template, "Template cannot be null");
+         Validate.notNull(resource, "Template Resource cannot be null");
+-        Validate.isTrue(templateSelectors == null || templateSelectors.isEmpty(),
+-                        "Template selectors cannot be specified for a template using a TEXT template mode: template " +
+-                        "insertion operations must be always performed on whole template files, not fragments");
++        // templateSelectors CAN be null if we are going to render the entire template
+         Validate.notNull(templateMode, "Template Mode cannot be null");
+         Validate.isTrue(templateMode.isText(), "Template Mode has to be a text template mode");
+         Validate.isTrue(!useDecoupledLogic, "Cannot use decoupled logic in template mode " + templateMode);
+@@ -130,11 +128,21 @@ private void parse(
+ 
+         try {
+ 
++            // If we need to select fragments, we will need a fragment selector between the adapter and the
++            // template handler. Fragments in textual template modes are selected by the name in their th:fragment
++            // attribute, as there are no markup selectors that could be applied to them.
++            final boolean selectFragments = templateSelectors != null && !templateSelectors.isEmpty();
++            final ITemplateHandler adaptedTemplateHandler =
++                    (selectFragments?
++                            new TemplateFragmentTextSelectorHandler(
++                                    templateHandler, templateSelectors, configuration.getStandardDialectPrefix()) :
++                            templateHandler);
++
+             // The final step of the handler chain will be the adapter that will convert the text parser's handler chain to thymeleaf's.
+             ITextHandler handler =
+                         new TemplateHandlerAdapterTextHandler(
+                                 templateName,
+-                                templateHandler,
++                                adaptedTemplateHandler,
+                                 configuration.getElementDefinitions(),
+                                 configuration.getAttributeDefinitions(),
+                                 templateMode,
+diff --git a/lib/thymeleaf/src/main/java/org/thymeleaf/templateparser/text/TemplateFragmentTextSelectorHandler.java b/lib/thymeleaf/src/main/java/org/thymeleaf/templateparser/text/TemplateFragmentTextSelectorHandler.java
+new file mode 100644
+index 000000000..fd5f4b55f
+--- /dev/null
++++ b/lib/thymeleaf/src/main/java/org/thymeleaf/templateparser/text/TemplateFragmentTextSelectorHandler.java
+@@ -0,0 +1,182 @@
++/*
++ * =============================================================================
++ *
++ *   Copyright (c) 2011-2026 Thymeleaf (http://www.thymeleaf.org)
++ *
++ *   Licensed under the Apache License, Version 2.0 (the "License");
++ *   you may not use this file except in compliance with the License.
++ *   You may obtain a copy of the License at
++ *
++ *       http://www.apache.org/licenses/LICENSE-2.0
++ *
++ *   Unless required by applicable law or agreed to in writing, software
++ *   distributed under the License is distributed on an "AS IS" BASIS,
++ *   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ *   See the License for the specific language governing permissions and
++ *   limitations under the License.
++ *
++ * =============================================================================
++ */
++package org.thymeleaf.templateparser.text;
++
++import java.util.Set;
++
++import org.thymeleaf.engine.AbstractTemplateHandler;
++import org.thymeleaf.engine.ITemplateHandler;
++import org.thymeleaf.model.ICDATASection;
++import org.thymeleaf.model.ICloseElementTag;
++import org.thymeleaf.model.IComment;
++import org.thymeleaf.model.IDocType;
++import org.thymeleaf.model.IOpenElementTag;
++import org.thymeleaf.model.IProcessableElementTag;
++import org.thymeleaf.model.IProcessingInstruction;
++import org.thymeleaf.model.IStandaloneElementTag;
++import org.thymeleaf.model.IText;
++import org.thymeleaf.model.IXMLDeclaration;
++
++/**
++ * <p>
++ *   Template handler in charge of selecting fragments in templates using a textual template mode
++ *   (TEXT, JAVASCRIPT, CSS).
++ * </p>
++ * <p>
++ *   Textual templates have no DOM to which markup selectors could be applied, so fragments are selected
++ *   by name: an element is selected when the value of its <tt>th:fragment</tt> attribute is one of the
++ *   template selectors, or starts with one of them followed by a parameter list (<tt>name(...)</tt> or
++ *   <tt>name (...)</tt>), exactly as references to fragments are resolved in markup template modes.
++ * </p>
++ * <p>
++ *   Selected elements are passed on to the next handler together with their complete bodies. Every
++ *   other event is discarded, with the only exception of the template start and end events.
++ * </p>
++ *
++ * @since 3.1.8
++ *
++ */
++final class TemplateFragmentTextSelectorHandler extends AbstractTemplateHandler {
++
++    private static final String FRAGMENT_ATTR_NAME = "fragment";
++
++    private final String[] selectors;
++    private final String dialectPrefix;
++
++    private int level = 0;
++    private int selectedLevel = -1;
++
++
++
++    TemplateFragmentTextSelectorHandler(
++            final ITemplateHandler next, final Set<String> templateSelectors, final String dialectPrefix) {
++        super(next);
++        this.selectors = templateSelectors.toArray(new String[templateSelectors.size()]);
++        this.dialectPrefix = dialectPrefix;
++    }
++
++
++
++
++    @Override
++    public void handleText(final IText text) {
++        if (isSelecting()) {
++            super.handleText(text);
++        }
++    }
++
++
++    @Override
++    public void handleComment(final IComment comment) {
++        if (isSelecting()) {
++            super.handleComment(comment);
++        }
++    }
++
++
++    @Override
++    public void handleCDATASection(final ICDATASection cdataSection) {
++        if (isSelecting()) {
++            super.handleCDATASection(cdataSection);
++        }
++    }
++
++
++    @Override
++    public void handleDocType(final IDocType docType) {
++        if (isSelecting()) {
++            super.handleDocType(docType);
++        }
++    }
++
++
++    @Override
++    public void handleXMLDeclaration(final IXMLDeclaration xmlDeclaration) {
++        if (isSelecting()) {
++            super.handleXMLDeclaration(xmlDeclaration);
++        }
++    }
++
++
++    @Override
++    public void handleProcessingInstruction(final IProcessingInstruction processingInstruction) {
++        if (isSelecting()) {
++            super.handleProcessingInstruction(processingInstruction);
++        }
++    }
++
++
++    @Override
++    public void handleStandaloneElement(final IStandaloneElementTag standaloneElementTag) {
++        if (isSelecting() || matches(standaloneElementTag)) {
++            super.handleStandaloneElement(standaloneElementTag);
++        }
++    }
++
++
++    @Override
++    public void handleOpenElement(final IOpenElementTag openElementTag) {
++        if (!isSelecting() && matches(openElementTag)) {
++            this.selectedLevel = this.level;
++        }
++        this.level++;
++        if (isSelecting()) {
++            super.handleOpenElement(openElementTag);
++        }
++    }
++
++
++    @Override
++    public void handleCloseElement(final ICloseElementTag closeElementTag) {
++        if (isSelecting()) {
++            super.handleCloseElement(closeElementTag);
++        }
++        this.level--;
++        if (this.level == this.selectedLevel) {
++            this.selectedLevel = -1;
++        }
++    }
++
++
++
++
++    private boolean isSelecting() {
++        return this.selectedLevel >= 0;
++    }
++
++
++    private boolean matches(final IProcessableElementTag tag) {
++
++        final String fragmentSpec = tag.getAttributeValue(this.dialectPrefix, FRAGMENT_ATTR_NAME);
++        if (fragmentSpec == null) {
++            return false;
++        }
++
++        for (final String selector : this.selectors) {
++            if (fragmentSpec.equals(selector) ||
++                    fragmentSpec.startsWith(selector + "(") || fragmentSpec.startsWith(selector + " (")) {
++                return true;
++            }
++        }
++        return false;
++
++    }
++
++}

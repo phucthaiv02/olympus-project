@@ -2,7 +2,7 @@
 # Static gate for a task submission folder (prompt, test.patch, solution.patch, Dockerfile). Prints PASS/WARN/FAIL lines, exits 1 on any FAIL.
 set -u
 . "$(cd "$(dirname "$0")" && pwd)/../../_shared/desc_limits.env"
-D="${1:?usage: static_gate.sh <task-dir>}"
+D="$(cd "${1:?usage: static_gate.sh <task-dir>}" && pwd)" || exit 2
 . "$(cd "$(dirname "$0")" && pwd)/../../_shared/task_files.sh"
 cd "$(task_files_dir "$D")" || exit 2   # <task>/submission when present
 fail=0
@@ -59,6 +59,9 @@ fi
 
 # patches apply on a clean checkout of the pinned commit
 repo=$(ls -d */.git 2>/dev/null | head -1 | xargs -r dirname)
+if [ -z "$repo" ]; then   # the clone sits in <task>, the files in <task>/submission
+  repo=$(cd "$D" && ls -d */.git 2>/dev/null | head -1 | xargs -r dirname); [ -n "$repo" ] && repo="$(cd "$D" && pwd)/$repo"
+fi
 if [ -n "$repo" ]; then
   tmp=$(mktemp -d); git -C "$repo" worktree add -q --detach "$tmp/w" HEAD 2>/dev/null
   if [ -d "$tmp/w" ]; then

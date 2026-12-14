@@ -1,0 +1,2489 @@
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 000000000..4ca06be24
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,58 @@
++#!/usr/bin/env bash
++# Usage: ./test.sh [--output_path <junit.xml>] <base|new>
++#
++#   base  the test scripts of www/tests that run outside the browser, run with
++#         brython-run, and programs that print exceptions and the exception
++#         being handled, compared with CPython 3.15.
++#   new   the implicit exception chaining tests: programs run with brython-run
++#         and with CPython 3.15 must print the same exception chains and the
++#         same exception being handled.
++#
++# brython-run runs a program with the source files of this checkout.
++set -uo pipefail
++
++# The report path is relative to the directory the script is called from.
++OUTPUT_PATH=""
++if [ "${1:-}" = "--output_path" ]; then
++  OUTPUT_PATH="$2"
++  case "$OUTPUT_PATH" in
++    /*) ;;
++    *) OUTPUT_PATH="$PWD/$OUTPUT_PATH" ;;
++  esac
++  shift 2
++fi
++
++MODE="${1:-new}"
++
++cd "$(dirname "$0")"
++
++# Every temporary file of the run goes under one directory, removed at exit.
++TMP_ROOT="$(mktemp -d)"
++trap 'rm -rf "$TMP_ROOT"' EXIT
++export TMPDIR="$TMP_ROOT"
++export PYTHONDONTWRITEBYTECODE=1
++
++TEST_DIR=www/tests/exc_ctx_4b9e21
++
++case "$MODE" in
++  base) TEST_FILE="$TEST_DIR/test_brython_suite_7d3f19.py" ;;
++  new) TEST_FILE="$TEST_DIR/test_exception_context_7d3f19.py" ;;
++  *)
++    echo "unknown mode: $MODE (expected base or new)" >&2
++    exit 2
++    ;;
++esac
++
++ARGS=(-v -p no:cacheprovider --rootdir "$TEST_DIR" --basetemp "$TMP_ROOT/pytest")
++if [ -n "$OUTPUT_PATH" ]; then
++  ARGS+=(--junitxml "$OUTPUT_PATH")
++fi
++
++python3 -m pytest "${ARGS[@]}" "$TEST_FILE"
++STATUS=$?
++
++if [ -n "$OUTPUT_PATH" ] && [ ! -s "$OUTPUT_PATH" ]; then
++  echo "test.sh: no JUnit report was written to $OUTPUT_PATH" >&2
++  exit 1
++fi
++exit $STATUS
+diff --git a/www/tests/exc_ctx_4b9e21/base_programs/handled_and_raised.py b/www/tests/exc_ctx_4b9e21/base_programs/handled_and_raised.py
+new file mode 100644
+index 000000000..5d76633d7
+--- /dev/null
++++ b/www/tests/exc_ctx_4b9e21/base_programs/handled_and_raised.py
+@@ -0,0 +1,26 @@
++def gen():
++    yield 1
++    raise B
++
++for label, func in [('index', lambda: [][0]), ('key', lambda: {}['k']),
++                    ('int', lambda: int('x')), ('gen', lambda: list(gen()))]:
++    try:
++        func()
++    except Exception as e:
++        show(label, e)
++
++try:
++    raise A
++except A:
++    pass
++else:
++    print('not reached')
++finally:
++    state('finally_after_handler')
++
++e = A()
++print('fresh', e.__context__, e.__cause__, e.__suppress_context__)
++try:
++    raise ExceptionGroup('eg', [A(), B()])
++except ExceptionGroup as g:
++    print('group', [name(x) for x in g.exceptions])
+diff --git a/www/tests/exc_ctx_4b9e21/base_programs/same_frame.py b/www/tests/exc_ctx_4b9e21/base_programs/same_frame.py
+new file mode 100644
+index 000000000..0fc808340
+--- /dev/null
++++ b/www/tests/exc_ctx_4b9e21/base_programs/same_frame.py
+@@ -0,0 +1,42 @@
++try:
++    raise A
++except A as a:
++    state('handler')
++    try:
++        raise B
++    except B as e:
++        show('raise_in_handler', e)
++        print('context_is_handled', e.__context__ is a)
++
++try:
++    raise A
++except A as a:
++    try:
++        raise C from a
++    except C as e:
++        show('raise_from', e)
++
++try:
++    raise A
++except A:
++    try:
++        raise D from None
++    except D as e:
++        show('raise_from_none', e)
++
++try:
++    raise B
++except B as e:
++    show('no_context', e)
++
++
++def f():
++    try:
++        raise C
++    except C:
++        try:
++            raise D
++        except D as e:
++            show('in_function', e)
++
++f()
+diff --git a/www/tests/exc_ctx_4b9e21/base_programs/uncaught_from_none.py b/www/tests/exc_ctx_4b9e21/base_programs/uncaught_from_none.py
+new file mode 100644
+index 000000000..120a4b0ff
+--- /dev/null
++++ b/www/tests/exc_ctx_4b9e21/base_programs/uncaught_from_none.py
+@@ -0,0 +1,4 @@
++try:
++    raise KeyError('k')
++except KeyError:
++    raise TypeError('t') from None
+diff --git a/www/tests/exc_ctx_4b9e21/base_programs/uncaught_single.py b/www/tests/exc_ctx_4b9e21/base_programs/uncaught_single.py
+new file mode 100644
+index 000000000..6a2f78e97
+--- /dev/null
++++ b/www/tests/exc_ctx_4b9e21/base_programs/uncaught_single.py
+@@ -0,0 +1,5 @@
++def f():
++    return 1 / 0
++
++print('before')
++f()
+diff --git a/www/tests/exc_ctx_4b9e21/compare.py b/www/tests/exc_ctx_4b9e21/compare.py
+new file mode 100644
+index 000000000..483e6988a
+--- /dev/null
++++ b/www/tests/exc_ctx_4b9e21/compare.py
+@@ -0,0 +1,95 @@
++"""Run Python programs with Brython (brython-run) and with CPython 3.15.
++
++Brython runs from the source files of this checkout (www/src), so a change of
++these files is tested without rebuilding brython.js.
++"""
++import difflib
++import os
++import subprocess
++from pathlib import Path
++
++HERE = Path(__file__).resolve().parent
++REPO = HERE.parents[2]
++PROGRAMS = HERE / 'programs'
++UNCAUGHT = HERE / 'uncaught'
++BASE_PROGRAMS = HERE / 'base_programs'
++
++CPYTHON = os.environ.get('CPYTHON', 'python3.15')
++BRYTHON_RUN = os.environ.get('BRYTHON_RUN', 'brython-run')
++TIMEOUT = 300
++
++ENV = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', PYTHON_COLORS='0',
++           NO_COLOR='1', PYTHONWARNINGS='ignore')
++
++
++def write_program(tmp_path, source, filename='prog.py'):
++    program = tmp_path / filename
++    program.write_text(source, encoding='utf-8')
++    return program
++
++
++def run_cpython(program):
++    return subprocess.run([CPYTHON, program.name], cwd=program.parent,
++                          capture_output=True, text=True, timeout=TIMEOUT,
++                          env=ENV)
++
++
++def run_brython(program):
++    return subprocess.run([BRYTHON_RUN, '--root', str(REPO), program.name],
++                          cwd=program.parent, capture_output=True, text=True,
++                          timeout=TIMEOUT, env=ENV)
++
++
++def with_helpers(path):
++    # the program in path, after the helper functions that print the chain
++    # of contexts and the exception being handled
++    helpers = (PROGRAMS / '_show.py').read_text(encoding='utf-8')
++    return helpers + '\n' + path.read_text(encoding='utf-8')
++
++
++def differences(expected, result):
++    return '\n'.join(difflib.unified_diff(expected, result, 'CPython',
++                                          'Brython', lineterm=''))
++
++
++def chain_lines(stderr):
++    """The lines of a traceback that are neither the "Traceback" header nor
++    frame lines: one line per exception of the chain, and the sentences that
++    link them."""
++    return [line for line in stderr.splitlines()
++            if line.strip()
++            and not line.startswith(' ')
++            and line != 'Traceback (most recent call last):']
++
++
++def assert_same_output(tmp_path, source):
++    """Run source with CPython and Brython: both end normally and print the
++    same lines."""
++    program = write_program(tmp_path, source)
++    expected = run_cpython(program)
++    assert expected.returncode == 0, expected.stderr
++    result = run_brython(program)
++    expected_lines = expected.stdout.splitlines()
++    lines = result.stdout.splitlines()
++    assert result.returncode == 0, \
++        differences(expected_lines, lines) + '\n' + result.stderr
++    assert lines == expected_lines, differences(expected_lines, lines)
++
++
++def assert_same_uncaught(tmp_path, source):
++    """Run source, which ends with an uncaught exception, with CPython and
++    Brython: both print the same lines on stdout, and the tracebacks show
++    the same exceptions in the same order, with the same sentences between
++    them."""
++    program = write_program(tmp_path, source)
++    expected = run_cpython(program)
++    assert expected.returncode == 1, expected.stdout + expected.stderr
++    result = run_brython(program)
++    expected_lines = expected.stdout.splitlines()
++    lines = result.stdout.splitlines()
++    assert lines == expected_lines, differences(expected_lines, lines)
++    expected_chain = chain_lines(expected.stderr)
++    chain = chain_lines(result.stderr)
++    assert chain == expected_chain, \
++        differences(expected_chain, chain) + '\n' + result.stderr
++    assert result.returncode == 1, result.stderr
+diff --git a/www/tests/exc_ctx_4b9e21/programs/_show.py b/www/tests/exc_ctx_4b9e21/programs/_show.py
+new file mode 100644
+index 000000000..e58c051d3
+--- /dev/null
++++ b/www/tests/exc_ctx_4b9e21/programs/_show.py
+@@ -0,0 +1,50 @@
++# Put before each program: functions that print the chain of contexts of an
++# exception and the exception being handled.
++import sys
++
++
++class A(Exception):
++    pass
++
++
++class B(Exception):
++    pass
++
++
++class C(Exception):
++    pass
++
++
++class D(Exception):
++    pass
++
++
++def name(exc):
++    return 'None' if exc is None else type(exc).__name__
++
++
++def chain(exc):
++    # the classes of the exceptions linked by __context__, stopping at a cycle
++    names = []
++    seen = []
++    while exc is not None:
++        if any(exc is item for item in seen):
++            names.append('CYCLE')
++            break
++        seen.append(exc)
++        names.append(name(exc))
++        exc = exc.__context__
++    return ' <- '.join(names)
++
++
++def show(label, exc):
++    print(label, chain(exc), 'cause=' + name(exc.__cause__),
++          'suppress=' + str(exc.__suppress_context__))
++
++
++def state(label):
++    exc_type, value, tb = sys.exc_info()
++    print(label, 'exception=' + name(sys.exception()),
++          'exc_info=' + (exc_type.__name__ if exc_type is not None else 'None')
++          + '/' + name(value),
++          'same=' + str(value is sys.exception()))
+diff --git a/www/tests/exc_ctx_4b9e21/programs/bare_raise.py b/www/tests/exc_ctx_4b9e21/programs/bare_raise.py
+new file mode 100644
+index 000000000..255a350ad
+--- /dev/null
++++ b/www/tests/exc_ctx_4b9e21/programs/bare_raise.py
+@@ -0,0 +1,82 @@
++try:
++    try:
++        raise A
++    except A as a:
++        try:
++            raise B
++        except B:
++            raise
++except B as e:
++    show('bare_raise', e)
++
++saved = None
++try:
++    raise A
++except A as e:
++    saved = e
++show('saved', saved)
++try:
++    raise B
++except B:
++    try:
++        raise saved
++    except A as e:
++        show('raise_saved_in_handler', e)
++try:
++    raise saved
++except A as e:
++    show('raise_saved_outside', e)
++
++try:
++    raise A
++except A as e:
++    try:
++        raise e
++    except A as e2:
++        show('reraise_same', e2)
++        print('same_object', e is e2)
++
++
++def keeps():
++    try:
++        raise A
++    except A:
++        try:
++            raise B
++        except B as b:
++            saved_b = b
++        raise saved_b
++
++try:
++    keeps()
++except B as e:
++    show('raise_after_handler', e)
++
++
++def reraise_in_function():
++    raise
++
++try:
++    raise A
++except A:
++    try:
++        reraise_in_function()
++    except A as e:
++        show('bare_raise_in_called_function', e)
++
++try:
++    try:
++        raise C
++    except C:
++        try:
++            [][0]
++        except IndexError:
++            raise
++except IndexError as e:
++    show('bare_raise_runtime', e)
++
++try:
++    raise
++except RuntimeError as e:
++    show('bare_raise_no_active', e)
++    print(e)
+diff --git a/www/tests/exc_ctx_4b9e21/programs/builtin_errors.py b/www/tests/exc_ctx_4b9e21/programs/builtin_errors.py
+new file mode 100644
+index 000000000..4888ad57f
+--- /dev/null
++++ b/www/tests/exc_ctx_4b9e21/programs/builtin_errors.py
+@@ -0,0 +1,35 @@
++cases = [
++    ('int', lambda: int('x')),
++    ('next', lambda: next(iter([]))),
++    ('getattr', lambda: getattr(object(), 'nope')),
++    ('sorted', lambda: sorted([1, 'a'])),
++    ('pop', lambda: {}.pop('k')),
++    ('remove', lambda: [].remove(1)),
++    ('max', lambda: max([])),
++    ('float', lambda: float('y')),
++    ('chr', lambda: chr(-1)),
++    ('unhashable', lambda: {}.setdefault([], 1)),
++    ('str_index', lambda: 'abc'.index('z')),
++    ('key_callback', lambda: sorted([3, 1], key=lambda x: x / 0)),
++    ('map_int', lambda: list(map(int, ['1', 'z']))),
++]
++for label, func in cases:
++    try:
++        raise A
++    except A:
++        try:
++            func()
++        except Exception as e:
++            show(label, e)
++
++
++def in_function():
++    try:
++        {}['missing']
++    except KeyError:
++        try:
++            int('nope')
++        except ValueError as e:
++            show('in_function', e)
++
++in_function()
+diff --git a/www/tests/exc_ctx_4b9e21/programs/called_function.py b/www/tests/exc_ctx_4b9e21/programs/called_function.py
+new file mode 100644
+index 000000000..91b0e825e
+--- /dev/null
++++ b/www/tests/exc_ctx_4b9e21/programs/called_function.py
+@@ -0,0 +1,111 @@
++def cleanup():
++    raise ValueError("cleanup failed")
++
++try:
++    {}["missing"]
++except KeyError:
++    try:
++        cleanup()
++    except ValueError as e:
++        show('example', e)
++
++
++def raiser(n):
++    if n == 0:
++        raise B
++    raiser(n - 1)
++
++
++def runtime(n):
++    if n == 0:
++        return [][0]
++    return runtime(n - 1)
++
++
++def handler_in_function():
++    try:
++        raise A
++    except A:
++        raiser(3)
++
++try:
++    raise C
++except C:
++    try:
++        raiser(2)
++    except B as e:
++        show('deep', e)
++    try:
++        runtime(2)
++    except IndexError as e:
++        show('deep_runtime', e)
++    state('after_deep')
++
++try:
++    handler_in_function()
++except B as e:
++    show('from_function_handler', e)
++
++
++def no_handler():
++    try:
++        raiser(1)
++    except B as e:
++        show('no_handler', e)
++
++no_handler()
++
++
++class Obj:
++    def method(self):
++        return self.missing
++
++try:
++    raise D
++except D:
++    try:
++        Obj().method()
++    except AttributeError as e:
++        show('method', e)
++
++
++def returns_after_handling():
++    try:
++        raise A
++    except A:
++        return 'value'
++
++try:
++    raise C
++except C:
++    returns_after_handling()
++    state('after_call')
++    try:
++        raise B
++    except B as e:
++        show('after_call_raise', e)
++
++
++def sees():
++    state('called_sees')
++
++try:
++    raise D
++except D:
++    sees()
++
++
++def recurse(n):
++    if n == 0:
++        return sys.exception()
++    try:
++        raise B(n)
++    except B:
++        return recurse(n - 1)
++
++try:
++    raise A
++except A:
++    r = recurse(3)
++    print('recurse', name(r), r.args, name(r.__context__), r.__context__.args)
++    state('after_recurse')
+diff --git a/www/tests/exc_ctx_4b9e21/programs/class_body.py b/www/tests/exc_ctx_4b9e21/programs/class_body.py
+new file mode 100644
+index 000000000..ac0cc3189
+--- /dev/null
++++ b/www/tests/exc_ctx_4b9e21/programs/class_body.py
+@@ -0,0 +1,28 @@
++try:
++    raise A
++except A:
++    try:
++        class K:
++            x = 1 / 0
++    except ZeroDivisionError as e:
++        show('class_body_runtime', e)
++    try:
++        class K2:
++            raise B
++    except B as e:
++        show('class_body_raise', e)
++    try:
++        class K3:
++            y = int('k')
++    except ValueError as e:
++        show('class_body_builtin', e)
++
++    class K4:
++        seen = name(sys.exception())
++        try:
++            raise C
++        except C:
++            inner = name(sys.exception())
++        after = name(sys.exception())
++    print('class_body_sees', K4.seen, K4.inner, K4.after)
++    state('after_class')
+diff --git a/www/tests/exc_ctx_4b9e21/programs/comprehensions.py b/www/tests/exc_ctx_4b9e21/programs/comprehensions.py
+new file mode 100644
+index 000000000..81723b67a
+--- /dev/null
++++ b/www/tests/exc_ctx_4b9e21/programs/comprehensions.py
+@@ -0,0 +1,38 @@
++def fail():
++    raise B
++
++try:
++    raise A
++except A:
++    try:
++        [fail() for i in range(1)]
++    except B as e:
++        show('listcomp', e)
++    try:
++        {i: [][i] for i in range(1)}
++    except IndexError as e:
++        show('dictcomp', e)
++    try:
++        {fail() for i in range(1)}
++    except B as e:
++        show('setcomp', e)
++    try:
++        [x for x in range(3) if x / 0]
++    except ZeroDivisionError as e:
++        show('listcomp_condition', e)
++    print('comp_sees', [name(sys.exception()) for i in range(1)])
++    print('dictcomp_sees', {i: name(sys.exception()) for i in range(1)})
++
++
++def comp_in_function():
++    try:
++        raise C
++    except C:
++        try:
++            [None.x for i in range(1)]
++        except AttributeError as e:
++            show('function_listcomp', e)
++        print('nested_comp_sees', [[name(sys.exception()) for j in range(1)]
++                                   for i in range(1)])
++
++comp_in_function()
+diff --git a/www/tests/exc_ctx_4b9e21/programs/context_cycles.py b/www/tests/exc_ctx_4b9e21/programs/context_cycles.py
+new file mode 100644
+index 000000000..6faea2863
+--- /dev/null
++++ b/www/tests/exc_ctx_4b9e21/programs/context_cycles.py
+@@ -0,0 +1,85 @@
++def two_level():
++    try:
++        raise A
++    except A as a:
++        try:
++            raise B
++        except B as b:
++            try:
++                raise a
++            except A as e:
++                return a, b, e
++
++a, b, e = two_level()
++show('cycle2_a', a)
++show('cycle2_b', b)
++print('cycle2_same', e is a, b.__context__ is a)
++
++def three_level():
++    try:
++        raise A
++    except A as a:
++        try:
++            raise B
++        except B as b:
++            try:
++                raise C
++            except C as c:
++                try:
++                    raise a
++                except A:
++                    return a, b, c
++
++a, b, c = three_level()
++show('cycle3_a', a)
++show('cycle3_b', b)
++show('cycle3_c', c)
++
++def middle():
++    try:
++        raise A
++    except A as a:
++        try:
++            raise B
++        except B as b:
++            try:
++                raise C
++            except C as c:
++                try:
++                    raise b
++                except B:
++                    return a, b, c
++
++a, b, c = middle()
++show('cycle_mid_a', a)
++show('cycle_mid_b', b)
++show('cycle_mid_c', c)
++
++x = A()
++y = B()
++x.__context__ = y
++y.__context__ = x
++try:
++    raise C
++except C:
++    try:
++        raise x
++    except A as e:
++        print('preexisting', type(e.__context__).__name__,
++              type(e.__context__.__context__).__name__)
++
++def runtime_cycle():
++    try:
++        raise A
++    except A as a:
++        try:
++            {}['k']
++        except KeyError as k:
++            try:
++                raise a
++            except A:
++                return a, k
++
++a, k = runtime_cycle()
++show('cycle_runtime_a', a)
++show('cycle_runtime_k', k)
+diff --git a/www/tests/exc_ctx_4b9e21/programs/except_star.py b/www/tests/exc_ctx_4b9e21/programs/except_star.py
+new file mode 100644
+index 000000000..efaf37f3d
+--- /dev/null
++++ b/www/tests/exc_ctx_4b9e21/programs/except_star.py
+@@ -0,0 +1,93 @@
++try:
++    raise ExceptionGroup('eg', [A(), B()])
++except* A as g:
++    state('star_a')
++    print('star_a_bound', sys.exception() is g)
++    try:
++        raise C
++    except C as e:
++        show('star_a_raise', e)
++        print('star_a_context', e.__context__ is g)
++    state('star_a_after_inner')
++except* B as g:
++    state('star_b')
++    try:
++        {}['k']
++    except KeyError as e:
++        show('star_b_runtime', e)
++        print('star_b_context', e.__context__ is g)
++state('after_star')
++
++try:
++    raise D
++except D:
++    try:
++        raise ExceptionGroup('eg', [A()])
++    except* A:
++        state('star_inside_handler')
++        try:
++            int('x')
++        except ValueError as e:
++            show('star_inside_handler_raise', e)
++    state('after_star_inside_handler')
++    try:
++        raise B
++    except B as e:
++        show('after_star_raise', e)
++
++
++def fail():
++    raise D
++
++
++def star_in_function():
++    try:
++        raise ExceptionGroup('eg', [A(), B()])
++    except* A:
++        try:
++            fail()
++        except D as e:
++            show('star_called', e)
++        state('star_after_called')
++    except* B:
++        state('star_second')
++    state('star_function_end')
++
++star_in_function()
++
++try:
++    raise A
++except* A:
++    state('naked')
++    try:
++        raise B
++    except B as e:
++        show('naked_raise', e)
++state('after_naked')
++
++try:
++    try:
++        raise ExceptionGroup('eg', [A(), B()])
++    except* A:
++        state('star_unhandled_rest')
++except ExceptionGroup as g:
++    state('rest')
++    print('rest_members', [name(x) for x in g.exceptions])
++    try:
++        raise C
++    except C as e:
++        show('rest_context', e)
++
++
++def star_finally():
++    try:
++        raise ExceptionGroup('eg', [B()])
++    except* A:
++        pass
++    finally:
++        state('star_finally')
++
++try:
++    star_finally()
++except ExceptionGroup:
++    state('after_star_finally')
+diff --git a/www/tests/exc_ctx_4b9e21/programs/exec_eval.py b/www/tests/exc_ctx_4b9e21/programs/exec_eval.py
+new file mode 100644
+index 000000000..33b4dfbf9
+--- /dev/null
++++ b/www/tests/exc_ctx_4b9e21/programs/exec_eval.py
+@@ -0,0 +1,61 @@
++try:
++    raise A
++except A:
++    try:
++        exec('raise B')
++    except B as e:
++        show('exec_raise', e)
++    try:
++        exec('x = 1 + "a"')
++    except TypeError as e:
++        show('exec_runtime', e)
++    try:
++        eval('1 / 0')
++    except ZeroDivisionError as e:
++        show('eval_runtime', e)
++    try:
++        eval('undefined_in_eval')
++    except NameError as e:
++        show('eval_name', e)
++    try:
++        exec('1 +')
++    except SyntaxError as e:
++        show('exec_syntax_error', e)
++    exec('state("exec_sees")')
++    print('eval_sees', eval('name(sys.exception())'))
++    try:
++        exec('try:\n    raise C\nexcept C:\n    raise D')
++    except D as e:
++        show('exec_nested', e)
++    state('after_exec')
++
++
++def f():
++    try:
++        raise C
++    except C:
++        exec('raise D')
++
++try:
++    f()
++except D as e:
++    show('exec_in_function', e)
++
++src = '''
++try:
++    raise A
++except A:
++    state("exec_handler")
++    exec("state('exec_in_exec')")
++state("exec_after")
++'''
++exec(src)
++ns = {}
++exec('def g():\n    raise B', globals(), ns)
++try:
++    raise C
++except C:
++    try:
++        ns['g']()
++    except B as e:
++        show('exec_defined_function', e)
+diff --git a/www/tests/exc_ctx_4b9e21/programs/finally_propagating.py b/www/tests/exc_ctx_4b9e21/programs/finally_propagating.py
+new file mode 100644
+index 000000000..7746b19d1
+--- /dev/null
++++ b/www/tests/exc_ctx_4b9e21/programs/finally_propagating.py
+@@ -0,0 +1,123 @@
++def raise_in_finally():
++    try:
++        raise A
++    finally:
++        state('finally')
++        raise B
++
++try:
++    raise_in_finally()
++except B as e:
++    show('raise_in_finally', e)
++
++
++def runtime_in_finally():
++    try:
++        [][0]
++    finally:
++        {}['x']
++
++try:
++    runtime_in_finally()
++except KeyError as e:
++    show('runtime_in_finally', e)
++
++
++def return_in_finally():
++    try:
++        raise A
++    finally:
++        state('return_finally')
++        return 'swallowed'
++
++print('return_in_finally', return_in_finally())
++state('after_return_in_finally')
++
++
++def finally_without_exception():
++    try:
++        pass
++    finally:
++        state('quiet_finally')
++
++finally_without_exception()
++
++try:
++    raise C
++except C:
++    finally_without_exception()
++    try:
++        raise_in_finally()
++    except B as e:
++        show('nested_raise_in_finally', e)
++    state('handler_end')
++
++
++def finally_after_handler():
++    try:
++        raise A
++    except A:
++        raise B
++    finally:
++        state('finally_after_handler')
++        raise C
++
++try:
++    finally_after_handler()
++except C as e:
++    show('finally_after_handler', e)
++
++
++def finally_calls():
++    try:
++        raise A
++    finally:
++        raise_in_finally()
++
++try:
++    finally_calls()
++except B as e:
++    show('finally_calls', e)
++
++
++def handled_then_finally():
++    try:
++        try:
++            raise A
++        except A:
++            pass
++        finally:
++            state('handled_finally')
++            raise B
++    except B as e:
++        show('handled_then_finally', e)
++
++handled_then_finally()
++
++
++def break_in_finally():
++    for i in range(1):
++        try:
++            raise D
++        finally:
++            state('loop_finally')
++            break
++    state('after_break')
++
++break_in_finally()
++
++
++def nested_in_finally():
++    try:
++        raise A
++    finally:
++        try:
++            raise B
++        except B as e:
++            show('finally_nested_raise', e)
++        state('finally_after_nested')
++
++try:
++    nested_in_finally()
++except A as e:
++    show('finally_nested_outer', e)
+diff --git a/www/tests/exc_ctx_4b9e21/programs/generator_close.py b/www/tests/exc_ctx_4b9e21/programs/generator_close.py
+new file mode 100644
+index 000000000..2616dec39
+--- /dev/null
++++ b/www/tests/exc_ctx_4b9e21/programs/generator_close.py
+@@ -0,0 +1,74 @@
++def gen_close():
++    try:
++        yield 1
++    finally:
++        state('close_finally')
++        raise B
++
++g = gen_close()
++next(g)
++try:
++    g.close()
++except B as e:
++    show('close_raise', e)
++
++
++def gen_close_runtime():
++    try:
++        yield 1
++    except GeneratorExit:
++        state('close_except')
++        [][0]
++
++g = gen_close_runtime()
++next(g)
++try:
++    g.close()
++except IndexError as e:
++    show('close_runtime', e)
++
++
++def gen_close_quiet():
++    try:
++        yield 1
++    finally:
++        state('close_quiet')
++
++g = gen_close_quiet()
++next(g)
++try:
++    raise A
++except A:
++    print('close_result', g.close())
++    state('after_close')
++
++g = gen_close()
++next(g)
++try:
++    raise C
++except C:
++    try:
++        g.close()
++    except B as e:
++        show('close_raise_in_handler', e)
++
++
++def gen_suspended_in_handler():
++    try:
++        raise D
++    except D:
++        try:
++            yield 1
++        finally:
++            state('close_in_gen_handler')
++            raise B
++
++g = gen_suspended_in_handler()
++next(g)
++try:
++    raise A
++except A:
++    try:
++        g.close()
++    except B as e:
++        show('close_gen_handler', e)
+diff --git a/www/tests/exc_ctx_4b9e21/programs/generator_expressions.py b/www/tests/exc_ctx_4b9e21/programs/generator_expressions.py
+new file mode 100644
+index 000000000..132b98c92
+--- /dev/null
++++ b/www/tests/exc_ctx_4b9e21/programs/generator_expressions.py
+@@ -0,0 +1,43 @@
++def fail():
++    raise B
++
++try:
++    raise A
++except A:
++    try:
++        list(x / 0 for x in range(1))
++    except ZeroDivisionError as e:
++        show('genexp', e)
++    try:
++        sum(fail() for x in range(1))
++    except B as e:
++        show('genexp_sum', e)
++    try:
++        tuple(int(s) for s in ['1', 'q'])
++    except ValueError as e:
++        show('genexp_builtin', e)
++    print('genexp_sees', list(name(sys.exception()) for i in range(1)))
++
++
++def genexp_in_function():
++    try:
++        raise C
++    except C:
++        g = (fail() for i in range(1))
++        h = (name(sys.exception()) for i in range(2))
++        print('genexp_first', next(h))
++    try:
++        next(g)
++    except B as e:
++        show('genexp_later', e)
++    print('genexp_second', next(h))
++    try:
++        raise D
++    except D:
++        g = (fail() for i in range(1))
++        try:
++            next(g)
++        except B as e:
++            show('genexp_in_other_handler', e)
++
++genexp_in_function()
+diff --git a/www/tests/exc_ctx_4b9e21/programs/generator_next_send.py b/www/tests/exc_ctx_4b9e21/programs/generator_next_send.py
+new file mode 100644
+index 000000000..9fbecb881
+--- /dev/null
++++ b/www/tests/exc_ctx_4b9e21/programs/generator_next_send.py
+@@ -0,0 +1,75 @@
++def gen_raise():
++    yield 1
++    raise B
++
++
++def gen_runtime():
++    x = yield 1
++    yield x + 'a'
++
++
++def gen_state():
++    yield name(sys.exception())
++    yield name(sys.exception())
++
++try:
++    raise A
++except A:
++    g = gen_raise()
++    next(g)
++    try:
++        next(g)
++    except B as e:
++        show('next_raise', e)
++    g = gen_runtime()
++    next(g)
++    try:
++        g.send(1)
++    except TypeError as e:
++        show('send_runtime', e)
++    g = gen_state()
++    print('gen_sees', next(g))
++
++print('gen_sees_outside', next(g))
++
++g = gen_raise()
++next(g)
++try:
++    raise C
++except C:
++    try:
++        for x in g:
++            pass
++    except B as e:
++        show('for_loop', e)
++
++
++def gen_finally():
++    try:
++        yield 1
++        raise A
++    finally:
++        state('gen_finally')
++        yield 2
++
++g = gen_finally()
++next(g)
++print('gen_finally_yield', next(g))
++state('caller_between')
++try:
++    next(g)
++except A as e:
++    show('gen_finally_end', e)
++
++
++def gen_handles():
++    try:
++        raise D
++    except D:
++        pass
++    yield name(sys.exception())
++
++try:
++    raise B
++except B:
++    print('gen_after_own_handler', next(gen_handles()))
+diff --git a/www/tests/exc_ctx_4b9e21/programs/generator_suspended_in_handler.py b/www/tests/exc_ctx_4b9e21/programs/generator_suspended_in_handler.py
+new file mode 100644
+index 000000000..441baa37e
+--- /dev/null
++++ b/www/tests/exc_ctx_4b9e21/programs/generator_suspended_in_handler.py
+@@ -0,0 +1,103 @@
++def suspended():
++    try:
++        raise A
++    except A:
++        state('gen_first')
++        yield 1
++        state('gen_resumed')
++        yield 2
++        try:
++            raise C
++        except C as e:
++            show('gen_inner', e)
++        state('gen_after_inner')
++    state('gen_end')
++    yield 3
++
++g = suspended()
++next(g)
++state('caller_after_first')
++try:
++    raise B
++except B:
++    next(g)
++    state('caller_handler')
++try:
++    raise D
++except D:
++    next(g)
++    state('caller_handler2')
++print('exhausted', next(g, 'done'))
++state('caller_end')
++
++def raising_suspended():
++    try:
++        raise A
++    except A:
++        yield 1
++        raise B
++
++g = raising_suspended()
++next(g)
++try:
++    raise C
++except C:
++    try:
++        next(g)
++    except B as e:
++        show('suspended_raise', e)
++
++def sends():
++    try:
++        raise A
++    except A:
++        x = yield 1
++        yield x / 0
++
++g = sends()
++next(g)
++try:
++    raise D
++except D:
++    try:
++        g.send(1)
++    except ZeroDivisionError as e:
++        show('suspended_send', e)
++
++def throws():
++    try:
++        raise A
++    except A:
++        try:
++            yield 1
++        except C:
++            state('gen_throw_handler')
++            raise B
++
++g = throws()
++next(g)
++try:
++    raise D
++except D:
++    try:
++        g.throw(C())
++    except B as e:
++        show('suspended_throw', e)
++    state('after_suspended_throw')
++
++def closes():
++    try:
++        raise A
++    except A:
++        try:
++            yield 1
++        finally:
++            state('gen_close_finally')
++
++g = closes()
++next(g)
++try:
++    raise D
++except D:
++    g.close()
++    state('after_suspended_close')
+diff --git a/www/tests/exc_ctx_4b9e21/programs/generator_throw.py b/www/tests/exc_ctx_4b9e21/programs/generator_throw.py
+new file mode 100644
+index 000000000..6dd595141
+--- /dev/null
++++ b/www/tests/exc_ctx_4b9e21/programs/generator_throw.py
+@@ -0,0 +1,68 @@
++def gen_handler():
++    try:
++        yield 1
++    except B:
++        state('gen_caught')
++        try:
++            yield 2
++        except C:
++            state('gen_nested')
++            raise D
++    yield 3
++
++g = gen_handler()
++next(g)
++print('throw_value', g.throw(B()))
++try:
++    g.throw(C)
++except D as e:
++    show('throw_nested', e)
++state('after_throw')
++
++
++def gen_throw_runtime():
++    try:
++        yield 1
++    except A:
++        yield {}['k']
++
++g = gen_throw_runtime()
++next(g)
++try:
++    raise C
++except C:
++    try:
++        g.throw(A)
++    except KeyError as e:
++        show('throw_runtime_in_handler', e)
++
++
++def plain():
++    yield 1
++
++g = plain()
++next(g)
++try:
++    raise C
++except C:
++    try:
++        g.throw(B())
++    except B as e:
++        show('throw_through_plain', e)
++
++
++def suspended_in_handler():
++    try:
++        raise A
++    except A:
++        yield 1
++
++g = suspended_in_handler()
++next(g)
++try:
++    raise C
++except C:
++    try:
++        g.throw(B())
++    except B as e:
++        show('throw_into_handler', e)
+diff --git a/www/tests/exc_ctx_4b9e21/programs/init_method.py b/www/tests/exc_ctx_4b9e21/programs/init_method.py
+new file mode 100644
+index 000000000..d5281f021
+--- /dev/null
++++ b/www/tests/exc_ctx_4b9e21/programs/init_method.py
+@@ -0,0 +1,46 @@
++class Init:
++    def __init__(self, v):
++        self.v = int(v)
++
++
++class Init2:
++    def __init__(self):
++        raise B
++
++
++class Init3:
++    def __init__(self):
++        self.seen = name(sys.exception())
++
++
++class Init4:
++    def __init__(self):
++        try:
++            raise C
++        except C:
++            pass
++        self.seen = name(sys.exception())
++
++
++class Init5(Init2):
++    def __init__(self):
++        try:
++            super().__init__()
++        except B as e:
++            show('init_super', e)
++
++try:
++    raise A
++except A:
++    try:
++        Init('x')
++    except ValueError as e:
++        show('init_runtime', e)
++    try:
++        Init2()
++    except B as e:
++        show('init_raise', e)
++    print('init_sees', Init3().seen)
++    print('init_after_handler', Init4().seen)
++    Init5()
++    state('after_init')
+diff --git a/www/tests/exc_ctx_4b9e21/programs/lambda_function.py b/www/tests/exc_ctx_4b9e21/programs/lambda_function.py
+new file mode 100644
+index 000000000..a8b25746f
+--- /dev/null
++++ b/www/tests/exc_ctx_4b9e21/programs/lambda_function.py
+@@ -0,0 +1,32 @@
++try:
++    raise A
++except A:
++    try:
++        (lambda: 1 / 0)()
++    except ZeroDivisionError as e:
++        show('lambda_runtime', e)
++    try:
++        (lambda: int('z'))()
++    except ValueError as e:
++        show('lambda_builtin', e)
++    print('lambda_sees', name((lambda: sys.exception())()))
++    print('lambda_exc_info', (lambda: sys.exc_info()[0].__name__)())
++
++
++def make():
++    try:
++        raise B
++    except B:
++        return lambda: sys.exception()
++
++f = make()
++print('lambda_made_in_handler', name(f()))
++try:
++    raise C
++except C:
++    print('lambda_called_in_handler', name(f()))
++    g = lambda: [].pop()
++try:
++    g()
++except IndexError as e:
++    show('lambda_called_later', e)
+diff --git a/www/tests/exc_ctx_4b9e21/programs/nested_handlers.py b/www/tests/exc_ctx_4b9e21/programs/nested_handlers.py
+new file mode 100644
+index 000000000..657c26c60
+--- /dev/null
++++ b/www/tests/exc_ctx_4b9e21/programs/nested_handlers.py
+@@ -0,0 +1,119 @@
++try:
++    raise A
++except A:
++    state('outer_start')
++    try:
++        raise B
++    except B:
++        state('inner')
++    state('after_inner')
++    try:
++        raise C
++    except C as e:
++        show('later', e)
++    try:
++        try:
++            raise D
++        except D:
++            pass
++        raise
++    except A as e:
++        show('bare_raise_after_inner', e)
++    state('end')
++state('outside')
++
++
++def nested_in_function():
++    try:
++        raise A
++    except A:
++        try:
++            try:
++                raise B
++            except B:
++                try:
++                    raise C
++                except C:
++                    state('level3')
++                state('level2')
++            state('level1')
++            raise
++        except A as e:
++            show('reraised', e)
++    state('function_end')
++
++nested_in_function()
++
++
++def handler_not_matching():
++    try:
++        raise A
++    except A:
++        try:
++            try:
++                raise B
++            except C:
++                pass
++        except B as e:
++            show('unmatched', e)
++        state('after_unmatched')
++
++handler_not_matching()
++
++
++def inner_returns():
++    try:
++        raise B
++    except B:
++        return sys.exception()
++
++try:
++    raise A
++except A:
++    r = inner_returns()
++    print('returned', name(r))
++    state('after_return')
++
++
++def loop_continue():
++    for i in range(2):
++        try:
++            raise A
++        except A:
++            try:
++                raise B
++            except B:
++                if i == 0:
++                    continue
++                break
++        finally:
++            state('loop_finally')
++    state('after_loop')
++
++loop_continue()
++
++try:
++    raise A
++except A:
++    try:
++        raise B
++    except B:
++        pass
++    else:
++        pass
++    finally:
++        state('inner_finally')
++    state('after_inner_finally')
++
++try:
++    raise C
++except C:
++    try:
++        try:
++            pass
++        except Exception:
++            pass
++        else:
++            raise D
++    except D as e:
++        show('else_raise', e)
+diff --git a/www/tests/exc_ctx_4b9e21/programs/property_getter.py b/www/tests/exc_ctx_4b9e21/programs/property_getter.py
+new file mode 100644
+index 000000000..b3a3c8957
+--- /dev/null
++++ b/www/tests/exc_ctx_4b9e21/programs/property_getter.py
+@@ -0,0 +1,38 @@
++class P:
++    @property
++    def bad(self):
++        return {}['k']
++
++    @property
++    def explicit(self):
++        raise C
++
++    @property
++    def seen(self):
++        return name(sys.exception())
++
++    @property
++    def handles(self):
++        try:
++            raise B
++        except B:
++            return name(sys.exception())
++
++try:
++    raise D
++except D:
++    try:
++        P().bad
++    except KeyError as e:
++        show('property_runtime', e)
++    try:
++        P().explicit
++    except C as e:
++        show('property_raise', e)
++    print('property_sees', P().seen)
++    print('property_handles', P().handles)
++    state('after_property')
++    try:
++        getattr(P(), 'explicit')
++    except C as e:
++        show('property_getattr', e)
+diff --git a/www/tests/exc_ctx_4b9e21/programs/raise_from.py b/www/tests/exc_ctx_4b9e21/programs/raise_from.py
+new file mode 100644
+index 000000000..4247fb225
+--- /dev/null
++++ b/www/tests/exc_ctx_4b9e21/programs/raise_from.py
+@@ -0,0 +1,68 @@
++try:
++    raise A
++except A as a:
++    try:
++        raise B from a
++    except B as e:
++        show('from_handled', e)
++    try:
++        raise B from C()
++    except B as e:
++        show('from_other', e)
++    try:
++        raise B from None
++    except B as e:
++        show('from_none', e)
++    try:
++        raise B from C
++    except B as e:
++        show('from_class', e)
++
++try:
++    raise B from C()
++except B as e:
++    show('from_outside', e)
++
++e = A()
++print('fresh', e.__context__, e.__cause__, e.__suppress_context__)
++try:
++    raise B
++except B:
++    created = C()
++    print('created_in_handler', created.__context__)
++
++e = A()
++e.__suppress_context__ = True
++try:
++    raise B
++except B:
++    try:
++        raise e
++    except A as x:
++        show('preset_suppress', x)
++
++e = A()
++e.__cause__ = C()
++print('cause_sets_suppress', e.__suppress_context__)
++try:
++    raise D
++except D:
++    try:
++        raise e
++    except A as x:
++        show('preset_cause', x)
++
++
++def from_in_function():
++    try:
++        {}['k']
++    except KeyError as k:
++        raise ValueError('v') from k
++
++try:
++    raise C
++except C:
++    try:
++        from_in_function()
++    except ValueError as e:
++        show('from_in_function', e)
+diff --git a/www/tests/exc_ctx_4b9e21/programs/runtime_errors.py b/www/tests/exc_ctx_4b9e21/programs/runtime_errors.py
+new file mode 100644
+index 000000000..4461660ab
+--- /dev/null
++++ b/www/tests/exc_ctx_4b9e21/programs/runtime_errors.py
+@@ -0,0 +1,97 @@
++class Bad:
++    def __len__(self):
++        raise B('len')
++
++    def __add__(self, other):
++        return 1 / 0
++
++    def __getitem__(self, key):
++        return {}[key]
++
++    def __eq__(self, other):
++        raise C('eq')
++
++    def __hash__(self):
++        raise D('hash')
++
++    def __iter__(self):
++        raise B('iter')
++
++cases = [
++    ('add', lambda: 1 + 'a'),
++    ('index', lambda: [][1]),
++    ('key', lambda: {}['x']),
++    ('attr', lambda: None.foo),
++    ('name', lambda: undefined_name_xyz),
++    ('zero', lambda: 1 // 0),
++    ('len', lambda: len(Bad())),
++    ('dunder_add', lambda: Bad() + 1),
++    ('dunder_getitem', lambda: Bad()['k']),
++    ('dunder_eq', lambda: Bad() == 1),
++    ('dunder_hash', lambda: {Bad(): 1}),
++]
++for label, func in cases:
++    try:
++        raise A
++    except A:
++        try:
++            func()
++        except Exception as e:
++            show(label, e)
++
++
++def direct():
++    try:
++        raise A
++    except A:
++        try:
++            x = 1 + 'a'
++        except TypeError as e:
++            show('direct_add', e)
++        try:
++            [][3]
++        except IndexError as e:
++            show('direct_index', e)
++        try:
++            None.foo
++        except AttributeError as e:
++            show('direct_attr', e)
++        try:
++            undefined_name_abc
++        except NameError as e:
++            show('direct_name', e)
++        try:
++            assert False
++        except AssertionError as e:
++            show('direct_assert', e)
++        try:
++            a, b = [1]
++        except ValueError as e:
++            show('direct_unpack', e)
++        try:
++            import no_such_module_qq
++        except ImportError as e:
++            show('direct_import', e)
++        try:
++            1.5 / 0
++        except ZeroDivisionError as e:
++            show('direct_zero', e)
++        try:
++            for x in Bad():
++                pass
++        except B as e:
++            show('direct_iter', e)
++
++direct()
++
++try:
++    raise C
++except C:
++    try:
++        assert 1 > 2, 'msg'
++    except AssertionError as e:
++        show('module_assert', e)
++    try:
++        undefined_module_level
++    except NameError as e:
++        show('module_name', e)
+diff --git a/www/tests/exc_ctx_4b9e21/programs/with_enter.py b/www/tests/exc_ctx_4b9e21/programs/with_enter.py
+new file mode 100644
+index 000000000..82ce7f516
+--- /dev/null
++++ b/www/tests/exc_ctx_4b9e21/programs/with_enter.py
+@@ -0,0 +1,69 @@
++class CM:
++    def __init__(self, label, enter_raises=None):
++        self.label = label
++        self.enter_raises = enter_raises
++
++    def __enter__(self):
++        state(self.label + '_enter')
++        if self.enter_raises is not None:
++            raise self.enter_raises
++        return self
++
++    def __exit__(self, t, v, tb):
++        return False
++
++
++class RuntimeEnter:
++    def __enter__(self):
++        return {}['no key']
++
++    def __exit__(self, *args):
++        return False
++
++with CM('outside'):
++    pass
++
++try:
++    raise C
++except C:
++    try:
++        with CM('enter', enter_raises=D()):
++            pass
++    except D as e:
++        show('enter_raises', e)
++    try:
++        with RuntimeEnter():
++            pass
++    except KeyError as e:
++        show('enter_runtime', e)
++    with CM('normal_in_handler'):
++        state('body_in_handler')
++
++
++def in_function():
++    try:
++        raise A
++    except A:
++        with CM('function_enter'):
++            pass
++        try:
++            with CM('first'), CM('second', enter_raises=B()):
++                pass
++        except B as e:
++            show('second_enter_raises', e)
++
++in_function()
++
++
++def body_error():
++    try:
++        with CM('body'):
++            raise A
++    except A:
++        with CM('enter_after_body_error', enter_raises=B()):
++            pass
++
++try:
++    body_error()
++except B as e:
++    show('enter_in_handler_of_body_error', e)
+diff --git a/www/tests/exc_ctx_4b9e21/programs/with_exit.py b/www/tests/exc_ctx_4b9e21/programs/with_exit.py
+new file mode 100644
+index 000000000..0e67979ee
+--- /dev/null
++++ b/www/tests/exc_ctx_4b9e21/programs/with_exit.py
+@@ -0,0 +1,103 @@
++class CM:
++    def __init__(self, label, exit_raises=None, suppress=False):
++        self.label = label
++        self.exit_raises = exit_raises
++        self.suppress = suppress
++
++    def __enter__(self):
++        return self
++
++    def __exit__(self, t, v, tb):
++        print(self.label + '_exit_args', name(v), v is sys.exception())
++        state(self.label + '_exit')
++        if self.exit_raises is not None:
++            raise self.exit_raises
++        return self.suppress
++
++try:
++    with CM('raising', exit_raises=B()):
++        raise A
++except B as e:
++    show('exit_raises', e)
++
++
++class RuntimeExit:
++    def __enter__(self):
++        return self
++
++    def __exit__(self, *args):
++        return args[1].missing_attribute
++
++try:
++    with RuntimeExit():
++        [][0]
++except AttributeError as e:
++    show('exit_runtime', e)
++
++try:
++    raise C
++except C:
++    with CM('normal_in_handler'):
++        pass
++    try:
++        with CM('exit_in_handler', exit_raises=A()):
++            pass
++    except A as e:
++        show('exit_in_handler', e)
++    try:
++        with CM('body_in_handler', exit_raises=B()):
++            raise D
++    except B as e:
++        show('body_and_exit_in_handler', e)
++
++with CM('suppressing', suppress=True):
++    raise A
++state('after_suppress')
++try:
++    raise B
++except B as e:
++    show('after_suppress_raise', e)
++
++
++def in_function():
++    try:
++        with CM('nested_outer', exit_raises=C()):
++            with CM('nested_inner', exit_raises=B()):
++                raise A
++    except C as e:
++        show('nested_with', e)
++
++in_function()
++
++
++def with_finally():
++    try:
++        with CM('in_try'):
++            raise A
++    finally:
++        state('with_finally')
++
++try:
++    with_finally()
++except A as e:
++    show('with_finally', e)
++
++
++def helper():
++    state('helper_in_exit')
++
++
++class ExitCalls:
++    def __enter__(self):
++        return self
++
++    def __exit__(self, *args):
++        helper()
++        return True
++
++try:
++    raise C
++except C:
++    with ExitCalls():
++        raise D
++    state('after_exit_calls')
+diff --git a/www/tests/exc_ctx_4b9e21/programs/yield_from.py b/www/tests/exc_ctx_4b9e21/programs/yield_from.py
+new file mode 100644
+index 000000000..3810788d5
+--- /dev/null
++++ b/www/tests/exc_ctx_4b9e21/programs/yield_from.py
+@@ -0,0 +1,106 @@
++def inner():
++    try:
++        yield 1
++    except A:
++        state('inner_caught')
++        raise B
++
++
++def outer():
++    try:
++        yield from inner()
++    except B as e:
++        show('yield_from_inner', e)
++        state('outer_caught')
++        yield 2
++
++g = outer()
++next(g)
++print('yield_from_throw', g.throw(A))
++
++
++def inner_raises():
++    yield 1
++    raise D
++
++
++def outer_in_handler():
++    try:
++        raise C
++    except C:
++        yield from inner_raises()
++
++g = outer_in_handler()
++next(g)
++try:
++    next(g)
++except D as e:
++    show('yield_from_in_handler', e)
++
++
++def inner_state():
++    yield name(sys.exception())
++    yield name(sys.exception())
++
++
++def outer_state():
++    try:
++        raise A
++    except A:
++        yield from inner_state()
++
++g = outer_state()
++print('yield_from_sees', next(g))
++try:
++    raise B
++except B:
++    print('yield_from_sees_again', next(g))
++
++
++def deep_gen():
++    try:
++        raise A
++    except A:
++        yield from middle_gen()
++
++
++def middle_gen():
++    try:
++        raise B
++    except B:
++        yield name(sys.exception())
++        yield from leaf_gen()
++
++
++def leaf_gen():
++    yield name(sys.exception())
++    raise C
++
++g = deep_gen()
++print('deep1', next(g))
++print('deep2', next(g))
++try:
++    raise D
++except D:
++    try:
++        next(g)
++    except C as e:
++        show('deep_end', e)
++
++
++def closing_inner():
++    try:
++        yield 1
++    finally:
++        raise C
++
++
++def closing_outer():
++    yield from closing_inner()
++
++g = closing_outer()
++next(g)
++try:
++    g.close()
++except C as e:
++    show('yield_from_close', e)
+diff --git a/www/tests/exc_ctx_4b9e21/test_brython_suite_7d3f19.py b/www/tests/exc_ctx_4b9e21/test_brython_suite_7d3f19.py
+new file mode 100644
+index 000000000..ef4eee657
+--- /dev/null
++++ b/www/tests/exc_ctx_4b9e21/test_brython_suite_7d3f19.py
+@@ -0,0 +1,49 @@
++"""Test scripts of www/tests run with brython-run, and programs whose
++exceptions Brython already handled as CPython 3.15 does."""
++import pytest
++
++from compare import (BASE_PROGRAMS, REPO, assert_same_output,
++                     assert_same_uncaught, run_brython, with_helpers,
++                     write_program)
++
++TESTS = REPO / 'www' / 'tests'
++
++# Scripts that only use modules available outside the browser
++SCRIPTS = [
++    'test_builtins', 'test_classes', 'test_collections', 'test_copy',
++    'test_dataclasses', 'test_decorators', 'test_descriptors',
++    'test_fstrings', 'test_functools', 'test_generators', 'test_iterators',
++    'test_itertools', 'test_list', 'test_math', 'test_numbers', 'test_set',
++    'test_string_format', 'test_string_methods', 'test_sys',
++    'test_traceback', 'test_types', 'test_unittest',
++]
++
++# The scripts import the module "tester" of www/tests; brython-run doesn't
++# import local files, so the module is created from its source first.
++TESTER_PRELUDE = '''\
++import sys as _sys, types as _types
++_module = _types.ModuleType('tester')
++exec({source!r}, _module.__dict__)
++_sys.modules['tester'] = _module
++del _sys, _types, _module
++'''
++
++
++@pytest.mark.parametrize('script', SCRIPTS)
++def test_script(tmp_path, script):
++    tester = (TESTS / 'tester.py').read_text(encoding='utf-8')
++    source = (TESTS / f'{script}.py').read_text(encoding='utf-8')
++    program = write_program(tmp_path,
++                            TESTER_PRELUDE.format(source=tester) + source)
++    result = run_brython(program)
++    assert result.returncode == 0, result.stdout + result.stderr
++
++
++@pytest.mark.parametrize('name', sorted(
++    path.stem for path in BASE_PROGRAMS.glob('*.py')))
++def test_program(tmp_path, name):
++    path = BASE_PROGRAMS / f'{name}.py'
++    if name.startswith('uncaught_'):
++        assert_same_uncaught(tmp_path, path.read_text(encoding='utf-8'))
++    else:
++        assert_same_output(tmp_path, with_helpers(path))
+diff --git a/www/tests/exc_ctx_4b9e21/test_exception_context_7d3f19.py b/www/tests/exc_ctx_4b9e21/test_exception_context_7d3f19.py
+new file mode 100644
+index 000000000..3433864ff
+--- /dev/null
++++ b/www/tests/exc_ctx_4b9e21/test_exception_context_7d3f19.py
+@@ -0,0 +1,115 @@
++"""Implicit exception chaining (__context__) and the exception being handled
++(sys.exception(), sys.exc_info()) are the same as in CPython 3.15.
++
++Each program of programs/ prints the chains of the exceptions it catches and
++the exception being handled at various points; Brython must print the same
++lines as CPython. The programs of uncaught/ end with an uncaught exception:
++the traceback must show the same chain of exceptions.
++"""
++import pytest
++
++from compare import (PROGRAMS, UNCAUGHT, assert_same_output,
++                     assert_same_uncaught, with_helpers)
++
++
++def check(tmp_path, name):
++    assert_same_output(tmp_path, with_helpers(PROGRAMS / f'{name}.py'))
++
++
++def test_called_function(tmp_path):
++    check(tmp_path, 'called_function')
++
++
++def test_runtime_errors(tmp_path):
++    check(tmp_path, 'runtime_errors')
++
++
++def test_builtin_errors(tmp_path):
++    check(tmp_path, 'builtin_errors')
++
++
++def test_nested_handlers(tmp_path):
++    check(tmp_path, 'nested_handlers')
++
++
++def test_finally_while_propagating(tmp_path):
++    check(tmp_path, 'finally_propagating')
++
++
++def test_except_star(tmp_path):
++    check(tmp_path, 'except_star')
++
++
++def test_lambda(tmp_path):
++    check(tmp_path, 'lambda_function')
++
++
++def test_comprehensions(tmp_path):
++    check(tmp_path, 'comprehensions')
++
++
++def test_generator_expressions(tmp_path):
++    check(tmp_path, 'generator_expressions')
++
++
++def test_class_body(tmp_path):
++    check(tmp_path, 'class_body')
++
++
++def test_property_getter(tmp_path):
++    check(tmp_path, 'property_getter')
++
++
++def test_init(tmp_path):
++    check(tmp_path, 'init_method')
++
++
++def test_with_enter(tmp_path):
++    check(tmp_path, 'with_enter')
++
++
++def test_with_exit(tmp_path):
++    check(tmp_path, 'with_exit')
++
++
++def test_generator_next_send(tmp_path):
++    check(tmp_path, 'generator_next_send')
++
++
++def test_generator_throw(tmp_path):
++    check(tmp_path, 'generator_throw')
++
++
++def test_generator_close(tmp_path):
++    check(tmp_path, 'generator_close')
++
++
++def test_yield_from(tmp_path):
++    check(tmp_path, 'yield_from')
++
++
++def test_generator_suspended_in_handler(tmp_path):
++    check(tmp_path, 'generator_suspended_in_handler')
++
++
++def test_exec_eval(tmp_path):
++    check(tmp_path, 'exec_eval')
++
++
++def test_bare_raise(tmp_path):
++    check(tmp_path, 'bare_raise')
++
++
++def test_raise_from_and_suppress_context(tmp_path):
++    check(tmp_path, 'raise_from')
++
++
++def test_context_cycles(tmp_path):
++    check(tmp_path, 'context_cycles')
++
++
++@pytest.mark.parametrize('name', sorted(path.stem for path in
++                                        UNCAUGHT.glob('*.py')))
++def test_uncaught_traceback(tmp_path, name):
++    source = (UNCAUGHT / f'{name}.py').read_text(encoding='utf-8')
++    assert_same_uncaught(tmp_path, source)
+diff --git a/www/tests/exc_ctx_4b9e21/uncaught/cause.py b/www/tests/exc_ctx_4b9e21/uncaught/cause.py
+new file mode 100644
+index 000000000..e4c0ce431
+--- /dev/null
++++ b/www/tests/exc_ctx_4b9e21/uncaught/cause.py
+@@ -0,0 +1,9 @@
++class A(Exception): pass
++class B(Exception): pass
++try:
++    raise A('first')
++except A as a:
++    try:
++        1 / 0
++    except ZeroDivisionError as z:
++        raise B('second') from z
+diff --git a/www/tests/exc_ctx_4b9e21/uncaught/cause_and_context.py b/www/tests/exc_ctx_4b9e21/uncaught/cause_and_context.py
+new file mode 100644
+index 000000000..a628623ce
+--- /dev/null
++++ b/www/tests/exc_ctx_4b9e21/uncaught/cause_and_context.py
+@@ -0,0 +1,15 @@
++class A(Exception): pass
++class B(Exception): pass
++class C(Exception): pass
++def f():
++    try:
++        raise A('a')
++    except A:
++        try:
++            raise B('b')
++        except B as b:
++            raise C('c') from b
++try:
++    f()
++finally:
++    print('finally runs')
+diff --git a/www/tests/exc_ctx_4b9e21/uncaught/cycle.py b/www/tests/exc_ctx_4b9e21/uncaught/cycle.py
+new file mode 100644
+index 000000000..1b8655883
+--- /dev/null
++++ b/www/tests/exc_ctx_4b9e21/uncaught/cycle.py
+@@ -0,0 +1,11 @@
++class A(Exception): pass
++class B(Exception): pass
++class C(Exception): pass
++x = A('x')
++y = B('y')
++x.__context__ = y
++y.__context__ = x
++try:
++    raise C('c')
++except C:
++    raise x
+diff --git a/www/tests/exc_ctx_4b9e21/uncaught/deep.py b/www/tests/exc_ctx_4b9e21/uncaught/deep.py
+new file mode 100644
+index 000000000..633966cc5
+--- /dev/null
++++ b/www/tests/exc_ctx_4b9e21/uncaught/deep.py
+@@ -0,0 +1,13 @@
++def level3():
++    raise LookupError('three')
++def level2():
++    try:
++        level3()
++    finally:
++        int('two')
++def level1():
++    try:
++        level2()
++    except ValueError:
++        None.one
++level1()
+diff --git a/www/tests/exc_ctx_4b9e21/uncaught/exec.py b/www/tests/exc_ctx_4b9e21/uncaught/exec.py
+new file mode 100644
+index 000000000..368df9c86
+--- /dev/null
++++ b/www/tests/exc_ctx_4b9e21/uncaught/exec.py
+@@ -0,0 +1,4 @@
++try:
++    exec('x = [1][2]')
++except IndexError:
++    eval('{}["k"]')
+diff --git a/www/tests/exc_ctx_4b9e21/uncaught/finally.py b/www/tests/exc_ctx_4b9e21/uncaught/finally.py
+new file mode 100644
+index 000000000..9ca3c4724
+--- /dev/null
++++ b/www/tests/exc_ctx_4b9e21/uncaught/finally.py
+@@ -0,0 +1,6 @@
++def f():
++    try:
++        [][0]
++    finally:
++        None.attr
++f()
+diff --git a/www/tests/exc_ctx_4b9e21/uncaught/generator.py b/www/tests/exc_ctx_4b9e21/uncaught/generator.py
+new file mode 100644
+index 000000000..76cffecd2
+--- /dev/null
++++ b/www/tests/exc_ctx_4b9e21/uncaught/generator.py
+@@ -0,0 +1,11 @@
++def g():
++    try:
++        yield 1
++    finally:
++        raise RuntimeError('in finally')
++it = g()
++next(it)
++try:
++    raise LookupError('outer')
++except LookupError:
++    it.close()
+diff --git a/www/tests/exc_ctx_4b9e21/uncaught/simple.py b/www/tests/exc_ctx_4b9e21/uncaught/simple.py
+new file mode 100644
+index 000000000..e6ef9ff79
+--- /dev/null
++++ b/www/tests/exc_ctx_4b9e21/uncaught/simple.py
+@@ -0,0 +1,7 @@
++def cleanup():
++    raise ValueError("cleanup failed")
++
++try:
++    {}["missing"]
++except KeyError:
++    cleanup()
+diff --git a/www/tests/exc_ctx_4b9e21/uncaught/suppress_cycle.py b/www/tests/exc_ctx_4b9e21/uncaught/suppress_cycle.py
+new file mode 100644
+index 000000000..e6f525210
+--- /dev/null
++++ b/www/tests/exc_ctx_4b9e21/uncaught/suppress_cycle.py
+@@ -0,0 +1,13 @@
++class A(Exception): pass
++class B(Exception): pass
++e = B('manual')
++e.__context__ = A('hidden')
++e.__suppress_context__ = True
++try:
++    raise A('visible')
++except A:
++    try:
++        raise e
++    except B as b:
++        b.__suppress_context__ = False
++        raise
+diff --git a/www/tests/exc_ctx_4b9e21/uncaught/with.py b/www/tests/exc_ctx_4b9e21/uncaught/with.py
+new file mode 100644
+index 000000000..ed07b5f0f
+--- /dev/null
++++ b/www/tests/exc_ctx_4b9e21/uncaught/with.py
+@@ -0,0 +1,7 @@
++class CM:
++    def __enter__(self):
++        return self
++    def __exit__(self, *args):
++        raise OSError('exit failed')
++with CM():
++    int('x')

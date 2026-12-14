@@ -1,0 +1,368 @@
+diff --git a/CHANGELOG.txt b/CHANGELOG.txt
+index 8daf94d..7905470 100644
+--- a/CHANGELOG.txt
++++ b/CHANGELOG.txt
+@@ -15,6 +15,7 @@
+ * Optimization: `$ref` inside an array or an object does not copy all local variables to make the name for each item
+ * Added support of dependentRequired and dependentSchemas from draft-2019
+ * Added support of minContains and maxContains from draft-2019
++* Added support of unevaluatedProperties and unevaluatedItems from draft-2019
+ 
+ === 2.22.3 (2026-11-01)
+ 
+diff --git a/fastjsonschema/draft2019.py b/fastjsonschema/draft2019.py
+index 9ae3bb5..ca8ce38 100644
+--- a/fastjsonschema/draft2019.py
++++ b/fastjsonschema/draft2019.py
+@@ -1,4 +1,5 @@
+ from collections import OrderedDict
++from contextlib import contextmanager
+ 
+ from .draft07 import CodeGeneratorDraft07
+ from .exceptions import JsonSchemaDefinitionException
+@@ -36,8 +37,22 @@ class CodeGeneratorDraft2019(CodeGeneratorDraft07):
+             ('dependentRequired', self.generate_dependent_required),
+             ('dependentSchemas', self.generate_dependent_schemas),
+         ]
++        # They depend on what all other keywords evaluated, so they have to be the last ones.
++        keywords += [
++            ('unevaluatedProperties', self.generate_unevaluated_properties),
++            ('unevaluatedItems', self.generate_unevaluated_items),
++        ]
+         self._json_keywords_to_function = OrderedDict(keywords)
+ 
++        # Names of variables in the generated code collecting which properties (a set of
++        # names) and items (a count of the leading ones) of the current variable were
++        # evaluated. None when nothing needs to know it.
++        self._evaluated_properties = None
++        self._evaluated_items = None
++        # Whether the next subschema is only tried out (see ``trial_validation``).
++        self._evaluated_trial = False
++        self._evaluated_count = 0
++
+     def generate_dependent_required(self):
+         """
+         Means when object has property, it needs to have also other properties.
+@@ -135,3 +150,281 @@ class CodeGeneratorDraft2019(CodeGeneratorDraft07):
+                         max_contains,
+                         rule='maxContains',
+                     )
++
++    def generate_validation_function(self, uri, name):
++        """
++        Validation function for a ``$ref`` used where unevaluated properties or items
++        matter is generated with a key ``(uri, 'evaluated')``. It returns also what it
++        evaluated: ``(data, evaluated properties, count of evaluated items)``.
++        """
++        if not isinstance(uri, tuple):
++            super().generate_validation_function(uri, name)
++            return
++        self._validation_functions_done.add(uri)
++        self.l('')
++        with self._resolver.resolving(uri[0]) as definition:
++            with self.l('def {}(data, custom_formats={{}}, name_prefix=None):', name):
++                if not self._fast_fail:
++                    self.l('errors = []')
++                self._evaluated_properties = self._create_evaluated_variable('data', 'properties')
++                self._evaluated_items = self._create_evaluated_variable('data', 'items')
++                self.generate_func_code_block(definition, 'data', 'data', clear_variables=True)
++                if not self._fast_fail:
++                    self.l('if errors: raise JsonSchemaValuesException(errors)')
++                self.l('return data, {}, {}', self._evaluated_properties, self._evaluated_items)
++                self._evaluated_properties = self._evaluated_items = None
++
++    def _create_evaluated_variable(self, variable, kind):
++        self._evaluated_count += 1
++        name = '{}_evaluated_{}{}'.format(variable, kind, self._evaluated_count)
++        self.l('{} = {}', name, 'set()' if kind == 'properties' else '0')
++        return name
++
++    def generate_func_code_block(self, definition, variable, variable_name, clear_variables=False):
++        """
++        What a subschema evaluates counts for the unevaluated keywords around it only
++        when it is applied to the same value. A subschema which is only tried out
++        collects it separately and adds it only when it passes.
++        """
++        backup = self._evaluated_properties, self._evaluated_items, self._evaluated_trial
++        trial, self._evaluated_trial = self._evaluated_trial, False
++        tracked = backup[0] is not None or backup[1] is not None
++        if self._variable is not None and variable != self._variable:
++            self._evaluated_properties = self._evaluated_items = None
++        elif trial and tracked:
++            if backup[0] is not None:
++                self._evaluated_properties = self._create_evaluated_variable(variable, 'properties')
++            if backup[1] is not None:
++                self._evaluated_items = self._create_evaluated_variable(variable, 'items')
++        try:
++            count = super().generate_func_code_block(definition, variable, variable_name, clear_variables)
++            if trial and tracked and variable == self._variable:
++                if backup[0] is not None:
++                    self.l('{}.update({})', backup[0], self._evaluated_properties)
++                if backup[1] is not None:
++                    self.l('{0} = max({0}, {1})', backup[1], self._evaluated_items)
++        finally:
++            self._evaluated_properties, self._evaluated_items, self._evaluated_trial = backup
++        return count
++
++    @contextmanager
++    def trial_validation(self):
++        with super().trial_validation():
++            trial, self._evaluated_trial = self._evaluated_trial, True
++            try:
++                yield
++            finally:
++                self._evaluated_trial = trial
++
++    def run_generate_functions(self, definition):
++        """
++        A definition with an unevaluated keyword collects what it evaluates on its own.
++        Because that keyword evaluates everything left, the definition then evaluated
++        everything for the definitions around it.
++        """
++        backup = self._evaluated_properties, self._evaluated_items
++        unevaluated_properties = 'unevaluatedProperties' in definition
++        unevaluated_items = 'unevaluatedItems' in definition
++        if unevaluated_properties:
++            self._evaluated_properties = self._create_evaluated_variable(self._variable, 'properties')
++        if unevaluated_items:
++            self._evaluated_items = self._create_evaluated_variable(self._variable, 'items')
++        try:
++            count = super().run_generate_functions(definition)
++        finally:
++            self._evaluated_properties, self._evaluated_items = backup
++        if unevaluated_properties and self._evaluated_properties is not None:
++            self.create_variable_is_dict()
++            with self.l('if {variable}_is_dict:'):
++                self.l('{}.update({variable})', self._evaluated_properties)
++        if unevaluated_items and self._evaluated_items is not None:
++            self.create_variable_is_list()
++            with self.l('if {variable}_is_list:'):
++                self.l('{} = len({variable})', self._evaluated_items)
++        return count
++
++    def generate_ref(self):
++        """
++        Where unevaluated properties or items matter, the referenced definition has to
++        tell what it evaluated, so it is validated by its own variant of the function.
++        """
++        if self._evaluated_properties is None and self._evaluated_items is None:
++            return super().generate_ref()
++        with self._resolver.in_scope(self._definition['$ref']):
++            name = 'evaluated_' + self._resolver.get_scope_name()
++            uri = (self._resolver.get_uri(), 'evaluated')
++            if uri not in self._validation_functions_done:
++                self._needed_validation_functions[uri] = name
++            name_arg = self._ref_name_arg()
++            if self._fast_fail:
++                self.l('{variable}_ref = {}({variable}, custom_formats, {name_arg})', name, name_arg=name_arg)
++                self._generate_ref_evaluated()
++            else:
++                with self.l('try:', optimize=False):
++                    self.l('{variable}_ref = {}({variable}, custom_formats, {name_arg})', name, name_arg=name_arg)
++                with self.l('except JsonSchemaValuesException as e:'):
++                    self.l('errors.extend(e.errors)')
++                with self.l('else:'):
++                    self._generate_ref_evaluated()
++        return None
++
++    def _generate_ref_evaluated(self):
++        if self._evaluated_properties is not None:
++            self.l('{}.update({variable}_ref[1])', self._evaluated_properties)
++        if self._evaluated_items is not None:
++            self.l('{0} = max({0}, {variable}_ref[2])', self._evaluated_items)
++
++    def generate_any_of(self):
++        """
++        Where unevaluated properties or items matter, all subschemas have to be tried,
++        because everything evaluated by any passing one counts.
++        """
++        if self._evaluated_properties is None and self._evaluated_items is None:
++            super().generate_any_of()
++            return
++        self._any_or_one_of_count += 1
++        count = self._any_or_one_of_count
++        self.l('{variable}_any_of_count{count} = 0', count=count)
++        for definition_item in self._definition['anyOf']:
++            with self.l('try:', optimize=False):
++                with self.trial_validation():
++                    self.generate_func_code_block(
++                        definition_item, self._variable, self._variable_name, clear_variables=True,
++                    )
++                self.l('{variable}_any_of_count{count} += 1', count=count)
++            self.l('except {}: pass', VALIDATION_EXCEPTIONS)
++
++        with self.l('if not {variable}_any_of_count{count}:', count=count, optimize=False):
++            self.exc('{name} cannot be validated by any definition', rule='anyOf')
++
++    def generate_not(self):
++        """
++        Nothing evaluated by the ``not`` subschema counts.
++        """
++        backup = self._evaluated_properties, self._evaluated_items
++        self._evaluated_properties = self._evaluated_items = None
++        try:
++            super().generate_not()
++        finally:
++            self._evaluated_properties, self._evaluated_items = backup
++
++    def generate_properties(self):
++        super().generate_properties()
++        if self._evaluated_properties is not None:
++            with self.l('if {variable}_is_dict:'):
++                self.l(
++                    '{}.update({variable}.keys() & {})',
++                    self._evaluated_properties,
++                    repr(list(self._definition['properties'])),
++                )
++
++    def generate_pattern_properties(self):
++        super().generate_pattern_properties()
++        patterns = self._definition['patternProperties']
++        if self._evaluated_properties is not None and patterns:
++            with self.l('if {variable}_is_dict:'):
++                matches = ' or '.join(
++                    'REGEX_PATTERNS[{}].search({}_key)'.format(repr(pattern), self._variable)
++                    for pattern in patterns
++                )
++                self.l(
++                    '{}.update({variable}_key for {variable}_key in {variable} if {})',
++                    self._evaluated_properties,
++                    matches,
++                )
++
++    def generate_additional_properties(self):
++        super().generate_additional_properties()
++        if self._evaluated_properties is not None:
++            with self.l('if {variable}_is_dict:'):
++                self.l('{}.update({variable})', self._evaluated_properties)
++
++    def generate_items(self):
++        super().generate_items()
++        if self._evaluated_items is None:
++            return
++        items_definition = self._definition['items']
++        if isinstance(items_definition, list) and 'additionalItems' not in self._definition:
++            self.l('{0} = max({0}, {1})', self._evaluated_items, len(items_definition))
++        else:
++            self.create_variable_is_list()
++            with self.l('if {variable}_is_list:'):
++                self.l('{} = len({variable})', self._evaluated_items)
++
++    def generate_unevaluated_properties(self):
++        """
++        Means that properties which no other keyword evaluated (also in subschemas
++        applied to the same object which passed) are validated by this definition.
++
++        .. code-block:: python
++
++            {
++                'properties': {'foo': {'type': 'string'}},
++                'oneOf': [
++                    {'properties': {'bar': {'type': 'integer'}}, 'required': ['bar']},
++                    {'properties': {'baz': {'type': 'integer'}}, 'required': ['baz']},
++                ],
++                'unevaluatedProperties': False,
++            }
++
++        Valid object is for example ``{'foo': 'a', 'bar': 1}``, but not
++        ``{'foo': 'a', 'bar': 1, 'baz': 2}`` or ``{'foo': 'a', 'bar': 1, 'other': 3}``.
++        """
++        unevaluated_definition = self._definition['unevaluatedProperties']
++        if unevaluated_definition is True or unevaluated_definition == {}:
++            return
++        self.create_variable_is_dict()
++        with self.l('if {variable}_is_dict:'):
++            if unevaluated_definition is False:
++                self.l(
++                    '{variable}_unevaluated = [{variable}_key for {variable}_key in {variable}'
++                    ' if {variable}_key not in {}]',
++                    self._evaluated_properties,
++                )
++                with self.l('if {variable}_unevaluated:'):
++                    self.exc(
++                        '{name} must not contain "+str({variable}_unevaluated)+" unevaluated properties',
++                        rule='unevaluatedProperties',
++                    )
++            else:
++                with self.l('for {variable}_key, {variable}_value in {variable}.items():'):
++                    with self.l('if {variable}_key not in {}:', self._evaluated_properties):
++                        self.generate_func_code_block(
++                            unevaluated_definition,
++                            '{}_value'.format(self._variable),
++                            '{}.{{{}_key}}'.format(self._variable_name, self._variable),
++                            clear_variables=True,
++                        )
++
++    def generate_unevaluated_items(self):
++        """
++        Means that items which no other keyword evaluated (also in subschemas applied
++        to the same array which passed) are validated by this definition.
++
++        .. code-block:: python
++
++            {
++                'items': [{'type': 'string'}],
++                'unevaluatedItems': {'type': 'integer'},
++            }
++
++        Valid array is for example ``['a', 1, 2]``, but not ``['a', 'b']``.
++        """
++        unevaluated_definition = self._definition['unevaluatedItems']
++        if unevaluated_definition is True or unevaluated_definition == {}:
++            return
++        self.create_variable_is_list()
++        with self.l('if {variable}_is_list:'):
++            if unevaluated_definition is False:
++                with self.l('if len({variable}) > {}:', self._evaluated_items):
++                    self.exc('{name} must not contain unevaluated items', rule='unevaluatedItems')
++            else:
++                with self.l(
++                    'for {variable}_x, {variable}_item in enumerate({variable}[{0}:], {0}):',
++                    self._evaluated_items,
++                ):
++                    self.generate_func_code_block(
++                        unevaluated_definition,
++                        '{}_item'.format(self._variable),
++                        '{}[{{{}_x}}]'.format(self._variable_name, self._variable),
++                    )
+diff --git a/fastjsonschema/generator.py b/fastjsonschema/generator.py
+index 8b1de8e..cb788f2 100644
+--- a/fastjsonschema/generator.py
++++ b/fastjsonschema/generator.py
+@@ -230,14 +230,7 @@ class CodeGenerator:
+             if uri not in self._validation_functions_done:
+                 self._needed_validation_functions[uri] = name
+             # call validation function
+-            assert self._variable_name.startswith("data")
+-            path = self._variable_name[4:]
+-            name_arg = '(name_prefix or "data") + "{}"'.format(path)
+-            if '{' in name_arg or '}' in name_arg:
+-                # Pass only the loop variables used in the path, because locals() copies all
+-                # local variables on each call.
+-                fields = [part.split('}', 1)[0] for part in path.replace('{{', '').split('{')[1:]]
+-                name_arg = name_arg + '.format(' + ', '.join(field + '=' + field for field in fields) + ')'
++            name_arg = self._ref_name_arg()
+             if self._fast_fail:
+                 self.l('{}({variable}, custom_formats, {name_arg})', name, name_arg=name_arg)
+             else:
+@@ -248,6 +241,20 @@ class CodeGenerator:
+                 with self.l('except JsonSchemaValuesException as e:'):
+                     self.l('errors.extend(e.errors)')
+ 
++    def _ref_name_arg(self):
++        """
++        Code of the ``name_prefix`` argument for calling the validation function
++        of a ``$ref`` with the current variable.
++        """
++        assert self._variable_name.startswith("data")
++        path = self._variable_name[4:]
++        name_arg = '(name_prefix or "data") + "{}"'.format(path)
++        if '{' in name_arg or '}' in name_arg:
++            # Pass only the loop variables used in the path, because locals() copies all
++            # local variables on each call.
++            fields = [part.split('}', 1)[0] for part in path.replace('{{', '').split('{')[1:]]
++            name_arg = name_arg + '.format(' + ', '.join(field + '=' + field for field in fields) + ')'
++        return name_arg
+ 
+     # pylint: disable=invalid-name
+     @indent

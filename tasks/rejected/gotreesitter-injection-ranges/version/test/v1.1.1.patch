@@ -1,0 +1,628 @@
+diff --git a/roottest/injection/injection_ranges_6e2b9d_test.go b/roottest/injection/injection_ranges_6e2b9d_test.go
+new file mode 100644
+index 000000000..89fe5413d
+--- /dev/null
++++ b/roottest/injection/injection_ranges_6e2b9d_test.go
+@@ -0,0 +1,555 @@
++package injection_test
++
++import (
++	"bytes"
++	"fmt"
++	"strings"
++	"testing"
++
++	gotreesitter "github.com/odvcencio/gotreesitter"
++	"github.com/odvcencio/gotreesitter/grammars"
++)
++
++// The markdown grammar makes the "> " (or the indentation) that continues a
++// block quote or a list item on every line a child node of the fence
++// content. These tests check that injected languages only see the text of the
++// content node that is not covered by such children, and that the
++// injection.include-children, injection.combined and #offset! directives of
++// tree-sitter injection queries are honored, both by InjectionParser and by
++// the Highlighter.
++
++const fenceInjectionQuery = `
++(fenced_code_block
++  (info_string (language) @injection.language)
++  (code_fence_content) @injection.content)
++`
++
++func entryFor(t *testing.T, filename string) *grammars.LangEntry {
++	t.Helper()
++	entry := grammars.DetectLanguage(filename)
++	if entry == nil || entry.Language() == nil {
++		t.Fatalf("no grammar for %s", filename)
++	}
++	return entry
++}
++
++func newMarkdownInjectionParser(t *testing.T, query string) *gotreesitter.InjectionParser {
++	t.Helper()
++	ip := gotreesitter.NewInjectionParser()
++	ip.RegisterLanguage("markdown", entryFor(t, "doc.md").Language())
++	ip.RegisterLanguage("go", entryFor(t, "main.go").Language())
++	ip.RegisterLanguage("python", entryFor(t, "main.py").Language())
++	if err := ip.RegisterInjectionQuery("markdown", query); err != nil {
++		t.Fatalf("RegisterInjectionQuery: %v", err)
++	}
++	return ip
++}
++
++func rng(startByte, endByte, startRow, startCol, endRow, endCol uint32) gotreesitter.Range {
++	return gotreesitter.Range{
++		StartByte:  startByte,
++		EndByte:    endByte,
++		StartPoint: gotreesitter.Point{Row: startRow, Column: startCol},
++		EndPoint:   gotreesitter.Point{Row: endRow, Column: endCol},
++	}
++}
++
++func formatRanges(source []byte, ranges []gotreesitter.Range) string {
++	parts := make([]string, 0, len(ranges))
++	for _, r := range ranges {
++		text := ""
++		if r.StartByte <= r.EndByte && int(r.EndByte) <= len(source) {
++			text = string(source[r.StartByte:r.EndByte])
++		}
++		parts = append(parts, fmt.Sprintf("[%d,%d) %d:%d-%d:%d %q",
++			r.StartByte, r.EndByte, r.StartPoint.Row, r.StartPoint.Column, r.EndPoint.Row, r.EndPoint.Column, text))
++	}
++	return strings.Join(parts, " ")
++}
++
++func formatInjections(source []byte, injections []gotreesitter.Injection) string {
++	var b strings.Builder
++	for i, inj := range injections {
++		fmt.Fprintf(&b, "\n  #%d %s %s", i, inj.Language, formatRanges(source, inj.Ranges))
++	}
++	return b.String()
++}
++
++func expectRanges(t *testing.T, what string, source []byte, got, want []gotreesitter.Range) {
++	t.Helper()
++	if g, w := formatRanges(source, got), formatRanges(source, want); g != w {
++		t.Fatalf("%s ranges:\n got  %s\n want %s", what, g, w)
++	}
++}
++
++// expectCleanChildTree checks that an injected tree parsed without errors and
++// that each of its leaves lies inside one of the injection's ranges.
++func expectCleanChildTree(t *testing.T, source []byte, inj gotreesitter.Injection) {
++	t.Helper()
++	if inj.Tree == nil || inj.Tree.RootNode() == nil {
++		t.Fatalf("%s injection has no tree", inj.Language)
++	}
++	root := inj.Tree.RootNode()
++	lang := inj.Tree.Language()
++	if root.HasError() {
++		t.Fatalf("%s injection tree has errors: %s", inj.Language, root.SExpr(lang))
++	}
++	var walk func(n *gotreesitter.Node)
++	walk = func(n *gotreesitter.Node) {
++		if n.ChildCount() == 0 {
++			if n.EndByte() == n.StartByte() {
++				return
++			}
++			for _, r := range inj.Ranges {
++				if n.StartByte() >= r.StartByte && n.EndByte() <= r.EndByte {
++					return
++				}
++			}
++			t.Fatalf("%s leaf %q at [%d,%d) is outside the injection ranges %s",
++				inj.Language, n.Text(source), n.StartByte(), n.EndByte(), formatRanges(source, inj.Ranges))
++		}
++		for i := 0; i < n.ChildCount(); i++ {
++			walk(n.Child(i))
++		}
++	}
++	walk(root)
++}
++
++func countNodes(root *gotreesitter.Node, lang *gotreesitter.Language, nodeType string) int {
++	if root == nil {
++		return 0
++	}
++	count := 0
++	var walk func(n *gotreesitter.Node)
++	walk = func(n *gotreesitter.Node) {
++		if n.Type(lang) == nodeType {
++			count++
++		}
++		for i := 0; i < n.ChildCount(); i++ {
++			walk(n.Child(i))
++		}
++	}
++	walk(root)
++	return count
++}
++
++const blockquoteFence = "> ```go\n> x := 1\n> y := 2\n> ```\n"
++
++func TestInjectionParserExcludesContentChildren(t *testing.T) {
++	ip := newMarkdownInjectionParser(t, fenceInjectionQuery)
++	source := []byte(blockquoteFence)
++	result, err := ip.Parse(source, "markdown")
++	if err != nil {
++		t.Fatalf("Parse: %v", err)
++	}
++	if len(result.Injections) != 1 {
++		t.Fatalf("got %d injections, want 1:%s", len(result.Injections), formatInjections(source, result.Injections))
++	}
++	inj := result.Injections[0]
++	if inj.Language != "go" {
++		t.Fatalf("language = %q, want go", inj.Language)
++	}
++	expectRanges(t, "go injection", source, inj.Ranges, []gotreesitter.Range{
++		rng(10, 17, 1, 2, 2, 0),
++		rng(19, 26, 2, 2, 3, 0),
++	})
++	if inj.Node == nil || inj.Node.StartByte() != 10 || inj.Node.EndByte() != 28 {
++		t.Fatalf("injection node does not span the fence content [10,28)")
++	}
++	expectCleanChildTree(t, source, inj)
++	if got := countNodes(inj.Tree.RootNode(), inj.Tree.Language(), "short_var_declaration"); got != 2 {
++		t.Fatalf("go tree has %d short_var_declaration nodes, want 2: %s", got, inj.Tree.RootNode().SExpr(inj.Tree.Language()))
++	}
++
++	units := make([]uint16, len(source))
++	for i, b := range source {
++		units[i] = uint16(b)
++	}
++	utf16Result, err := ip.ParseUTF16(units, "markdown")
++	if err != nil {
++		t.Fatalf("ParseUTF16: %v", err)
++	}
++	if len(utf16Result.Injections) != 1 {
++		t.Fatalf("UTF-16 parse: got %d injections, want 1", len(utf16Result.Injections))
++	}
++	got := utf16Result.Injections[0].Ranges
++	if len(got) != 2 || got[0].StartCodeUnit != 10 || got[0].EndCodeUnit != 17 || got[1].StartCodeUnit != 19 || got[1].EndCodeUnit != 26 {
++		t.Fatalf("UTF-16 injection ranges = %+v, want [10,17) and [19,26)", got)
++	}
++}
++
++func TestInjectionParserListItemFenceExcludesIndentation(t *testing.T) {
++	ip := newMarkdownInjectionParser(t, fenceInjectionQuery)
++	source := []byte("- item\n\n  ```go\n  x := 1\n  y := 2\n  ```\n")
++	result, err := ip.Parse(source, "markdown")
++	if err != nil {
++		t.Fatalf("Parse: %v", err)
++	}
++	if len(result.Injections) != 1 {
++		t.Fatalf("got %d injections, want 1:%s", len(result.Injections), formatInjections(source, result.Injections))
++	}
++	expectRanges(t, "go injection", source, result.Injections[0].Ranges, []gotreesitter.Range{
++		rng(18, 25, 3, 2, 4, 0),
++		rng(27, 34, 4, 2, 5, 0),
++	})
++	expectCleanChildTree(t, source, result.Injections[0])
++}
++
++func TestInjectionParserIncludeChildrenDirective(t *testing.T) {
++	const query = `
++((fenced_code_block
++  (info_string (language) @injection.language)
++  (code_fence_content) @injection.content)
++ (#eq? @injection.language "go")
++ (#set! injection.include-children))
++
++((fenced_code_block
++  (info_string (language) @injection.language)
++  (code_fence_content) @injection.content)
++ (#eq? @injection.language "python"))
++`
++	ip := newMarkdownInjectionParser(t, query)
++	source := []byte("> ```go\n> x := 1\n> ```\n>\n> ```python\n> a = 1\n> b = 2\n> ```\n")
++	result, err := ip.Parse(source, "markdown")
++	if err != nil {
++		t.Fatalf("Parse: %v", err)
++	}
++	if len(result.Injections) != 2 {
++		t.Fatalf("got %d injections, want 2:%s", len(result.Injections), formatInjections(source, result.Injections))
++	}
++	goInj, pyInj := result.Injections[0], result.Injections[1]
++	if goInj.Language != "go" || pyInj.Language != "python" {
++		t.Fatalf("injections out of order:%s", formatInjections(source, result.Injections))
++	}
++	// The go pattern keeps the children: the whole content node, "> " included.
++	expectRanges(t, "go injection", source, goInj.Ranges, []gotreesitter.Range{
++		rng(10, 19, 1, 2, 2, 2),
++	})
++	// The python pattern does not.
++	expectRanges(t, "python injection", source, pyInj.Ranges, []gotreesitter.Range{
++		rng(39, 45, 5, 2, 6, 0),
++		rng(47, 53, 6, 2, 7, 0),
++	})
++	expectCleanChildTree(t, source, pyInj)
++}
++
++const combinedFenceQuery = `
++((fenced_code_block
++  (info_string (language) @injection.language)
++  (code_fence_content) @injection.content)
++ (#set! injection.combined))
++`
++
++const combinedSource = "```go\nfunc f() {\n```\n\nsome text\n\n```python\nx = [\n```\n\n```go\n}\n```\n\n```python\n1]\n```\n"
++
++func TestInjectionParserCombinedDirective(t *testing.T) {
++	ip := newMarkdownInjectionParser(t, combinedFenceQuery)
++	source := []byte(combinedSource)
++	result, err := ip.Parse(source, "markdown")
++	if err != nil {
++		t.Fatalf("Parse: %v", err)
++	}
++	if len(result.Injections) != 2 {
++		t.Fatalf("got %d injections, want one per language:%s", len(result.Injections), formatInjections(source, result.Injections))
++	}
++	goInj, pyInj := result.Injections[0], result.Injections[1]
++	if goInj.Language != "go" || pyInj.Language != "python" {
++		t.Fatalf("injections out of order:%s", formatInjections(source, result.Injections))
++	}
++	expectRanges(t, "go injection", source, goInj.Ranges, []gotreesitter.Range{
++		rng(6, 17, 1, 0, 2, 0),
++		rng(60, 62, 11, 0, 12, 0),
++	})
++	expectRanges(t, "python injection", source, pyInj.Ranges, []gotreesitter.Range{
++		rng(43, 49, 7, 0, 8, 0),
++		rng(77, 80, 15, 0, 16, 0),
++	})
++	if goInj.Node == nil || goInj.Node.StartByte() != 6 {
++		t.Fatalf("combined injection node is not the first fence's content")
++	}
++	expectCleanChildTree(t, source, goInj)
++	expectCleanChildTree(t, source, pyInj)
++	if got := countNodes(goInj.Tree.RootNode(), goInj.Tree.Language(), "function_declaration"); got != 1 {
++		t.Fatalf("combined go tree has %d function declarations, want 1: %s", got, goInj.Tree.RootNode().SExpr(goInj.Tree.Language()))
++	}
++	if goInj.Tree == pyInj.Tree {
++		t.Fatal("go and python injections share one tree")
++	}
++
++	// Without the directive every fence is its own injection.
++	plain := newMarkdownInjectionParser(t, fenceInjectionQuery)
++	separate, err := plain.Parse(source, "markdown")
++	if err != nil {
++		t.Fatalf("Parse: %v", err)
++	}
++	if len(separate.Injections) != 4 {
++		t.Fatalf("without injection.combined got %d injections, want 4:%s", len(separate.Injections), formatInjections(source, separate.Injections))
++	}
++}
++
++func TestInjectionParserCombinedSkipsChildrenAcrossMatches(t *testing.T) {
++	ip := newMarkdownInjectionParser(t, combinedFenceQuery)
++	source := []byte("> ```go\n> func f() {\n> ```\n>\n> ```go\n> }\n> ```\n")
++	result, err := ip.Parse(source, "markdown")
++	if err != nil {
++		t.Fatalf("Parse: %v", err)
++	}
++	if len(result.Injections) != 1 {
++		t.Fatalf("got %d injections, want 1:%s", len(result.Injections), formatInjections(source, result.Injections))
++	}
++	expectRanges(t, "go injection", source, result.Injections[0].Ranges, []gotreesitter.Range{
++		rng(10, 21, 1, 2, 2, 0),
++		rng(39, 41, 5, 2, 6, 0),
++	})
++	expectCleanChildTree(t, source, result.Injections[0])
++}
++
++func TestInjectionParserOffsetDirective(t *testing.T) {
++	const query = `
++((fenced_code_block
++  (info_string (language) @injection.language)
++  (code_fence_content) @injection.content)
++ (#offset! @injection.content 1 0 0 0))
++`
++	ip := newMarkdownInjectionParser(t, query)
++	source := []byte("```go\n#!/skip this line\nx := 1\n```\n\n> ```go\n> #!skip\n> y := 2\n> z := 3\n> ```\n")
++	result, err := ip.Parse(source, "markdown")
++	if err != nil {
++		t.Fatalf("Parse: %v", err)
++	}
++	if len(result.Injections) != 2 {
++		t.Fatalf("got %d injections, want 2:%s", len(result.Injections), formatInjections(source, result.Injections))
++	}
++	expectRanges(t, "first injection", source, result.Injections[0].Ranges, []gotreesitter.Range{
++		rng(24, 31, 2, 0, 3, 0),
++	})
++	expectRanges(t, "second injection", source, result.Injections[1].Ranges, []gotreesitter.Range{
++		rng(55, 62, 7, 2, 8, 0),
++		rng(64, 71, 8, 2, 9, 0),
++	})
++	for _, inj := range result.Injections {
++		expectCleanChildTree(t, source, inj)
++	}
++}
++
++func pointAt(source []byte, offset int) gotreesitter.Point {
++	var p gotreesitter.Point
++	for i := 0; i < offset && i < len(source); i++ {
++		if source[i] == '\n' {
++			p.Row++
++			p.Column = 0
++		} else {
++			p.Column++
++		}
++	}
++	return p
++}
++
++func TestInjectionParserIncrementalMatchesFreshParse(t *testing.T) {
++	ip := newMarkdownInjectionParser(t, combinedFenceQuery)
++	source1 := []byte("> ```go\n> func f() {\n> ```\n>\n> ```go\n> }\n> ```\n")
++	result1, err := ip.Parse(source1, "markdown")
++	if err != nil {
++		t.Fatalf("Parse: %v", err)
++	}
++	if len(result1.Injections) != 1 {
++		t.Fatalf("got %d injections, want 1", len(result1.Injections))
++	}
++
++	// Rename f to fn inside the first fence.
++	at := bytes.Index(source1, []byte("f()"))
++	source2 := append(append(append([]byte{}, source1[:at]...), []byte("fn")...), source1[at+1:]...)
++	start := pointAt(source1, at)
++	result1.Tree.Edit(gotreesitter.InputEdit{
++		StartByte:   uint32(at),
++		OldEndByte:  uint32(at + 1),
++		NewEndByte:  uint32(at + 2),
++		StartPoint:  start,
++		OldEndPoint: gotreesitter.Point{Row: start.Row, Column: start.Column + 1},
++		NewEndPoint: gotreesitter.Point{Row: start.Row, Column: start.Column + 2},
++	})
++	result2, err := ip.ParseIncremental(source2, "markdown", result1)
++	if err != nil {
++		t.Fatalf("ParseIncremental: %v", err)
++	}
++	if len(result2.Injections) != 1 {
++		t.Fatalf("incremental: got %d injections, want 1:%s", len(result2.Injections), formatInjections(source2, result2.Injections))
++	}
++	want := []gotreesitter.Range{
++		rng(10, 22, 1, 2, 2, 0),
++		rng(40, 42, 5, 2, 6, 0),
++	}
++	expectRanges(t, "incremental go injection", source2, result2.Injections[0].Ranges, want)
++	expectCleanChildTree(t, source2, result2.Injections[0])
++	if got := countNodes(result2.Injections[0].Tree.RootNode(), result2.Injections[0].Tree.Language(), "function_declaration"); got != 1 {
++		t.Fatalf("incremental go tree has %d function declarations, want 1", got)
++	}
++
++	fresh := newMarkdownInjectionParser(t, combinedFenceQuery)
++	result3, err := fresh.Parse(source2, "markdown")
++	if err != nil {
++		t.Fatalf("Parse: %v", err)
++	}
++	if len(result3.Injections) != 1 {
++		t.Fatalf("fresh parse: got %d injections, want 1", len(result3.Injections))
++	}
++	expectRanges(t, "fresh go injection", source2, result3.Injections[0].Ranges, want)
++	if a, b := result2.Injections[0].Tree.RootNode().SExpr(result2.Injections[0].Tree.Language()),
++		result3.Injections[0].Tree.RootNode().SExpr(result3.Injections[0].Tree.Language()); a != b {
++		t.Fatalf("incremental tree differs from fresh parse:\n %s\n %s", a, b)
++	}
++}
++
++// Highlighter
++
++func captureAt(ranges []gotreesitter.HighlightRange, offset uint32) string {
++	capture := ""
++	for _, r := range ranges {
++		if r.StartByte <= offset && offset < r.EndByte {
++			capture = r.Capture
++		}
++	}
++	return capture
++}
++
++func formatHighlights(source []byte, ranges []gotreesitter.HighlightRange) string {
++	var b strings.Builder
++	for _, r := range ranges {
++		fmt.Fprintf(&b, "\n  %d-%d %s %q", r.StartByte, r.EndByte, r.Capture, source[r.StartByte:r.EndByte])
++	}
++	return b.String()
++}
++
++// expectCaptures checks the capture of the first byte of each listed
++// substring occurrence. An empty want means "no highlight at all".
++func expectCaptures(t *testing.T, source []byte, ranges []gotreesitter.HighlightRange, want []struct {
++	offset  int
++	capture string
++}) {
++	t.Helper()
++	for _, w := range want {
++		if got := captureAt(ranges, uint32(w.offset)); got != w.capture {
++			t.Fatalf("capture at byte %d (%q) = %q, want %q; highlights:%s",
++				w.offset, source[w.offset:w.offset+1], got, w.capture, formatHighlights(source, ranges))
++		}
++	}
++}
++
++func markdownHighlighter(t *testing.T) *gotreesitter.Highlighter {
++	t.Helper()
++	md := entryFor(t, "doc.md")
++	hl, err := gotreesitter.NewHighlighter(md.Language(), md.HighlightQuery)
++	if err != nil {
++		t.Fatalf("NewHighlighter(markdown): %v", err)
++	}
++	return hl
++}
++
++type wantCapture = struct {
++	offset  int
++	capture string
++}
++
++func TestHighlighterBlockquoteFenceLeavesContinuationsToMarkdown(t *testing.T) {
++	hl := markdownHighlighter(t)
++	source := []byte(blockquoteFence)
++	for call := 0; call < 2; call++ {
++		ranges := hl.Highlight(source)
++		expectCaptures(t, source, ranges, []wantCapture{
++			{8, "punctuation.special"}, {9, "punctuation.special"},
++			{10, "variable"}, {12, "operator"}, {15, "number"},
++			{17, "punctuation.special"}, {18, "punctuation.special"},
++			{19, "variable"}, {21, "operator"}, {24, "number"},
++			{26, "punctuation.special"},
++		})
++	}
++}
++
++func TestHighlighterClipsInjectedHighlightsToRanges(t *testing.T) {
++	hl := markdownHighlighter(t)
++	// The raw string spans two lines of the block quote; the "> " between them
++	// belongs to markdown.
++	source := []byte("> ```go\n> s := `a\n> b`\n> ```\n")
++	ranges := hl.Highlight(source)
++	expectCaptures(t, source, ranges, []wantCapture{
++		{10, "variable"}, {12, "operator"},
++		{15, "string"}, {16, "string"}, {17, "string"},
++		{18, "punctuation.special"}, {19, "punctuation.special"},
++		{20, "string"}, {21, "string"},
++		{23, "punctuation.special"},
++	})
++	for _, r := range ranges {
++		if r.Capture == "string" && r.StartByte < 20 && r.EndByte > 18 {
++			t.Fatalf("string highlight %d-%d covers the block quote marker:%s", r.StartByte, r.EndByte, formatHighlights(source, ranges))
++		}
++	}
++
++	// Incremental highlighting gives the same result.
++	md := entryFor(t, "doc.md")
++	tree, err := gotreesitter.NewParser(md.Language()).Parse(source)
++	if err != nil {
++		t.Fatalf("Parse: %v", err)
++	}
++	incremental, _ := hl.HighlightIncremental(source, tree)
++	if a, b := formatHighlights(source, incremental), formatHighlights(source, ranges); a != b {
++		t.Fatalf("HighlightIncremental differs from Highlight:%s\nvs%s", a, b)
++	}
++}
++
++func TestHighlighterNestedInjections(t *testing.T) {
++	hl := markdownHighlighter(t)
++
++	plain := []byte("````markdown\n```go\nx := 1\n```\n````\n")
++	expectCaptures(t, plain, hl.Highlight(plain), []wantCapture{
++		{13, "punctuation.delimiter"},
++		{19, "variable"}, {21, "operator"}, {24, "number"},
++		{30, "punctuation.delimiter"},
++	})
++
++	quoted := []byte("> ````markdown\n> ```go\n> x := 1\n> ```\n> ````\n")
++	expectCaptures(t, quoted, hl.Highlight(quoted), []wantCapture{
++		{15, "punctuation.special"}, {17, "punctuation.delimiter"},
++		{23, "punctuation.special"}, {24, "punctuation.special"},
++		{25, "variable"}, {27, "operator"}, {30, "number"},
++		{32, "punctuation.special"},
++		{38, "punctuation.special"}, {40, "punctuation.delimiter"},
++	})
++}
++
++func TestHighlighterRegisteredInjectionDirectives(t *testing.T) {
++	html := entryFor(t, "page.html")
++	js := entryFor(t, "app.js")
++	gotreesitter.RegisterHighlighterInjection("html", gotreesitter.HighlighterInjectionSpec{
++		Query: `
++((script_element (raw_text) @injection.content)
++ (#set! injection.language "javascript")
++ (#set! injection.combined))
++
++((element (start_tag (tag_name) @_tag) (text) @injection.content)
++ (#eq? @_tag "code")
++ (#set! injection.language "javascript")
++ (#offset! @injection.content 0 1 0 -1))
++`,
++		ResolveLanguage: func(hint string) (*gotreesitter.Language, string, func([]byte) gotreesitter.TokenSource, bool) {
++			if hint != "javascript" {
++				return nil, "", nil, false
++			}
++			return js.Language(), js.HighlightQuery, nil, true
++		},
++	})
++	hl, err := gotreesitter.NewHighlighter(html.Language(), html.HighlightQuery)
++	if err != nil {
++		t.Fatalf("NewHighlighter(html): %v", err)
++	}
++
++	// The comment opened in the first script ends in the second one.
++	source := []byte("<script>/* a</script>\n<p>hi</p>\n<script>b */ let x = 1;</script>\n<code>(let)</code>\n")
++	ranges := hl.Highlight(source)
++	expectCaptures(t, source, ranges, []wantCapture{
++		{8, "comment"}, {11, "comment"},
++		{25, ""}, {26, ""},
++		{40, "comment"}, {43, "comment"},
++		{45, "keyword"}, {49, "variable"},
++		{71, "markup.raw"}, {72, "variable"}, {74, "variable"}, {75, "markup.raw"},
++	})
++}
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 000000000..7c17a1e73
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,61 @@
++#!/usr/bin/env bash
++# Usage: ./test.sh [--output_path <junit.xml>] <base|new>
++#
++#   base  the existing tests of the packages that parse and highlight injected
++#         languages (root package, engine, query, roottest suites).
++#   new   the injection range tests in roottest/injection.
++set -uo pipefail
++
++OUTPUT_PATH="results.xml"
++if [ "${1:-}" = "--output_path" ]; then
++  OUTPUT_PATH="$2"
++  shift 2
++fi
++case "$OUTPUT_PATH" in
++  /*) ;;
++  *) OUTPUT_PATH="$PWD/$OUTPUT_PATH" ;;
++esac
++MODE="${1:-new}"
++
++cd "$(dirname "${BASH_SOURCE[0]}")"
++
++export GOFLAGS=-buildvcs=false
++export GOTOOLCHAIN=local
++export GOPROXY=off
++# Use the build cache warmed in the image when it is writable, otherwise a
++# private one.
++if [ ! -w "$(go env GOCACHE 2>/dev/null)" ]; then
++  export GOCACHE="$(mktemp -d)"
++fi
++
++TEST_LOG="$(mktemp)"
++
++case "$MODE" in
++  base)
++    # Two reuse-statistics tests in roottest/parse fail on the clean checkout,
++    # and the corpus-wide incremental invariant gates of the engine need more
++    # memory than a small container has; leave them out.
++    go test -v -count=1 -p 1 -timeout 40m \
++      -skip '^(TestRustLineCommentTextEditUsesInvariantReuse|TestReleaseTokenInvariantFallbackLongestMatch|TestIncrementalInvariantGate[A-Za-z]+)$' \
++      . ./internal/engine ./internal/query \
++      ./roottest/highlight ./roottest/parse ./roottest/query \
++      > "$TEST_LOG" 2>&1
++    STATUS=$?
++    ;;
++  new)
++    go test -v -count=1 -p 1 -timeout 20m ./roottest/injection > "$TEST_LOG" 2>&1
++    STATUS=$?
++    ;;
++  *)
++    echo "unknown mode: $MODE (expected base or new)" >&2
++    exit 2
++    ;;
++esac
++
++cat "$TEST_LOG"
++go-junit-report -set-exit-code < "$TEST_LOG" > "$OUTPUT_PATH"
++REPORT_STATUS=$?
++if [ "$STATUS" -eq 0 ] && [ "$REPORT_STATUS" -ne 0 ]; then
++  STATUS=$REPORT_STATUS
++fi
++exit "$STATUS"

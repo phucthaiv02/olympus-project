@@ -1,0 +1,1147 @@
+diff --git a/cl/import.go b/cl/import.go
+index 4b18792a1..1d8725179 100644
+--- a/cl/import.go
++++ b/cl/import.go
+@@ -1047,6 +1047,9 @@ func ParsePkgSyntaxWithOptions(prog llssa.Program, fset *token.FileSet, pkg *typ
+ 	syms := make(map[string]string)
+ 	linkDocs := make(map[*ast.CommentGroup]bool)
+ 	for _, file := range files {
++		if err := handleUnionDecls(prog, fset, file); err != nil {
++			return err
++		}
+ 		for _, decl := range file.Decls {
+ 			switch decl := decl.(type) {
+ 			case *ast.FuncDecl:
+@@ -1199,6 +1202,7 @@ const (
+ 	nameType    = "llgo:type"
+ 	nameCdecl   = "llgo:cdecl"
+ 	nameStdcall = "llgo:stdcall"
++	nameUnion   = "llgo:union"
+ )
+ 
+ // callConv is the calling-convention directive resolved for a type declaration.
+diff --git a/cl/static_init.go b/cl/static_init.go
+index 450c32e76..57fc09445 100644
+--- a/cl/static_init.go
++++ b/cl/static_init.go
+@@ -1175,6 +1175,9 @@ func (p *context) buildStaticInitExprNamed(typ types.Type, node *staticInitNode,
+ 
+ 	switch u := typ.Underlying().(type) {
+ 	case *types.Struct:
++		if p.prog.IsUnion(typ) {
++			return p.buildStaticUnion(u, lltyp, node)
++		}
+ 		values := make([]llssa.Expr, u.NumFields())
+ 		for i := range values {
+ 			child := node.children[i]
+diff --git a/cl/union.go b/cl/union.go
+new file mode 100644
+index 000000000..d7fa0e3a8
+--- /dev/null
++++ b/cl/union.go
+@@ -0,0 +1,230 @@
++/*
++ * Copyright (c) 2026 The XGo Authors (xgo.dev). All rights reserved.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package cl
++
++import (
++	"fmt"
++	"go/ast"
++	"go/constant"
++	"go/token"
++	"go/types"
++	"math"
++	"strings"
++
++	"github.com/xgo-dev/llgo/internal/directive"
++	llssa "github.com/xgo-dev/llgo/ssa"
++)
++
++// handleUnionDecls registers the struct types of file declared with
++// //llgo:union, at package level and inside function bodies. It runs before
++// the package is type-checked, so that the sizes and offsets the checker
++// computes are those of the unions.
++func handleUnionDecls(prog llssa.Program, fset *token.FileSet, file *ast.File) (err error) {
++	if !mentionsUnion(file) {
++		return nil
++	}
++	ast.Inspect(file, func(n ast.Node) bool {
++		decl, ok := n.(*ast.GenDecl)
++		if err != nil || !ok || decl.Tok != token.TYPE {
++			return err == nil
++		}
++		for _, d := range directive.ParseGroup(decl.Doc) {
++			if d.Name == nameUnion && len(decl.Specs) != 1 {
++				err = fmt.Errorf("%s: //llgo:union applies to a single type declaration, not a grouped type block", fset.Position(d.Pos))
++				return false
++			}
++		}
++		for _, spec := range decl.Specs {
++			spec := spec.(*ast.TypeSpec)
++			doc := spec.Doc
++			if len(decl.Specs) == 1 && decl.Doc != nil {
++				doc = decl.Doc
++			}
++			for _, d := range directive.ParseGroup(doc) {
++				if d.Name == nameUnion {
++					if err = registerUnion(prog, fset, spec, d); err != nil {
++						return false
++					}
++				}
++			}
++		}
++		return true
++	})
++	return
++}
++
++// mentionsUnion reports whether a comment of file contains the //llgo:union
++// directive, so that files without it are not walked.
++func mentionsUnion(file *ast.File) bool {
++	for _, group := range file.Comments {
++		for _, c := range group.List {
++			if strings.Contains(c.Text, nameUnion) {
++				return true
++			}
++		}
++	}
++	return false
++}
++
++func registerUnion(prog llssa.Program, fset *token.FileSet, spec *ast.TypeSpec, d directive.Directive) error {
++	pos := fset.Position(d.Pos)
++	switch {
++	case d.Args != "":
++		return fmt.Errorf("%s: //llgo:union does not accept arguments", pos)
++	case spec.Assign.IsValid():
++		return fmt.Errorf("%s: //llgo:union cannot be applied to the type alias %s", pos, spec.Name.Name)
++	case spec.TypeParams != nil:
++		return fmt.Errorf("%s: //llgo:union cannot be applied to the generic type %s", pos, spec.Name.Name)
++	}
++	st, ok := spec.Type.(*ast.StructType)
++	if !ok {
++		return fmt.Errorf("%s: //llgo:union requires %s to be a struct type", pos, spec.Name.Name)
++	}
++	var positions []token.Pos
++	for _, field := range st.Fields.List {
++		if len(field.Names) == 0 {
++			positions = append(positions, embeddedStructFieldPos(field.Type))
++		}
++		for _, name := range field.Names {
++			positions = append(positions, name.Pos())
++		}
++	}
++	prog.SetUnionFields(positions)
++	return nil
++}
++
++// buildStaticUnion folds a composite literal of a union, which sets at most
++// one member, into the bytes of the union storage. The rest of the storage is
++// zero. Members holding pointers other than nil are initialized at run time.
++func (p *context) buildStaticUnion(u *types.Struct, lltyp llssa.Type, node *staticInitNode) (llssa.Expr, bool) {
++	if len(node.children) > 1 || !staticInitChildrenInRange(node, u.NumFields()) {
++		return llssa.Expr{}, false
++	}
++	data := make([]byte, p.prog.SizeOf(lltyp))
++	for index, child := range node.children {
++		if !p.encodeStaticInit(data, u.Field(index).Type(), child) {
++			return llssa.Expr{}, false
++		}
++	}
++	return p.prog.ConstUnion(lltyp, data)
++}
++
++// encodeStaticInit writes the value of type typ described by node at the
++// start of data.
++func (p *context) encodeStaticInit(data []byte, typ types.Type, node *staticInitNode) bool {
++	if node == nil {
++		return true
++	}
++	if node.function != nil || node.slice != nil || node.pointer != nil {
++		return false
++	}
++	if node.value != nil {
++		return len(node.children) == 0 && p.encodeStaticConst(data, typ, node.value.Value)
++	}
++	lltyp := p.type_(typ, llssa.GoDecl)
++	switch u := typ.Underlying().(type) {
++	case *types.Struct:
++		if !staticInitChildrenInRange(node, u.NumFields()) || p.prog.IsUnion(typ) && len(node.children) > 1 {
++			return false
++		}
++		for index, child := range node.children {
++			offset := p.prog.OffsetOf(lltyp, index)
++			if !p.encodeStaticInit(data[offset:], u.Field(index).Type(), child) {
++				return false
++			}
++		}
++		return true
++	case *types.Array:
++		if !staticInitChildrenInRange(node, int(u.Len())) {
++			return false
++		}
++		size := p.prog.SizeOf(p.type_(u.Elem(), llssa.GoDecl))
++		for index, child := range node.children {
++			if !p.encodeStaticInit(data[uint64(index)*size:], u.Elem(), child) {
++				return false
++			}
++		}
++		return true
++	}
++	return len(node.children) == 0
++}
++
++// encodeStaticConst writes the constant v of type typ at the start of data. A
++// nil v is the zero value, which data already holds.
++func (p *context) encodeStaticConst(data []byte, typ types.Type, v constant.Value) bool {
++	if v == nil {
++		return true
++	}
++	basic, ok := typ.Underlying().(*types.Basic)
++	if !ok {
++		return false
++	}
++	order := p.prog.ByteOrder()
++	put := func(data []byte, bits uint64) {
++		switch len(data) {
++		case 1:
++			data[0] = byte(bits)
++		case 2:
++			order.PutUint16(data, uint16(bits))
++		case 4:
++			order.PutUint32(data, uint32(bits))
++		case 8:
++			order.PutUint64(data, bits)
++		}
++	}
++	size := p.prog.SizeOf(p.type_(typ, llssa.GoDecl))
++	data = data[:size]
++	switch info := basic.Info(); {
++	case info&types.IsBoolean != 0:
++		if constant.BoolVal(v) {
++			data[0] = 1
++		}
++	case info&types.IsUnsigned != 0:
++		bits, exact := constant.Uint64Val(constant.ToInt(v))
++		if !exact {
++			return false
++		}
++		put(data, bits)
++	case info&types.IsInteger != 0:
++		bits, exact := constant.Int64Val(constant.ToInt(v))
++		if !exact {
++			return false
++		}
++		put(data, uint64(bits))
++	case basic.Kind() == types.Float32:
++		f, _ := constant.Float32Val(constant.ToFloat(v))
++		put(data, uint64(math.Float32bits(f)))
++	case basic.Kind() == types.Float64:
++		f, _ := constant.Float64Val(constant.ToFloat(v))
++		put(data, math.Float64bits(f))
++	case basic.Kind() == types.Complex64:
++		c := constant.ToComplex(v)
++		re, _ := constant.Float32Val(constant.Real(c))
++		im, _ := constant.Float32Val(constant.Imag(c))
++		put(data[:4], uint64(math.Float32bits(re)))
++		put(data[4:], uint64(math.Float32bits(im)))
++	case basic.Kind() == types.Complex128:
++		c := constant.ToComplex(v)
++		re, _ := constant.Float64Val(constant.Real(c))
++		im, _ := constant.Float64Val(constant.Imag(c))
++		put(data[:8], math.Float64bits(re))
++		put(data[8:], math.Float64bits(im))
++	default:
++		return false
++	}
++	return true
++}
+diff --git a/doc/Type-Mapping-between-C-and-Go.md b/doc/Type-Mapping-between-C-and-Go.md
+index e19e18641..1cf13d84e 100644
+--- a/doc/Type-Mapping-between-C-and-Go.md
++++ b/doc/Type-Mapping-between-C-and-Go.md
+@@ -27,6 +27,42 @@ Type Mapping between C and Go
+ | func ptr (in parameter) | func | LLGo knows `func ptr` in C function parameters is `func ptr` not `closure` |
+ | func ptr (in struct) | c.Pointer | C `func ptr` not Go `func()` |
+ | struct | struct | |
++| union | struct marked `//llgo:union` | see [Unions](#unions) |
++
++## Unions
++
++A struct type declared with the `//llgo:union` directive is a C union: all its
++fields start at offset 0 and share the same storage.
++
++```go
++//llgo:union
++type Value struct {
++	I int32
++	D float64
++	P *byte
++}
++```
++
++is `union { int32_t i; double d; char *p; }`. Its size is the size of the
++largest field rounded up to the largest field alignment, and its alignment is
++the largest field alignment, as computed by clang; `unsafe.Sizeof`,
++`unsafe.Alignof` and `unsafe.Offsetof` report this layout, and so does
++reflection. Fields may be integers, floating-point numbers, `bool`, pointers,
++arrays and structs of these types, and other unions. The directive applies to a
++single, non-generic struct type declaration, at package level or inside a
++function.
++
++Writing a field and reading another reinterprets the bytes as in C. A
++composite literal sets at most one field; the rest of the storage is zero.
++Unions have no field-wise equality: two union values are equal, for `==` and
++as map keys, when all their bytes are equal. A Go pointer stored in any field
++keeps its target alive.
++
++Unions are passed to and returned from C functions with the C calling
++convention of the target. On x86-64 System V targets each eightbyte is
++classified from all the fields that overlap it, so `union { double d; float
++f[2]; }` travels in an SSE register and `union { float f; int32_t i; }` in a
++general-purpose register.
+ 
+ ## Reflection of native callback slices
+ 
+diff --git a/runtime/abi/union.go b/runtime/abi/union.go
+new file mode 100644
+index 000000000..47820b316
+--- /dev/null
++++ b/runtime/abi/union.go
+@@ -0,0 +1,96 @@
++/*
++ * Copyright (c) 2026 The XGo Authors (xgo.dev). All rights reserved.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package abi
++
++// A C union (a struct type declared with //llgo:union) is stored as a
++// sequence of units, each as wide as the alignment of the union. The compiler
++// gives the units LLVM types, and reflection gives them libffi types, so that
++// calling conventions classify the union as clang does. UnionFloatUnits is the
++// rule both of them follow.
++
++// UnionLeaf is a scalar inside a union member: its offset in the union, its
++// size, and whether it is a floating-point number.
++type UnionLeaf struct {
++	Offset, Size uintptr
++	Float        bool
++}
++
++// UnionFloatUnits reports which units of a union of the given size and
++// alignment are carried as floating-point numbers, given the scalars of all
++// its members. It returns nil when every unit is an integer.
++//
++// With sysv (the x86-64 System V ABI), an eightbyte of an argument is SSE when
++// all scalars that overlap it are floating-point numbers, and INTEGER
++// otherwise. A union can sit at any offset that is a multiple of its
++// alignment inside a larger aggregate, so its eightbytes are not known here.
++// Each unit is therefore classified on its own: it is a floating-point number
++// when all scalars that overlap it are, and an integer otherwise. A unit never
++// straddles an eightbyte, so the classification of every eightbyte of the
++// enclosing aggregate, computed from its units and other fields, is the one
++// clang computes from all members. Unions larger than 16 bytes are passed in
++// memory. Elsewhere a union is a homogeneous floating-point aggregate only
++// when all its scalars are floating-point numbers as wide as its alignment,
++// with at most four units.
++func UnionFloatUnits(size, align uintptr, leaves []UnionLeaf, sysv bool) []bool {
++	if align < 4 || size == 0 || size%align != 0 || len(leaves) == 0 {
++		return nil
++	}
++	n := size / align
++	units := make([]bool, n)
++	if !sysv {
++		if n > 4 {
++			return nil
++		}
++		for _, leaf := range leaves {
++			if !leaf.Float || leaf.Size != align {
++				return nil
++			}
++		}
++		for i := range units {
++			units[i] = true
++		}
++		return units
++	}
++	if size > 16 {
++		return nil // passed in memory
++	}
++	hasFloat := make([]bool, n)
++	hasInt := make([]bool, n)
++	for _, leaf := range leaves {
++		if leaf.Size == 0 {
++			continue
++		}
++		for u := leaf.Offset / align; u <= (leaf.Offset+leaf.Size-1)/align && u < n; u++ {
++			if leaf.Float {
++				hasFloat[u] = true
++			} else {
++				hasInt[u] = true
++			}
++		}
++	}
++	found := false
++	for i := range units {
++		if hasFloat[i] && !hasInt[i] {
++			units[i] = true
++			found = true
++		}
++	}
++	if !found {
++		return nil
++	}
++	return units
++}
+diff --git a/runtime/internal/lib/reflect/call_bridge_ffi.go b/runtime/internal/lib/reflect/call_bridge_ffi.go
+index bd4236e65..f78b05c41 100644
+--- a/runtime/internal/lib/reflect/call_bridge_ffi.go
++++ b/runtime/internal/lib/reflect/call_bridge_ffi.go
+@@ -96,6 +96,9 @@ func toFFITypeIn(typ, container *abi.Type) *ffi.Type {
+ 
+ func toFFIStructType(typ *abi.Type) *ffi.Type {
+ 	st := typ.StructType()
++	if isUnionStruct(st) {
++		return toFFIUnionType(typ)
++	}
+ 	fields := make([]*ffi.Type, 0, len(st.Fields))
+ 	var off uintptr
+ 	for _, fs := range st.Fields {
+@@ -119,6 +122,73 @@ func toFFIStructType(typ *abi.Type) *ffi.Type {
+ 	return ffi.StructOf(fields...)
+ }
+ 
++// isUnionStruct reports whether the fields of st overlap, as those of a C
++// union declared with //llgo:union do.
++func isUnionStruct(st *abi.StructType) bool {
++	var end uintptr
++	for _, f := range st.Fields {
++		if f.Typ.Size_ == 0 {
++			continue
++		}
++		if f.Offset < end {
++			return true
++		}
++		end = f.Offset + f.Typ.Size_
++	}
++	return false
++}
++
++// toFFIUnionType describes a union as the storage units the compiler gives
++// it, so that libffi passes it as clang passes the C union.
++func toFFIUnionType(typ *abi.Type) *ffi.Type {
++	unit := uintptr(typ.Align_)
++	float := abi.UnionFloatUnits(typ.Size_, unit, appendUnionLeaves(nil, typ, 0), ffiUnionSysV)
++	fields := make([]*ffi.Type, typ.Size_/unit)
++	for i := range fields {
++		switch {
++		case float != nil && float[i] && unit == 4:
++			fields[i] = ffi.TypeFloat32
++		case float != nil && float[i]:
++			fields[i] = ffi.TypeFloat64
++		case unit == 1:
++			fields[i] = ffi.TypeUint8
++		case unit == 2:
++			fields[i] = ffi.TypeUint16
++		case unit == 4:
++			fields[i] = ffi.TypeUint32
++		default:
++			fields[i] = ffi.TypeUint64
++		}
++	}
++	return ffi.StructOf(fields...)
++}
++
++// appendUnionLeaves appends the scalars of a value of type typ stored at off.
++func appendUnionLeaves(leaves []abi.UnionLeaf, typ *abi.Type, off uintptr) []abi.UnionLeaf {
++	switch typ.Kind() {
++	case abi.Float32, abi.Float64:
++		return append(leaves, abi.UnionLeaf{Offset: off, Size: typ.Size_, Float: true})
++	case abi.Complex64, abi.Complex128:
++		half := typ.Size_ / 2
++		return append(leaves, abi.UnionLeaf{Offset: off, Size: half, Float: true}, abi.UnionLeaf{Offset: off + half, Size: half, Float: true})
++	case abi.Array:
++		at := typ.ArrayType()
++		for i := uintptr(0); i < at.Len; i++ {
++			leaves = appendUnionLeaves(leaves, at.Elem, off+i*at.Elem.Size_)
++		}
++		return leaves
++	case abi.Struct:
++		for _, f := range typ.StructType().Fields {
++			leaves = appendUnionLeaves(leaves, f.Typ, off+f.Offset)
++		}
++		return leaves
++	}
++	if typ.Size_ != 0 {
++		leaves = append(leaves, abi.UnionLeaf{Offset: off, Size: typ.Size_})
++	}
++	return leaves
++}
++
+ func appendFFIPadding(fields []*ffi.Type, off, size uintptr) ([]*ffi.Type, uintptr) {
+ 	for size > 0 {
+ 		switch {
+diff --git a/runtime/internal/lib/reflect/ffi_abi_go.go b/runtime/internal/lib/reflect/ffi_abi_go.go
+index 3d52a3c96..15aab7eb3 100644
+--- a/runtime/internal/lib/reflect/ffi_abi_go.go
++++ b/runtime/internal/lib/reflect/ffi_abi_go.go
+@@ -7,3 +7,7 @@ const ffiCallSliceAsTriple = true
+ const ffiSkipEmptyArgs = false
+ 
+ const ffiHostLayoutTailPadding = true
++
++// Unions are classified by eightbyte in the x86-64 System V ABI; see
++// abi.UnionFloatUnits.
++const ffiUnionSysV = false
+diff --git a/runtime/internal/lib/reflect/ffi_abi_llgo.go b/runtime/internal/lib/reflect/ffi_abi_llgo.go
+index 1df94ceaa..c6a896843 100644
+--- a/runtime/internal/lib/reflect/ffi_abi_llgo.go
++++ b/runtime/internal/lib/reflect/ffi_abi_llgo.go
+@@ -18,3 +18,7 @@ const ffiSkipEmptyArgs = runtime.GOARCH == "arm64" ||
+ // libffi must describe the unpadded layout: padding to typ.Size_ would turn
+ // an 8-byte register return such as (HostTail, byte) into a 12-byte sret.
+ const ffiHostLayoutTailPadding = runtime.GOOS != "windows" || runtime.GOARCH != "386"
++
++// Unions are classified by eightbyte in the x86-64 System V ABI; see
++// abi.UnionFloatUnits.
++const ffiUnionSysV = runtime.GOARCH == "amd64" && runtime.GOOS != "windows"
+diff --git a/runtime/internal/runtime/alg.go b/runtime/internal/runtime/alg.go
+index d841bab54..080a963c9 100644
+--- a/runtime/internal/runtime/alg.go
++++ b/runtime/internal/runtime/alg.go
+@@ -315,6 +315,12 @@ func typeHasCheapMismatch(t *_type, p, q unsafe.Pointer) bool {
+ 	case abi.String:
+ 		return len(*(*string)(p)) != len(*(*string)(q))
+ 	case abi.Struct:
++		if t.TFlag&abi.TFlagRegularMemory != 0 && t.Equal != nil {
++			// Regular memory is compared as bytes, which is also how C unions
++			// (//llgo:union) compare: their overlapping members must not be
++			// compared one by one.
++			return !t.Equal(p, q)
++		}
+ 		return structFieldsHaveCheapMismatch((*structtype)(unsafe.Pointer(t)).Fields, p, q)
+ 	case abi.Array:
+ 		x := (*arraytype)(unsafe.Pointer(t))
+diff --git a/ssa/abi/abi.go b/ssa/abi/abi.go
+index f39fe6e4c..eb2c70df1 100644
+--- a/ssa/abi/abi.go
++++ b/ssa/abi/abi.go
+@@ -137,6 +137,8 @@ type Builder struct {
+ 	Sizes   types.Sizes
+ 	// NativeFuncAliasABI reports the storage ABI of an alias to an unnamed function.
+ 	NativeFuncAliasABI func(*types.Alias) string
++	// IsUnion reports whether a struct is a C union, whose fields overlap.
++	IsUnion func(*types.Struct) bool
+ }
+ 
+ // New creates a new ABI type Builder.
+diff --git a/ssa/abi/type.go b/ssa/abi/type.go
+index 986193e00..3108c25b2 100644
+--- a/ssa/abi/type.go
++++ b/ssa/abi/type.go
+@@ -284,6 +284,10 @@ func (b *Builder) IsRegularMemory(t types.Type) bool {
+ 	case *types.Interface:
+ 		return false
+ 	case *types.Struct:
++		if b.IsUnion != nil && b.IsUnion(t) {
++			// Unions are compared and hashed as their bytes.
++			return true
++		}
+ 		switch n := t.NumFields(); n {
+ 		case 0:
+ 			return true
+@@ -421,6 +425,13 @@ func (b *Builder) PtrBytes(t types.Type) uintptr {
+ 		if field == -1 {
+ 			return 0
+ 		}
++		if b.IsUnion != nil && b.IsUnion(t) {
++			// Every member starts at offset 0: the largest prefix wins.
++			for _, f := range fields {
++				bytes = max(bytes, b.PtrBytes(f.Type()))
++			}
++			return bytes
++		}
+ 		return uintptr(b.Sizes.Offsetsof(fields)[field]) + bytes
+ 	case *types.Map:
+ 		return b.PtrSize
+diff --git a/ssa/abitype.go b/ssa/abitype.go
+index 410de6808..aef13d68b 100644
+--- a/ssa/abitype.go
++++ b/ssa/abitype.go
+@@ -149,8 +149,9 @@ func (b Builder) abiCommonFieldsFor(t, closure types.Type, name string, hasUncom
+ 	case "":
+ 		equal = prog.Nil(prog.Type(equalFunc, GoDecl))
+ 	case "structequal", "arrayequal":
+-		if prog.target.effectiveGOARCH() == "wasm" && ab.IsRegularMemory(t) {
+-			// Regular-memory values have no padding or special equality rules.
++		if (prog.target.effectiveGOARCH() == "wasm" || prog.IsUnion(t)) && ab.IsRegularMemory(t) {
++			// Regular-memory values have no padding or special equality rules,
++			// and unions are equal when all their bytes are.
+ 			// A fixed-size helper avoids retaining field metadata for comparison.
+ 			equal = b.Pkg.regularMemoryEqual(uint64(ab.Size(t)))
+ 			b.Pkg.recordAbiTypeFakeUse(global, equal.impl)
+diff --git a/ssa/datastruct.go b/ssa/datastruct.go
+index b40002dad..675c7df7d 100644
+--- a/ssa/datastruct.go
++++ b/ssa/datastruct.go
+@@ -51,6 +51,9 @@ func (b Builder) FieldAddr(x Expr, idx int) Expr {
+ 	tstruc := prog.Elem(x.Type)
+ 	telem := prog.Field(tstruc, idx)
+ 	pt := prog.Pointer(telem)
++	if prog.isUnion(tstruc) {
++		return Expr{x.impl, pt}
++	}
+ 	return Expr{llvm.CreateStructGEP(b.impl, prog.storageType(tstruc), x.impl, idx), pt}
+ }
+ 
+@@ -65,6 +68,9 @@ func (b Builder) getField(x Expr, idx int) Expr {
+ 		storage := b.Prog.rawType(x.RawType().Underlying())
+ 		return b.getField(Expr{b.simdToStorage(x.impl, x.Type), storage}, idx)
+ 	}
++	if b.Prog.isUnion(x.Type) {
++		return b.unionField(x, idx)
++	}
+ 	tfld := b.Prog.Field(x.Type, idx)
+ 	fld := llvm.CreateExtractValue(b.impl, x.impl, idx)
+ 	fld = b.unwrapStructField(x.Type, idx, fld)
+diff --git a/ssa/expr.go b/ssa/expr.go
+index 5efa41ae9..4bd20544d 100644
+--- a/ssa/expr.go
++++ b/ssa/expr.go
+@@ -205,6 +205,9 @@ func (p Program) Zero(t Type) Expr {
+ 	case *types.Pointer, *types.Signature, *types.Chan:
+ 		return Expr{llvm.ConstNull(t.ll), t}
+ 	case *types.Struct:
++		if p.isUnionStruct(u) {
++			return Expr{llvm.ConstNull(t.ll), t}
++		}
+ 		n := u.NumFields()
+ 		flds := make([]llvm.Value, n)
+ 		for i := 0; i < n; i++ {
+@@ -886,7 +889,8 @@ func (b Builder) StructBinOp(op token.Token, x, y, xaddr, yaddr Expr) Expr {
+ 	typ := x.raw.Type.Underlying().(*types.Struct)
+ 	size := uint64(prog.abi.Size(typ))
+ 	regular := prog.abi.IsRegularMemory(typ)
+-	if !regular || CanInlineStructEqual(typ, size, prog.GoWordSize()) {
++	// Union members overlap: two unions are equal when all their bytes are.
++	if !regular || CanInlineStructEqual(typ, size, prog.GoWordSize()) && !prog.isUnionStruct(typ) {
+ 		ret := prog.BoolVal(true)
+ 		for i, n := 0, typ.NumFields(); i < n; i++ {
+ 			if typ.Field(i).Name() == "_" {
+@@ -1166,7 +1170,16 @@ func (b Builder) ChangeType(t Type, x Expr) (ret Expr) {
+ 			part = b.fitLLVMValue(value.impl, targetElem, t.ll.ElementType())
+ 			ret.impl = b.impl.CreateInsertValue(ret.impl, part, i, "")
+ 		}
++	} else if t.kind == vkStruct && b.Prog.isUnion(t) && b.Prog.isUnion(x.Type) {
++		ret.impl = x.impl
++		if x.impl.Type() != t.ll {
++			ret.impl = b.reinterpretUnion(t, x).impl
++		}
+ 	} else if t.kind == vkStruct {
++		// A union and a plain struct with identical fields have different
++		// storage, so the conversion goes field by field: every field of a
++		// union reads its shared storage, and a union built from fields
++		// stores them in order.
+ 		xt := types.Unalias(x.RawType()).Underlying().(*types.Struct)
+ 		fields := make([]llvm.Value, xt.NumFields())
+ 		for i := 0; i < xt.NumFields(); i++ {
+diff --git a/ssa/memory.go b/ssa/memory.go
+index 703c54a0b..7617b6a2e 100644
+--- a/ssa/memory.go
++++ b/ssa/memory.go
+@@ -67,6 +67,9 @@ func (b Builder) aggregateValue(t Type, flds ...llvm.Value) Expr {
+ 		stored := b.aggregateValue(b.Prog.rawType(t.RawType().Underlying()), flds...)
+ 		return Expr{b.simdFromStorage(stored.impl, t), t}
+ 	}
++	if b.Prog.isUnion(t) {
++		return b.unionValue(t, flds)
++	}
+ 	agg := llvm.Undef(t.ll)
+ 	for i, fld := range flds {
+ 		agg = b.impl.CreateInsertValue(agg, b.wrapStructField(t, i, fld), i, "")
+diff --git a/ssa/package.go b/ssa/package.go
+index 54fbb8d23..c93d28a02 100644
+--- a/ssa/package.go
++++ b/ssa/package.go
+@@ -378,6 +378,7 @@ func NewProgram(target *Target) Program {
+ 	prog.is32Bits = prog.GoWordSize() == 4
+ 	prog.abi.Init(uintptr(prog.GoWordSize()), (*goProgram)(unsafe.Pointer(prog)))
+ 	prog.abi.NativeFuncAliasABI = prog.nativeFuncAliasABI
++	prog.abi.IsUnion = prog.isUnionStruct
+ 	return prog
+ }
+ 
+diff --git a/ssa/package_syntax.go b/ssa/package_syntax.go
+index 9ffd8463e..5dc2036e0 100644
+--- a/ssa/package_syntax.go
++++ b/ssa/package_syntax.go
+@@ -30,6 +30,7 @@ import (
+ type packageSyntaxData struct {
+ 	mu                    sync.RWMutex
+ 	hasNativeTypeMetadata atomic.Bool
++	hasUnion              atomic.Bool
+ 	linknames             map[string]string
+ 	wasmImports           map[string]wasmImport
+ 	exports               map[string]string
+@@ -40,6 +41,7 @@ type packageSyntaxData struct {
+ 	nativeTypes           []nativeTypeDecl
+ 	nativeStructFields    map[token.Pos]bool
+ 	nativeStructVars      map[*types.Var]bool
++	unionFields           map[token.Pos]bool
+ }
+ 
+ func newPackageSyntaxData() *packageSyntaxData {
+@@ -53,6 +55,7 @@ func newPackageSyntaxData() *packageSyntaxData {
+ 		typeCallConvs:        make(map[string]CallConv),
+ 		nativeStructFields:   make(map[token.Pos]bool),
+ 		nativeStructVars:     make(map[*types.Var]bool),
++		unionFields:          make(map[token.Pos]bool),
+ 	}
+ }
+ 
+diff --git a/ssa/type.go b/ssa/type.go
+index 5500e30c8..d1dd62d29 100644
+--- a/ssa/type.go
++++ b/ssa/type.go
+@@ -100,6 +100,9 @@ func (p *goProgram) Alignof(T types.Type) int64 {
+ }
+ 
+ func (p *goProgram) goAlignof(T types.Type) int64 {
++	if layout, ok := p.unionLayout(T); ok {
++		return layout.align
++	}
+ 	if layout, ok := p.hostLayout(T); ok {
+ 		return layout.align
+ 	}
+@@ -114,6 +117,9 @@ func (p *goProgram) goAlignof(T types.Type) int64 {
+ // A negative entry in the result indicates that the struct is too large.
+ func (p *goProgram) Offsetsof(fields []*types.Var) (ret []int64) {
+ 	prog := Program(p)
++	if offsets, ok := p.unionOffsets(fields); ok {
++		return offsets
++	}
+ 	native := prog.nativeFields(fields)
+ 	if prog.usesWideGoStorage() {
+ 		if native {
+@@ -159,6 +165,9 @@ func (p *goProgram) Sizeof(T types.Type) int64 {
+ }
+ 
+ func (p *goProgram) goSizeof(T types.Type) int64 {
++	if layout, ok := p.unionLayout(T); ok {
++		return layout.size
++	}
+ 	if layout, ok := p.hostLayout(T); ok {
+ 		return layout.size
+ 	}
+@@ -264,6 +273,9 @@ func (p Program) AlignOf(typ Type) uint64 {
+ 
+ // OffsetOf returns the offset of a field in a struct.
+ func (p Program) OffsetOf(typ Type, i int) uint64 {
++	if p.isUnion(typ) {
++		return 0
++	}
+ 	return p.td.ElementOffset(p.storageType(typ), i)
+ }
+ 
+diff --git a/ssa/type_layout.go b/ssa/type_layout.go
+index 8d7b8f37e..355ebee17 100644
+--- a/ssa/type_layout.go
++++ b/ssa/type_layout.go
+@@ -71,6 +71,9 @@ func (p Program) structLayout(typ Type) (structLayout, bool) {
+ // removing zero-sized tail protection. When the desired layout differs from
+ // LLVM's natural layout, wrap only affected fields and preserve Go field indices.
+ func (p Program) toLLVMStructBody(raw *types.Struct, native bool) ([]llvm.Type, *structLayout) {
++	if p.isUnionStruct(raw) {
++		return p.unionBody(raw), nil
++	}
+ 	host := hasHostLayout(raw)
+ 	fields := p.toLLVMFields(raw, native)
+ 	goarch := p.target.effectiveGOARCH()
+@@ -83,11 +86,7 @@ func (p Program) toLLVMStructBody(raw *types.Struct, native bool) ([]llvm.Type,
+ 		return fields, nil
+ 	}
+ 
+-	sizes := p.sizes
+-	if sizes == nil {
+-		sizes = &types.StdSizes{WordSize: int64(p.GoWordSize()), MaxAlign: int64(p.GoWordSize())}
+-		p.sizes = sizes
+-	}
++	p.layoutSizes()
+ 	offsets := make([]int64, len(fields))
+ 	alignments := make([]int64, len(fields))
+ 	goAlign := int64(1)
+@@ -188,3 +187,13 @@ func (p Program) hasNativeTypeLayout(raw types.Type) bool {
+ 	}
+ 	return false
+ }
++
++// layoutSizes returns the sizes of the program, initializing them with the
++// standard sizes of the target word when the standalone SSA API has not set
++// them.
++func (p Program) layoutSizes() types.Sizes {
++	if p.sizes == nil {
++		p.sizes = &types.StdSizes{WordSize: int64(p.GoWordSize()), MaxAlign: int64(p.GoWordSize())}
++	}
++	return p.sizes
++}
+diff --git a/ssa/union.go b/ssa/union.go
+new file mode 100644
+index 000000000..0d23964a9
+--- /dev/null
++++ b/ssa/union.go
+@@ -0,0 +1,329 @@
++/*
++ * Copyright (c) 2026 The XGo Authors (xgo.dev). All rights reserved.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package ssa
++
++import (
++	"encoding/binary"
++	"go/token"
++	"go/types"
++
++	"github.com/xgo-dev/llgo/runtime/abi"
++	"github.com/xgo-dev/llvm"
++)
++
++// A struct type declared with //llgo:union is a C union: all its fields start
++// at offset 0 and share the storage. Its size is that of the largest field,
++// rounded up to the largest field alignment, as in C.
++//
++// Unions are identified by the positions of their fields, like the fields of
++// native structs (see SetNativeStructFields): the type checker queries sizes
++// and offsets with field lists only, before any named type is complete.
++
++// SetUnionFields records the field positions of a struct type declared with
++// //llgo:union. It must be called before the declaring package is type-checked.
++func (p Program) SetUnionFields(positions []token.Pos) {
++	p.packageSyntax.mu.Lock()
++	defer p.packageSyntax.mu.Unlock()
++	for _, pos := range positions {
++		if pos.IsValid() {
++			p.packageSyntax.unionFields[pos] = true
++			p.packageSyntax.hasUnion.Store(true)
++		}
++	}
++}
++
++func (p Program) unionFields(fields []*types.Var) bool {
++	if len(fields) == 0 || !p.packageSyntax.hasUnion.Load() {
++		return false
++	}
++	p.packageSyntax.mu.RLock()
++	defer p.packageSyntax.mu.RUnlock()
++	return p.packageSyntax.unionFields[fields[0].Pos()]
++}
++
++func (p Program) isUnionStruct(st *types.Struct) bool {
++	if st.NumFields() == 0 || !p.packageSyntax.hasUnion.Load() {
++		return false
++	}
++	p.packageSyntax.mu.RLock()
++	defer p.packageSyntax.mu.RUnlock()
++	return p.packageSyntax.unionFields[st.Field(0).Pos()]
++}
++
++// IsUnion reports whether t is a union type.
++func (p Program) IsUnion(t types.Type) bool {
++	st, ok := t.Underlying().(*types.Struct)
++	return ok && p.isUnionStruct(st)
++}
++
++func (p Program) isUnion(t Type) bool {
++	return t.kind == vkStruct && p.IsUnion(t.raw.Type)
++}
++
++// containsUnion reports whether the storage of t includes a union.
++func (p Program) containsUnion(t types.Type) bool {
++	switch t := t.Underlying().(type) {
++	case *types.Struct:
++		if p.isUnionStruct(t) {
++			return true
++		}
++		for i := 0; i < t.NumFields(); i++ {
++			if p.containsUnion(t.Field(i).Type()) {
++				return true
++			}
++		}
++	case *types.Array:
++		return p.containsUnion(t.Elem())
++	}
++	return false
++}
++
++func structFieldList(t *types.Struct) []*types.Var {
++	fields := make([]*types.Var, t.NumFields())
++	for i := range fields {
++		fields[i] = t.Field(i)
++	}
++	return fields
++}
++
++// unionLayout computes the source layout of unions and of the aggregates that
++// contain them. Like vectorLayout it only inspects Go metadata, because the
++// checker queries it before any LLVM type exists.
++func (p *goProgram) unionLayout(t types.Type) (sourceLayout, bool) {
++	prog := Program(p)
++	if !prog.packageSyntax.hasUnion.Load() || !prog.containsUnion(t) {
++		return sourceLayout{}, false
++	}
++	switch t := t.Underlying().(type) {
++	case *types.Array:
++		return arraySourceLayout(p.unionMemberLayout(t.Elem()), t.Len()), true
++	case *types.Struct:
++		layout, _ := p.unionFieldsLayout(structFieldList(t))
++		return layout, true
++	}
++	return sourceLayout{}, false
++}
++
++// unionOffsets returns the offsets of the fields of a union, or of a struct
++// with a union in its storage.
++func (p *goProgram) unionOffsets(fields []*types.Var) ([]int64, bool) {
++	prog := Program(p)
++	if !prog.packageSyntax.hasUnion.Load() {
++		return nil, false
++	}
++	found := prog.unionFields(fields)
++	for i := 0; i < len(fields) && !found; i++ {
++		found = prog.containsUnion(fields[i].Type())
++	}
++	if !found {
++		return nil, false
++	}
++	_, offsets := p.unionFieldsLayout(fields)
++	return offsets, true
++}
++
++func (p *goProgram) unionFieldsLayout(fields []*types.Var) (sourceLayout, []int64) {
++	if !Program(p).unionFields(fields) {
++		return aggregateSourceLayout(len(fields), func(i int) sourceLayout {
++			return p.unionMemberLayout(fields[i].Type())
++		}, true)
++	}
++	layout := sourceLayout{align: 1}
++	for _, field := range fields {
++		member := p.unionMemberLayout(field.Type())
++		if member.size < 0 {
++			layout.size = -1
++		} else if layout.size >= 0 {
++			layout.size = max(layout.size, member.size)
++		}
++		layout.align = max(layout.align, member.align)
++	}
++	layout.size = sourceLayoutAlign(layout.size, layout.align)
++	return layout, make([]int64, len(fields))
++}
++
++func (p *goProgram) unionMemberLayout(t types.Type) sourceLayout {
++	if layout, ok := p.unionLayout(t); ok {
++		return layout
++	}
++	return sourceLayout{p.Sizeof(t), p.Alignof(t)}
++}
++
++// unionSysV reports whether the target uses the x86-64 System V calling
++// convention, which classifies each eightbyte of a union separately.
++func (p Program) unionSysV() bool {
++	return p.target.effectiveGOARCH() == "amd64" && p.target.effectiveGOOS() != "windows"
++}
++
++// unionBody returns the LLVM storage of a union: units as wide as its
++// alignment, integers or floating-point numbers as abi.UnionFloatUnits
++// decides, so that the C ABI lowering classifies the union as clang does.
++func (p Program) unionBody(raw *types.Struct) []llvm.Type {
++	p.layoutSizes()
++	layout, _ := (*goProgram)(p).unionFieldsLayout(structFieldList(raw))
++	var leaves []abi.UnionLeaf
++	for i := 0; i < raw.NumFields(); i++ {
++		leaves = p.appendUnionLeaves(leaves, raw.Field(i).Type(), 0)
++	}
++	unit := layout.align
++	float := abi.UnionFloatUnits(uintptr(layout.size), uintptr(unit), leaves, p.unionSysV())
++	isFloat := func(i int64) bool { return float != nil && float[i] }
++	var body []llvm.Type
++	for i, n := int64(0), layout.size/unit; i < n; {
++		j := i + 1
++		for j < n && isFloat(j) == isFloat(i) {
++			j++
++		}
++		elem := p.ctx.IntType(int(unit * 8))
++		if isFloat(i) {
++			elem = p.ctx.DoubleType()
++			if unit == 4 {
++				elem = p.ctx.FloatType()
++			}
++		}
++		if j-i > 1 {
++			elem = llvm.ArrayType(elem, int(j-i))
++		}
++		body = append(body, elem)
++		i = j
++	}
++	return body
++}
++
++// appendUnionLeaves appends the scalars of a value of type t stored at offset.
++func (p Program) appendUnionLeaves(leaves []abi.UnionLeaf, t types.Type, offset int64) []abi.UnionLeaf {
++	sizes := (*goProgram)(p)
++	switch u := t.Underlying().(type) {
++	case *types.Basic:
++		size := uintptr(sizes.Sizeof(u))
++		switch info := u.Info(); {
++		case info&types.IsFloat != 0:
++			return append(leaves, abi.UnionLeaf{Offset: uintptr(offset), Size: size, Float: true})
++		case info&types.IsComplex != 0:
++			half := size / 2
++			return append(leaves,
++				abi.UnionLeaf{Offset: uintptr(offset), Size: half, Float: true},
++				abi.UnionLeaf{Offset: uintptr(offset) + half, Size: half, Float: true})
++		}
++	case *types.Array:
++		if elem, ok := u.Elem().Underlying().(*types.Basic); ok && elem.Info()&(types.IsFloat|types.IsComplex) == 0 {
++			break // one integer scalar covers the whole array
++		}
++		elemSize := sizes.Sizeof(u.Elem())
++		for i := int64(0); i < u.Len(); i++ {
++			leaves = p.appendUnionLeaves(leaves, u.Elem(), offset+i*elemSize)
++		}
++		return leaves
++	case *types.Struct:
++		fields := structFieldList(u)
++		offsets := sizes.Offsetsof(fields)
++		for i, field := range fields {
++			leaves = p.appendUnionLeaves(leaves, field.Type(), offset+offsets[i])
++		}
++		return leaves
++	}
++	if size := sizes.Sizeof(t); size > 0 {
++		leaves = append(leaves, abi.UnionLeaf{Offset: uintptr(offset), Size: uintptr(size)})
++	}
++	return leaves
++}
++
++// ByteOrder returns the byte order of the target.
++func (p Program) ByteOrder() binary.ByteOrder {
++	if p.td.ByteOrder() == llvm.BigEndian {
++		return binary.BigEndian
++	}
++	return binary.LittleEndian
++}
++
++// ConstUnion returns the constant of the union type t whose storage holds
++// data, in the byte order of the target. ok is false when the storage units
++// are wider than 64 bits.
++func (p Program) ConstUnion(t Type, data []byte) (ret Expr, ok bool) {
++	order := p.ByteOrder()
++	offset := 0
++	unit := func(typ llvm.Type) (llvm.Value, bool) {
++		size := int(p.td.TypeAllocSize(typ))
++		bytes := data[offset : offset+size]
++		offset += size
++		var bits uint64
++		switch size {
++		case 1:
++			bits = uint64(bytes[0])
++		case 2:
++			bits = uint64(order.Uint16(bytes))
++		case 4:
++			bits = uint64(order.Uint32(bytes))
++		case 8:
++			bits = order.Uint64(bytes)
++		default:
++			return llvm.Value{}, false
++		}
++		if typ.TypeKind() == llvm.IntegerTypeKind {
++			return llvm.ConstInt(typ, bits, false), true
++		}
++		return llvm.ConstBitCast(llvm.ConstInt(p.ctx.IntType(size*8), bits, false), typ), true
++	}
++	body := t.ll.StructElementTypes()
++	values := make([]llvm.Value, len(body))
++	for i, elem := range body {
++		if elem.TypeKind() != llvm.ArrayTypeKind {
++			if values[i], ok = unit(elem); !ok {
++				return Expr{}, false
++			}
++			continue
++		}
++		parts := make([]llvm.Value, elem.ArrayLength())
++		for j := range parts {
++			if parts[j], ok = unit(elem.ElementType()); !ok {
++				return Expr{}, false
++			}
++		}
++		values[i] = llvm.ConstArray(elem.ElementType(), parts)
++	}
++	if t.ll.StructName() != "" {
++		return Expr{llvm.ConstNamedStruct(t.ll, values), t}, true
++	}
++	return Expr{p.ctx.ConstStruct(values, false), t}, true
++}
++
++// unionField reads a member of a union value through memory, where every
++// member starts at offset 0.
++func (b Builder) unionField(x Expr, idx int) Expr {
++	ptr := b.Alloc(x.Type, false)
++	b.Store(ptr, x)
++	return b.Load(b.FieldAddr(ptr, idx))
++}
++
++// unionValue builds a union value by storing the members in order.
++func (b Builder) unionValue(t Type, flds []llvm.Value) Expr {
++	prog := b.Prog
++	ptr := b.Alloc(t, false)
++	for i, fld := range flds {
++		tfld := prog.Field(t, i)
++		b.Store(Expr{ptr.impl, prog.Pointer(tfld)}, Expr{fld, tfld})
++	}
++	return b.Load(ptr)
++}
++
++// reinterpretUnion converts the union x to the union type t, which has the
++// same fields and so the same storage.
++func (b Builder) reinterpretUnion(t Type, x Expr) Expr {
++	ptr := b.Alloc(x.Type, false)
++	b.Store(ptr, x)
++	return b.Load(Expr{ptr.impl, b.Prog.Pointer(t)})
++}

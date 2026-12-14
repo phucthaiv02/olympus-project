@@ -1,0 +1,656 @@
+diff --git a/analysis/analyzer.go b/analysis/analyzer.go
+index 399c0c0..21f97bb 100644
+--- a/analysis/analyzer.go
++++ b/analysis/analyzer.go
+@@ -64,6 +64,10 @@ type Pass struct {
+ 	Files       []*ParseResult
+ 	ResultOf    map[*Analyzer]any
+ 	Report      func(*Pass, *sitter.Node, string)
++	// Modules links the ES module imports and exports of every JavaScript,
++	// JSX, TypeScript and TSX file in the analysis.
++	// It is nil for analyzers of other languages.
++	Modules *ModuleGraph
+ 	// TODO (opt): the cache should ideally not be stored in-memory
+ 	ResultCache map[*Analyzer]map[*ParseResult]any
+ }
+@@ -174,6 +178,18 @@ func RunAnalyzers(path string, analyzers []*Analyzer, fileFilter func(string) bo
+ 		}
+ 	}
+ 
++	var modules *ModuleGraph
++	for lang := range langAnalyzerMap {
++		if isJsFamily(lang) {
++			var jsFiles []*ParseResult
++			for _, jsLang := range []Language{LangJs, LangTs, LangTsx} {
++				jsFiles = append(jsFiles, trees[jsLang]...)
++			}
++			modules = BuildModuleGraph(jsFiles)
++			break
++		}
++	}
++
+ 	for lang, analyzers := range langAnalyzerMap {
+ 		pass := &Pass{
+ 			Files:       trees[lang],
+@@ -181,6 +197,9 @@ func RunAnalyzers(path string, analyzers []*Analyzer, fileFilter func(string) bo
+ 			ResultOf:    make(map[*Analyzer]any),
+ 			ResultCache: make(map[*Analyzer]map[*ParseResult]any),
+ 		}
++		if isJsFamily(lang) {
++			pass.Modules = modules
++		}
+ 
+ 		for _, file := range pass.Files {
+ 			pass.FileContext = file
+diff --git a/analysis/modules.go b/analysis/modules.go
+new file mode 100644
+index 0000000..b213890
+--- /dev/null
++++ b/analysis/modules.go
+@@ -0,0 +1,546 @@
++// Cross-file resolution of ES module imports and exports for the JavaScript
++// family of languages (JS/JSX, TS and TSX).
++
++package analysis
++
++import (
++	"path/filepath"
++	"strconv"
++	"strings"
++
++	sitter "github.com/smacker/go-tree-sitter"
++)
++
++// moduleExtensions is the order in which file extensions are tried when an
++// import specifier does not name an existing file exactly.
++var moduleExtensions = []string{".ts", ".tsx", ".js", ".jsx"}
++
++// importEntry is a single binding introduced by an import declaration.
++type importEntry struct {
++	// local is the module-level variable the import declares
++	local *Variable
++	// specifier is the module specifier, e.g. "./util"
++	specifier string
++	// importName is the name exported by the imported module ("default" for
++	// default imports); empty for namespace imports
++	importName string
++	namespace  bool
++}
++
++// localExport exports a binding declared in the module itself.
++type localExport struct {
++	// localName is the name of the exported module-level binding.
++	// Empty when the export is an anonymous default export.
++	localName string
++	// anonymous holds the synthetic variable of an anonymous default export
++	// (`export default function () {}`, `export default 1 + 2`, ...)
++	anonymous *Variable
++}
++
++// indirectExport re-exports a binding of another module:
++// `export { a as b } from '...'` or `export * as b from '...'`.
++type indirectExport struct {
++	specifier  string
++	importName string
++	namespace  bool
++}
++
++// moduleRecord holds the import and export tables of a file.
++type moduleRecord struct {
++	file          *ParseResult
++	scope         *Scope
++	imports       []*importEntry
++	importOfLocal map[string]*importEntry
++	localExports  map[string]*localExport
++	indirect      map[string]*indirectExport
++	starExports   []string
++}
++
++// ModuleGraph links the ES module imports and exports of a set of
++// JavaScript, JSX, TypeScript and TSX files.
++type ModuleGraph struct {
++	records map[*ParseResult]*moduleRecord
++	byPath  map[string]*ParseResult
++}
++
++func isJsFamily(lang Language) bool {
++	return lang == LangJs || lang == LangTs || lang == LangTsx
++}
++
++// BuildModuleGraph builds the module graph of the given files.
++// Files that are not JavaScript, JSX, TypeScript or TSX are ignored.
++func BuildModuleGraph(files []*ParseResult) *ModuleGraph {
++	g := &ModuleGraph{
++		records: make(map[*ParseResult]*moduleRecord),
++		byPath:  make(map[string]*ParseResult),
++	}
++
++	for _, file := range files {
++		if file == nil || file.Ast == nil || !isJsFamily(file.Language) {
++			continue
++		}
++		if _, seen := g.records[file]; seen {
++			continue
++		}
++
++		g.records[file] = newModuleRecord(file)
++		path := filepath.Clean(file.FilePath)
++		if _, exists := g.byPath[path]; !exists {
++			g.byPath[path] = file
++		}
++	}
++
++	return g
++}
++
++// ResolveModule returns the file that the module specifier refers to when it
++// is imported from `from`, or nil if it cannot be resolved to a file of the graph.
++func (g *ModuleGraph) ResolveModule(from *ParseResult, specifier string) *ParseResult {
++	if g == nil || from == nil {
++		return nil
++	}
++	if _, ok := g.records[from]; !ok {
++		return nil
++	}
++	if !strings.HasPrefix(specifier, "./") && !strings.HasPrefix(specifier, "../") {
++		return nil
++	}
++
++	base := filepath.Join(filepath.Dir(filepath.Clean(from.FilePath)), filepath.FromSlash(specifier))
++
++	if file, ok := g.byPath[base]; ok {
++		return file
++	}
++
++	for _, ext := range moduleExtensions {
++		if file, ok := g.byPath[base+ext]; ok {
++			return file
++		}
++	}
++
++	for _, ext := range moduleExtensions {
++		if file, ok := g.byPath[filepath.Join(base, "index"+ext)]; ok {
++			return file
++		}
++	}
++
++	return nil
++}
++
++// ResolveExport returns the file and the variable that the export named
++// `name` of `file` ultimately refers to, following re-exports.
++// If the export is a module namespace (`export * as ns from '...'`),
++// the namespace's module is returned with a nil variable.
++// Unresolvable, ambiguous and circular exports resolve to (nil, nil).
++func (g *ModuleGraph) ResolveExport(file *ParseResult, name string) (*ParseResult, *Variable) {
++	if g == nil {
++		return nil, nil
++	}
++	res := g.resolveExport(file, name, nil)
++	if res == nil {
++		return nil, nil
++	}
++	return res.file, res.variable
++}
++
++// ResolveImport returns the file and the variable that an import binding of
++// `file` refers to. For namespace imports (`import * as ns from '...'`),
++// the imported module is returned with a nil variable.
++// Returns (nil, nil) if `v` is not an import binding of `file`, or if the
++// import cannot be resolved.
++func (g *ModuleGraph) ResolveImport(file *ParseResult, v *Variable) (*ParseResult, *Variable) {
++	if g == nil || v == nil {
++		return nil, nil
++	}
++	rec, ok := g.records[file]
++	if !ok {
++		return nil, nil
++	}
++
++	for _, entry := range rec.imports {
++		if entry.local == v {
++			res := g.resolveImportEntry(rec, entry, nil)
++			if res == nil {
++				return nil, nil
++			}
++			return res.file, res.variable
++		}
++	}
++
++	return nil, nil
++}
++
++type resolution struct {
++	file     *ParseResult
++	variable *Variable
++}
++
++func (r *resolution) same(other *resolution) bool {
++	return r.file == other.file && r.variable == other.variable
++}
++
++type resolveKey struct {
++	file *ParseResult
++	name string
++}
++
++func (g *ModuleGraph) resolveImportEntry(rec *moduleRecord, entry *importEntry, visiting []resolveKey) *resolution {
++	target := g.ResolveModule(rec.file, entry.specifier)
++	if target == nil {
++		return nil
++	}
++	if entry.namespace {
++		return &resolution{file: target}
++	}
++	return g.resolveExport(target, entry.importName, visiting)
++}
++
++func (g *ModuleGraph) resolveExport(file *ParseResult, name string, visiting []resolveKey) *resolution {
++	rec, ok := g.records[file]
++	if !ok {
++		return nil
++	}
++
++	key := resolveKey{file: file, name: name}
++	for _, k := range visiting {
++		if k == key {
++			// circular export
++			return nil
++		}
++	}
++	visiting = append(visiting, key)
++
++	if export, ok := rec.localExports[name]; ok {
++		if export.anonymous != nil {
++			return &resolution{file: file, variable: export.anonymous}
++		}
++
++		// the exported binding may itself be imported from another module
++		if entry, ok := rec.importOfLocal[export.localName]; ok {
++			return g.resolveImportEntry(rec, entry, visiting)
++		}
++
++		if rec.scope == nil {
++			return nil
++		}
++		variable, ok := rec.scope.Variables[export.localName]
++		if !ok {
++			return nil
++		}
++		return &resolution{file: file, variable: variable}
++	}
++
++	if export, ok := rec.indirect[name]; ok {
++		target := g.ResolveModule(file, export.specifier)
++		if target == nil {
++			return nil
++		}
++		if export.namespace {
++			return &resolution{file: target}
++		}
++		return g.resolveExport(target, export.importName, visiting)
++	}
++
++	// `export * from '...'` never re-exports the default export
++	if name == "default" {
++		return nil
++	}
++
++	var found *resolution
++	for _, specifier := range rec.starExports {
++		target := g.ResolveModule(file, specifier)
++		if target == nil {
++			continue
++		}
++
++		res := g.resolveExport(target, name, visiting)
++		if res == nil {
++			continue
++		}
++
++		if found == nil {
++			found = res
++		} else if !found.same(res) {
++			// provided by more than one `export *` with different bindings
++			return nil
++		}
++	}
++
++	return found
++}
++
++func newModuleRecord(file *ParseResult) *moduleRecord {
++	rec := &moduleRecord{
++		file:          file,
++		importOfLocal: make(map[string]*importEntry),
++		localExports:  make(map[string]*localExport),
++		indirect:      make(map[string]*indirectExport),
++	}
++
++	if file.ScopeTree != nil {
++		rec.scope = file.ScopeTree.ScopeOfNode[file.Ast]
++		if rec.scope == nil {
++			rec.scope = file.ScopeTree.Root
++		}
++	}
++
++	for i := 0; i < int(file.Ast.NamedChildCount()); i++ {
++		stmt := file.Ast.NamedChild(i)
++		switch stmt.Type() {
++		case "import_statement":
++			rec.collectImports(stmt)
++		case "export_statement":
++			rec.collectExports(stmt)
++		}
++	}
++
++	return rec
++}
++
++// moduleExportName returns the name of an identifier or a string literal
++// used as an import or export name (`export { a as "a b" }`).
++func moduleExportName(node *sitter.Node, source []byte) string {
++	if node == nil {
++		return ""
++	}
++	content := node.Content(source)
++	if node.Type() == "string" {
++		if unquoted, err := strconv.Unquote(content); err == nil {
++			return unquoted
++		}
++		if len(content) >= 2 {
++			return content[1 : len(content)-1]
++		}
++	}
++	return content
++}
++
++func (rec *moduleRecord) localVariable(name string) *Variable {
++	if rec.scope == nil {
++		return nil
++	}
++	return rec.scope.Variables[name]
++}
++
++func (rec *moduleRecord) addImport(local, importName, specifier string, namespace bool) {
++	entry := &importEntry{
++		local:      rec.localVariable(local),
++		specifier:  specifier,
++		importName: importName,
++		namespace:  namespace,
++	}
++	rec.imports = append(rec.imports, entry)
++	if _, exists := rec.importOfLocal[local]; !exists {
++		rec.importOfLocal[local] = entry
++	}
++}
++
++func (rec *moduleRecord) collectImports(stmt *sitter.Node) {
++	source := rec.file.Source
++	specifier := moduleExportName(stmt.ChildByFieldName("source"), source)
++
++	clause := FirstChildOfType(stmt, "import_clause")
++	if clause == nil {
++		return
++	}
++
++	for i := 0; i < int(clause.NamedChildCount()); i++ {
++		child := clause.NamedChild(i)
++		switch child.Type() {
++		case "identifier":
++			// import <default> from '...'
++			rec.addImport(child.Content(source), "default", specifier, false)
++
++		case "namespace_import":
++			// import * as <ns> from '...'
++			if id := FirstChildOfType(child, "identifier"); id != nil {
++				rec.addImport(id.Content(source), "", specifier, true)
++			}
++
++		case "named_imports":
++			// import { <name> as <alias> } from '...'
++			for _, spec := range ChildrenOfType(child, "import_specifier") {
++				name := spec.ChildByFieldName("name")
++				if name == nil {
++					continue
++				}
++				importName := moduleExportName(name, source)
++				local := importName
++				if alias := spec.ChildByFieldName("alias"); alias != nil {
++					local = alias.Content(source)
++				}
++				rec.addImport(local, importName, specifier, false)
++			}
++		}
++	}
++}
++
++func (rec *moduleRecord) addLocalExport(exportName string, export *localExport) {
++	if exportName == "" {
++		return
++	}
++	if _, exists := rec.localExports[exportName]; exists {
++		return
++	}
++	if _, exists := rec.indirect[exportName]; exists {
++		return
++	}
++	rec.localExports[exportName] = export
++}
++
++func (rec *moduleRecord) addIndirectExport(exportName string, export *indirectExport) {
++	if exportName == "" {
++		return
++	}
++	if _, exists := rec.localExports[exportName]; exists {
++		return
++	}
++	if _, exists := rec.indirect[exportName]; exists {
++		return
++	}
++	rec.indirect[exportName] = export
++}
++
++func hasDefaultKeyword(stmt *sitter.Node) bool {
++	for i := 0; i < int(stmt.ChildCount()); i++ {
++		child := stmt.Child(i)
++		if !child.IsNamed() && child.Type() == "default" {
++			return true
++		}
++	}
++	return false
++}
++
++func (rec *moduleRecord) collectExports(stmt *sitter.Node) {
++	source := rec.file.Source
++	sourceNode := stmt.ChildByFieldName("source")
++	isDefault := hasDefaultKeyword(stmt)
++
++	// export { a as b } [from '...']
++	if clause := FirstChildOfType(stmt, "export_clause"); clause != nil {
++		var specifier string
++		if sourceNode != nil {
++			specifier = moduleExportName(sourceNode, source)
++		}
++		for _, spec := range ChildrenOfType(clause, "export_specifier") {
++			name := spec.ChildByFieldName("name")
++			if name == nil {
++				continue
++			}
++			localName := moduleExportName(name, source)
++			exportName := localName
++			if alias := spec.ChildByFieldName("alias"); alias != nil {
++				exportName = moduleExportName(alias, source)
++			}
++
++			if sourceNode != nil {
++				rec.addIndirectExport(exportName, &indirectExport{
++					specifier:  specifier,
++					importName: localName,
++				})
++			} else {
++				rec.addLocalExport(exportName, &localExport{localName: localName})
++			}
++		}
++		return
++	}
++
++	if sourceNode != nil {
++		specifier := moduleExportName(sourceNode, source)
++		if ns := FirstChildOfType(stmt, "namespace_export"); ns != nil {
++			// export * as <ns> from '...'
++			nameNode := ns.NamedChild(0)
++			rec.addIndirectExport(moduleExportName(nameNode, source), &indirectExport{
++				specifier: specifier,
++				namespace: true,
++			})
++			return
++		}
++
++		// export * from '...'
++		rec.starExports = append(rec.starExports, specifier)
++		return
++	}
++
++	if decl := stmt.ChildByFieldName("declaration"); decl != nil {
++		names := declaredNames(decl, source)
++		if isDefault {
++			// export default function f() {} / export default class C {}
++			if len(names) > 0 {
++				rec.addLocalExport("default", &localExport{localName: names[0]})
++			}
++			return
++		}
++
++		for _, name := range names {
++			rec.addLocalExport(name, &localExport{localName: name})
++		}
++		return
++	}
++
++	if value := stmt.ChildByFieldName("value"); value != nil && isDefault {
++		if value.Type() == "identifier" {
++			// export default <name>
++			rec.addLocalExport("default", &localExport{localName: value.Content(source)})
++			return
++		}
++
++		kind := VarKindVariable
++		switch value.Type() {
++		case "function", "function_expression", "arrow_function", "generator_function":
++			kind = VarKindFunction
++		case "class":
++			kind = VarKindClass
++		}
++
++		rec.addLocalExport("default", &localExport{
++			anonymous: &Variable{
++				Kind:     kind,
++				Name:     "default",
++				DeclNode: value,
++			},
++		})
++	}
++}
++
++// declaredNames returns the names of the module-level bindings introduced by
++// an exported declaration.
++func declaredNames(decl *sitter.Node, source []byte) []string {
++	switch decl.Type() {
++	case "lexical_declaration", "variable_declaration":
++		var names []string
++		for _, declarator := range ChildrenOfType(decl, "variable_declarator") {
++			names = bindingNames(declarator.ChildByFieldName("name"), source, names)
++		}
++		return names
++	default:
++		if name := decl.ChildByFieldName("name"); name != nil {
++			return []string{name.Content(source)}
++		}
++	}
++	return nil
++}
++
++// bindingNames collects the identifiers bound by a binding pattern.
++func bindingNames(pattern *sitter.Node, source []byte, names []string) []string {
++	if pattern == nil {
++		return names
++	}
++
++	switch pattern.Type() {
++	case "identifier", "shorthand_property_identifier_pattern":
++		return append(names, pattern.Content(source))
++	case "pair_pattern":
++		return bindingNames(pattern.ChildByFieldName("value"), source, names)
++	case "assignment_pattern":
++		return bindingNames(pattern.ChildByFieldName("left"), source, names)
++	case "object_assignment_pattern":
++		return bindingNames(pattern.ChildByFieldName("left"), source, names)
++	case "object_pattern", "array_pattern", "rest_pattern":
++		for i := 0; i < int(pattern.NamedChildCount()); i++ {
++			names = bindingNames(pattern.NamedChild(i), source, names)
++		}
++	}
++
++	return names
++}
+diff --git a/analysis/ts_scope.go b/analysis/ts_scope.go
+index fee3f13..943cda2 100644
+--- a/analysis/ts_scope.go
++++ b/analysis/ts_scope.go
+@@ -46,6 +46,7 @@ func (ts *TsScopeBuilder) DeclaresVariable(node *sitter.Node) bool {
+ 	return typ == "variable_declarator" ||
+ 		typ == "import_clause" ||
+ 		typ == "import_specifier" ||
++		typ == "namespace_import" ||
+ 		typ == "formal_parameters" ||
+ 		typ == "function_declaration" ||
+ 		typ == "method_definition" ||
+@@ -205,6 +206,17 @@ func (ts *TsScopeBuilder) CollectVariables(node *sitter.Node) []*Variable {
+ 		variable := ts.variableFromImportSpecifier(node)
+ 		declaredVars = append(declaredVars, variable)
+ 
++	case "namespace_import":
++		// import * as <name> from ...
++		name := FirstChildOfType(node, "identifier")
++		if name != nil {
++			declaredVars = append(declaredVars, &Variable{
++				Kind:     VarKindImport,
++				Name:     name.Content(ts.source),
++				DeclNode: node,
++			})
++		}
++
+ 	case "import_clause":
+ 		// import <default>, { <non_default> } from ...
+ 		defaultImport := FirstChildOfType(node, "identifier")
+@@ -288,10 +300,28 @@ func (ts *TsScopeBuilder) OnNodeEnter(node *sitter.Node, scope *Scope) {
+ 			return
+ 		}
+ 
+-		if parentType == "import_clause" || parentType == "import_specifier" {
++		if parentType == "import_clause" || parentType == "import_specifier" || parentType == "namespace_import" {
+ 			return
+ 		}
+ 
++		// `export * as ns from '...'` binds nothing in this module.
++		if parentType == "namespace_export" {
++			return
++		}
++
++		// In `export { a as b }`, only `a` refers to a local binding. In
++		// `export { a as b } from '...'` neither name refers to this module.
++		if parentType == "export_specifier" {
++			if parent.ChildByFieldName("name") != node {
++				return
++			}
++			if stmt := parent.Parent(); stmt != nil {
++				if stmt = stmt.Parent(); stmt != nil && stmt.ChildByFieldName("source") != nil {
++					return
++				}
++			}
++		}
++
+ 		// try to resolve this reference to a target variable
+ 		variable := scope.Lookup(node.Content(ts.source))
+ 		if variable == nil {

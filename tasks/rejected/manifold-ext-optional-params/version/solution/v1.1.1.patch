@@ -1,0 +1,394 @@
+diff --git a/manifold-core-parent/manifold/src/main/java/manifold/internal/javac/AltParserFactory.java b/manifold-core-parent/manifold/src/main/java/manifold/internal/javac/AltParserFactory.java
+new file mode 100644
+index 000000000..3e0c8611b
+--- /dev/null
++++ b/manifold-core-parent/manifold/src/main/java/manifold/internal/javac/AltParserFactory.java
+@@ -0,0 +1,66 @@
++/*
++ * Copyright (c) 2026 - Manifold Systems LLC
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *       http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package manifold.internal.javac;
++
++import com.sun.tools.javac.main.JavaCompiler;
++import com.sun.tools.javac.parser.*;
++import com.sun.tools.javac.util.Context;
++import manifold.util.JreUtil;
++import manifold.util.ReflectUtil;
++
++/**
++ * Parser factory for the alternate javac tasks in {@link ClassSymbols}. Those tasks do not run the Manifold plugin,
++ * but they still parse source files written with Manifold syntax, such as default parameter values. Using Manifold's
++ * parser keeps the class symbols they produce intact. Unlike the plugin's parser factory, this one does not run
++ * preprocessors or track file fragments, which only matter to the compiling task.
++ */
++public class AltParserFactory extends ParserFactory
++{
++  public static void install( Context ctx )
++  {
++    ctx.put( parserFactoryKey, (ParserFactory)null );
++    AltParserFactory parserFactory = new AltParserFactory( ctx );
++    ReflectUtil.field( JavaCompiler.instance( ctx ), "parserFactory" ).set( parserFactory );
++  }
++
++  private AltParserFactory( Context ctx )
++  {
++    super( ctx );
++  }
++
++  @Override
++  public JavacParser newParser( CharSequence input, boolean keepDocComments, boolean keepEndPos, boolean keepLineMap )
++  {
++    return newParser( input, keepDocComments, keepEndPos, keepLineMap, false );
++  }
++
++  //override Java 9+
++  @SuppressWarnings("unused")
++  public JavacParser newParser( CharSequence input, boolean keepDocComments, boolean keepEndPos, boolean keepLineMap, boolean parseModuleInfo )
++  {
++    Lexer lexer = ((ScannerFactory)ReflectUtil.field( this, "scannerFactory" ).get()).newScanner( input, keepDocComments );
++    if( JreUtil.isJava27orLater() )
++    {
++      return (JavacParser)ReflectUtil.constructor( "com.sun.tools.javac.parser.ManJavacParser_27",
++          ParserFactory.class, Lexer.class, boolean.class, boolean.class, boolean.class )
++        .newInstance( this, lexer, keepDocComments, keepEndPos, keepLineMap );
++    }
++    return (JavacParser)ReflectUtil.constructor( "com.sun.tools.javac.parser.ManJavacParser",
++        ParserFactory.class, Lexer.class, boolean.class, boolean.class, boolean.class, boolean.class )
++      .newInstance( this, lexer, keepDocComments, keepLineMap, keepEndPos, parseModuleInfo );
++  }
++}
+diff --git a/manifold-core-parent/manifold/src/main/java/manifold/internal/javac/ClassSymbols.java b/manifold-core-parent/manifold/src/main/java/manifold/internal/javac/ClassSymbols.java
+index 82ee574e8..14757baeb 100644
+--- a/manifold-core-parent/manifold/src/main/java/manifold/internal/javac/ClassSymbols.java
++++ b/manifold-core-parent/manifold/src/main/java/manifold/internal/javac/ClassSymbols.java
+@@ -86,6 +86,7 @@ public class ClassSymbols
+       StringWriter errors = new StringWriter();
+       BasicJavacTask task = (BasicJavacTask)_javacTool.getTask( errors, _fm, null, makeJavacArgs(), null, null );
+       pushModuleSymbol( task );
++      AltParserFactory.install( task.getContext() );
+       if( errors.getBuffer().length() > 0 )
+       {
+         // report errors to console
+@@ -106,6 +107,7 @@ public class ClassSymbols
+         pushModuleSymbol( task );
+         ((ManifoldJavaFileManager)_wfm).setContext( task.getContext() );
+       }
++      AltParserFactory.install( task.getContext() );
+ 
+       if( errors.getBuffer().length() > 0 )
+       {
+diff --git a/manifold-deps-parent/manifold-ext/src/main/java/manifold/ext/ExtCodeGen.java b/manifold-deps-parent/manifold-ext/src/main/java/manifold/ext/ExtCodeGen.java
+index c2e8dd562..5c3b53309 100644
+--- a/manifold-deps-parent/manifold-ext/src/main/java/manifold/ext/ExtCodeGen.java
++++ b/manifold-deps-parent/manifold-ext/src/main/java/manifold/ext/ExtCodeGen.java
+@@ -59,6 +59,7 @@ class ExtCodeGen
+   public static final String GENERATEDPROXY_ = "generatedproxy_";
+   public static final String OF_ = "_Of_";
+   public static final String TO_ = "_To_";
++  private static final String PARAMS_ANNO = "manifold.ext.params.rt.params";
+ 
+   private JavaFileManager.Location _location;
+   private final Model _model;
+@@ -269,9 +270,15 @@ class ExtCodeGen
+         SrcClass srcExtension = ClassSymbols.instance( getModule() ).makeSrcClassStub( extensionFqn ); // _location );
+         if( srcExtension != null )
+         {
++          JCTree.JCClassDecl extensionDecl = findExtensionClassDecl( extensionFqn );
+           for( AbstractSrcMethod method: srcExtension.getMethods() )
+           {
++            boolean hasDefaultValues = tagOptionalParams( method, extensionDecl );
+             addExtensionMethod( method, extendedClass, errorHandler, false );
++            if( hasDefaultValues )
++            {
++              addOptionalParamsMethods( method, extendedClass, errorHandler );
++            }
+             methodExtensions = true;
+           }
+           for( SrcType iface: srcExtension.getInterfaces() )
+@@ -671,6 +678,15 @@ class ExtCodeGen
+         srcMethod.addThrowType( (SrcType) throwType );
+       }
+ 
++      SrcAnnotationExpression paramsAnno = getParamsAnnotation( method );
++      if( paramsAnno != null )
++      {
++        // optional parameters: the extended type's method names its parameters without the receiver
++        List<String> paramNames = getParamNames( paramsAnno );
++        srcMethod.addAnnotation( new SrcAnnotationExpression( PARAMS_ANNO )
++          .addArgument( "value", String.class, String.join( ",", paramNames.subList( firstParam, paramNames.size() ) ) ) );
++      }
++
+       if( delegateCalls )
+       {
+         // delegate to the extension method
+@@ -708,6 +724,210 @@ class ExtCodeGen
+ 
+   }
+ 
++  /**
++   * Find the declaration of an extension class compiled from source, if any. Default parameter values exist only in
++   * source, the stub made from the extension class' symbol does not have them.
++   */
++  private JCTree.JCClassDecl findExtensionClassDecl( String extensionFqn )
++  {
++    ClassSymbols classSymbols = ClassSymbols.instance( getModule() );
++    Pair<Symbol.ClassSymbol, JCTree.JCCompilationUnit> pair =
++      classSymbols.getClassSymbol( classSymbols.getJavacTask_PlainFileMgr(), (JavaFileManager.Location)null, extensionFqn );
++    if( pair == null || pair.getFirst() == null || pair.getSecond() == null )
++    {
++      return null;
++    }
++    Symbol.ClassSymbol classSym = pair.getFirst();
++    for( JCTree def: pair.getSecond().getTypeDecls() )
++    {
++      JCTree.JCClassDecl classDecl = findClassDecl( def, classSym );
++      if( classDecl != null )
++      {
++        return classDecl;
++      }
++    }
++    return null;
++  }
++
++  private JCTree.JCClassDecl findClassDecl( JCTree tree, Symbol.ClassSymbol classSym )
++  {
++    if( !(tree instanceof JCTree.JCClassDecl) )
++    {
++      return null;
++    }
++    JCTree.JCClassDecl classDecl = (JCTree.JCClassDecl)tree;
++    if( classDecl.sym == classSym )
++    {
++      return classDecl;
++    }
++    for( JCTree def: classDecl.defs )
++    {
++      JCTree.JCClassDecl inner = findClassDecl( def, classSym );
++      if( inner != null )
++      {
++        return inner;
++      }
++    }
++    return null;
++  }
++
++  /**
++   * If the extension method is declared in source with default parameter values, tag it with the same parameter list
++   * the params compiler plugin would generate for it e.g., {@code "foo,opt$bar,baz"}.
++   *
++   * @return true if the method declares default parameter values
++   */
++  private boolean tagOptionalParams( AbstractSrcMethod<?> method, JCTree.JCClassDecl extensionDecl )
++  {
++    if( extensionDecl == null || getParamsAnnotation( method ) != null )
++    {
++      return false;
++    }
++
++    List<SrcParameter> srcParams = method.getParameters();
++    for( JCTree def: extensionDecl.defs )
++    {
++      if( !(def instanceof JCTree.JCMethodDecl) )
++      {
++        continue;
++      }
++      JCTree.JCMethodDecl methodDecl = (JCTree.JCMethodDecl)def;
++      if( !methodDecl.name.contentEquals( method.getSimpleName() ) || methodDecl.params.size() != srcParams.size() )
++      {
++        continue;
++      }
++      boolean sameParams = true;
++      for( int i = 0; i < srcParams.size(); i++ )
++      {
++        if( !methodDecl.params.get( i ).name.contentEquals( srcParams.get( i ).getSimpleName() ) )
++        {
++          sameParams = false;
++          break;
++        }
++      }
++      if( !sameParams )
++      {
++        continue;
++      }
++      if( methodDecl.params.stream().noneMatch( p -> p.init != null ) )
++      {
++        return false;
++      }
++      String paramNames = methodDecl.params.stream()
++        .map( p -> (p.init != null ? "opt$" : "") + p.name )
++        .collect( Collectors.joining( "," ) );
++      method.addAnnotation( new SrcAnnotationExpression( PARAMS_ANNO ).addArgument( "value", String.class, paramNames ) );
++      return true;
++    }
++    return false;
++  }
++
++  /**
++   * Add the methods the params compiler plugin generates for a method having optional parameters: a default value
++   * method for each optional parameter and the positional (telescoping) overloads. These are generated in the extension
++   * class too, so calls to them are replaced with calls to the extension class like any other extension method.
++   */
++  private void addOptionalParamsMethods( AbstractSrcMethod<?> method, SrcClass extendedType,
++                                         DiagnosticListener<JavaFileObject> errorHandler )
++  {
++    if( !isExtensionMethod( method, extendedType ) ||
++      !isInstanceExtensionMethod( method, extendedType ) && !hasThisClassAnnotation( method ) )
++    {
++      return;
++    }
++
++    List<String> paramNames = getParamNames( getParamsAnnotation( method ) );
++    List<SrcParameter> params = method.getParameters();
++    if( paramNames.size() != params.size() )
++    {
++      return;
++    }
++
++    // default value methods: $foo_bar(<preceding params>)
++    List<SrcParameter> optParams = new ArrayList<>();
++    for( int i = 0; i < params.size(); i++ )
++    {
++      if( paramNames.get( i ).startsWith( "opt$" ) )
++      {
++        AbstractSrcMethod<?> defaultValueMethod = makeOptionalParamsMethod( method,
++          "$" + method.getSimpleName() + "_" + params.get( i ).getSimpleName(), params.get( i ).getType(),
++          params.subList( 0, i ) );
++        addExtensionMethod( defaultValueMethod, extendedType, errorHandler, false );
++        optParams.add( params.get( i ) );
++      }
++    }
++
++    // telescoping methods: start with all the required params, end with all but the last optional param
++    for( int optCount = 0; optCount < optParams.size(); optCount++ )
++    {
++      List<SrcParameter> telescopeParams = new ArrayList<>();
++      for( int i = 0; i < params.size(); i++ )
++      {
++        SrcParameter param = params.get( i );
++        if( !paramNames.get( i ).startsWith( "opt$" ) || optParams.indexOf( param ) < optCount )
++        {
++          telescopeParams.add( param );
++        }
++      }
++      AbstractSrcMethod<?> telescopeMethod = makeOptionalParamsMethod( method, method.getSimpleName(),
++        method.getReturnType(), telescopeParams );
++      addExtensionMethod( telescopeMethod, extendedType, errorHandler, false );
++    }
++  }
++
++  private AbstractSrcMethod<?> makeOptionalParamsMethod( AbstractSrcMethod<?> method, String name, SrcType returnType,
++                                                         List<SrcParameter> params )
++  {
++    SrcMethod result = new SrcMethod( (SrcClass)method.getOwner() );
++    result.modifiers( method.getModifiers() );
++    result.name( name );
++    result.returns( returnType );
++    for( SrcType typeVar: method.getTypeVariables() )
++    {
++      result.addTypeVar( typeVar );
++    }
++    for( SrcParameter param: params )
++    {
++      SrcParameter p = new SrcParameter( param.getSimpleName(), param.getType() );
++      for( SrcAnnotationExpression anno: param.getAnnotations() )
++      {
++        p.addAnnotation( anno );
++      }
++      result.addParam( p );
++    }
++    for( SrcType throwType: method.getThrowTypes() )
++    {
++      result.addThrowType( throwType );
++    }
++    return result;
++  }
++
++  private SrcAnnotationExpression getParamsAnnotation( AbstractSrcMethod<?> method )
++  {
++    for( SrcAnnotationExpression anno: method.getAnnotations() )
++    {
++      if( anno.getAnnotationType().equals( PARAMS_ANNO ) )
++      {
++        SrcArgument value = anno.getArgument( "value" );
++        if( value != null && value.getValue().toString().contains( "opt$" ) )
++        {
++          return anno;
++        }
++      }
++    }
++    return null;
++  }
++
++  private List<String> getParamNames( SrcAnnotationExpression paramsAnno )
++  {
++    String value = paramsAnno.getArgument( "value" ).getValue().toString();
++    if( value.startsWith( "\"" ) && value.endsWith( "\"" ) )
++    {
++      value = value.substring( 1, value.length() - 1 );
++    }
++    return Arrays.asList( value.split( "," ) );
++  }
++
+   private void delegateCall( AbstractSrcMethod method, boolean isInstanceExtensionMethod, AbstractSrcMethod<?> srcMethod )
+   {
+     StringBuilder call = new StringBuilder();
+diff --git a/manifold-deps-parent/manifold-params/src/main/java/manifold/ext/params/ParamsProcessor.java b/manifold-deps-parent/manifold-params/src/main/java/manifold/ext/params/ParamsProcessor.java
+index 8286a034f..a9ec4c372 100644
+--- a/manifold-deps-parent/manifold-params/src/main/java/manifold/ext/params/ParamsProcessor.java
++++ b/manifold-deps-parent/manifold-params/src/main/java/manifold/ext/params/ParamsProcessor.java
+@@ -43,6 +43,8 @@ import manifold.ext.params.rt.bool;
+ import manifold.ext.params.rt.param_overload;
+ import manifold.ext.params.rt.params;
+ import manifold.ext.params.rt.param_default;
++import manifold.ext.rt.api.This;
++import manifold.ext.rt.api.ThisClass;
+ import manifold.internal.javac.*;
+ import manifold.rt.api.Null;
+ import manifold.rt.api.util.ManStringUtil;
+@@ -1009,7 +1011,13 @@ public class ParamsProcessor implements ICompilerComponent, TaskListener
+       ArrayList<JCExpression> args = new ArrayList<>();
+       for( JCVariableDecl reqParam : reqParams )
+       {
+-        params.add( make.VarDef( make.Modifiers( Flags.PARAMETER ), reqParam.name, reqParam.vartype, null ) );
++        JCModifiers paramMods = make.Modifiers( Flags.PARAMETER );
++        if( isExtensionReceiver( copy, reqParam ) )
++        {
++          // keep @This/@ThisClass so the overload is an extension method too
++          paramMods.annotations = reqParam.mods.annotations;
++        }
++        params.add( make.VarDef( paramMods, reqParam.name, reqParam.vartype, null ) );
+         args.addAll( makeTupleArg( make, reqParam.name ) );
+       }
+       for( int i = 0; i < optParamsInSig; i++ )
+@@ -1053,6 +1061,18 @@ public class ParamsProcessor implements ICompilerComponent, TaskListener
+       return copy;
+     }
+ 
++    private boolean isExtensionReceiver( JCMethodDecl method, JCVariableDecl param )
++    {
++      if( (method.mods.flags & Flags.STATIC) == 0 || method.params.isEmpty() || method.params.get( 0 ) != param )
++      {
++        return false;
++      }
++      return param.mods.annotations.stream()
++        .map( anno -> anno.getAnnotationType().toString() )
++        .anyMatch( name -> name.equals( This.class.getSimpleName() ) || name.equals( This.class.getTypeName() ) ||
++                           name.equals( ThisClass.class.getSimpleName() ) || name.equals( ThisClass.class.getTypeName() ) );
++    }
++
+     private List<JCExpression> makeTupleArg( TreeMaker make, Name name )
+     {
+       return List.of( make.Apply( List.nil(), make.Ident( getNames().fromString( "$manifold_label" ) ), List.of( make.Ident( name ) ) ),

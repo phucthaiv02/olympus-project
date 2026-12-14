@@ -29,7 +29,9 @@ label(){ case "$1" in dockerfile) echo Dockerfile;; description) echo Descriptio
 field(){ [ -f "$R" ] && sed -n "s/^- $1: *\([^ ]*\).*/\1/p" "$R" | head -1 || true; }
 setf() { # setf <Label> <value>: replace or append "- Label: value" in README
   [ -f "$R" ] || printf '# Submission\n\n' > "$R"
-  if grep -q "^- $1:" "$R"; then sed -i "s|^- $1:.*|- $1: $2|" "$R"; else echo "- $1: $2" >> "$R"; fi; }
+  if grep -q "^- $1:" "$R"; then sed -i "s|^- $1:.*|- $1: $2|" "$R"
+  elif n=$(grep -n '^- ' "$R" | tail -1 | cut -d: -f1) && [ -n "$n" ]; then sed -i "${n}a - $1: $2" "$R"
+  else echo "- $1: $2" >> "$R"; fi; }
 same() { cmp -s <(tr -d '\r' < "$1") <(tr -d '\r' < "$2"); }
 # versions of a kind, sorted numerically (v2 < v10, v1.2.3 < v1.10.1)
 vers() { { ls "$V/$1" 2>/dev/null || true; } | { grep -E '^v[0-9.]+\.' || true; } | sed -E "s/\.$(ext "$1")$//" | sort -t. -k1.2,1n -k2,2n -k3,3n; }

@@ -1,0 +1,631 @@
+diff --git a/goawk_runtime_pos_3f9a1c_test.go b/goawk_runtime_pos_3f9a1c_test.go
+new file mode 100644
+index 0000000..028b07a
+--- /dev/null
++++ b/goawk_runtime_pos_3f9a1c_test.go
+@@ -0,0 +1,175 @@
++// Tests for how the command line reports the position of runtime errors.
++
++package main_test
++
++import (
++	"bytes"
++	"errors"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"strings"
++	"testing"
++)
++
++// rtpRunGoAWK runs the goawk binary and returns its stderr and exit code.
++func rtpRunGoAWK(t *testing.T, args []string, stdin string) (string, int) {
++	t.Helper()
++	cmd := exec.Command(goAWKExe, args...)
++	cmd.Stdin = strings.NewReader(stdin)
++	errBuf := &bytes.Buffer{}
++	cmd.Stderr = errBuf
++	cmd.Stdout = &bytes.Buffer{}
++	err := cmd.Run()
++	code := 0
++	if err != nil {
++		var exitErr *exec.ExitError
++		if !errors.As(err, &exitErr) {
++			t.Fatalf("error running goawk: %v", err)
++		}
++		code = exitErr.ExitCode()
++	}
++	return strings.ReplaceAll(errBuf.String(), "\r\n", "\n"), code
++}
++
++func rtpWriteFile(t *testing.T, dir, name, content string) string {
++	t.Helper()
++	path := filepath.Join(dir, name)
++	err := os.WriteFile(path, []byte(content), 0644)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return path
++}
++
++func TestRuntimeErrorPosCommandLine(t *testing.T) {
++	tests := []struct {
++		name   string
++		args   []string
++		stdin  string
++		stderr string
++	}{
++		{
++			"function call",
++			[]string{`function f(x){return 1/x} BEGIN{f(0)}`},
++			"",
++			"<cmdline>:1:15: division by zero\nf called from <cmdline>:1:33\n",
++		},
++		{
++			"no function",
++			[]string{"BEGIN {\n\tx = 1\n\ty = x % 0\n}"},
++			"",
++			"<cmdline>:3:2: division by zero in mod\n",
++		},
++		{
++			"nested calls",
++			[]string{"function g(x) {\n  return f(x) * 2\n}\nfunction f(x) {\n  if (x < 1)\n    NF = x\n}\nNR == 2 { n = g($1) }", "-"},
++			"1\n-3\n",
++			"<cmdline>:6:5: NF set to negative value: -3\nf called from <cmdline>:2:10\ng called from <cmdline>:8:15\n",
++		},
++		{
++			"pattern",
++			[]string{"{ x = 1 }\n$1 / $2 > 1 { print }", "-"},
++			"4 2\n5 0\n",
++			"<cmdline>:2:1: division by zero\n",
++		},
++		{
++			"program from stdin",
++			[]string{"-f", "-"},
++			"BEGIN {\n  printf \"%s %s\", 1\n}\n",
++			"<stdin>:2:3: format error: got 1 args, expected 2\n",
++		},
++	}
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			stderr, code := rtpRunGoAWK(t, test.args, test.stdin)
++			if stderr != test.stderr {
++				t.Errorf("stderr:\n%s\nwant:\n%s", stderr, test.stderr)
++			}
++			if code != 1 {
++				t.Errorf("exit code = %d, want 1", code)
++			}
++		})
++	}
++}
++
++func TestRuntimeErrorPosMultipleFiles(t *testing.T) {
++	dir := t.TempDir()
++	lib := rtpWriteFile(t, dir, "lib.awk", `# helpers
++function ratio(a, b) {
++    return a / b
++}
++
++function check(a, b) {
++    return ratio(a, b) > 1
++}
++`)
++	main := rtpWriteFile(t, dir, "main.awk", `BEGIN {
++    n = 0
++}
++{
++    if (check($1, $2))
++        n++
++}
++`)
++	end := rtpWriteFile(t, dir, "end.awk", "END {\n  print n, ratio(n, 0)\n}\n")
++	input := rtpWriteFile(t, dir, "input.txt", "4 2\n6 3\n1 0\n")
++
++	t.Run("error in first file", func(t *testing.T) {
++		stderr, code := rtpRunGoAWK(t, []string{"-f", lib, "-f", main, input}, "")
++		want := lib + ":3:5: division by zero\n" +
++			"ratio called from " + lib + ":7:12\n" +
++			"check called from " + main + ":5:9\n"
++		if stderr != want {
++			t.Errorf("stderr:\n%s\nwant:\n%s", stderr, want)
++		}
++		if code != 1 {
++			t.Errorf("exit code = %d, want 1", code)
++		}
++	})
++
++	t.Run("error in last file", func(t *testing.T) {
++		stderr, code := rtpRunGoAWK(t, []string{"-f", end, "-f", lib, "-f", main, "-"}, "4 2\n")
++		want := lib + ":3:5: division by zero\n" +
++			"ratio called from " + end + ":2:12\n"
++		if stderr != want {
++			t.Errorf("stderr:\n%s\nwant:\n%s", stderr, want)
++		}
++		if code != 1 {
++			t.Errorf("exit code = %d, want 1", code)
++		}
++	})
++
++	t.Run("program file and stdin", func(t *testing.T) {
++		stderr, code := rtpRunGoAWK(t, []string{"-f", lib, "-f", "-", input}, "\n\n{ x = check($1, $2) }\n")
++		want := lib + ":3:5: division by zero\n" +
++			"ratio called from " + lib + ":7:12\n" +
++			"check called from <stdin>:3:7\n"
++		if stderr != want {
++			t.Errorf("stderr:\n%s\nwant:\n%s", stderr, want)
++		}
++		if code != 1 {
++			t.Errorf("exit code = %d, want 1", code)
++		}
++	})
++}
++
++func TestRuntimeErrorPosNoPosition(t *testing.T) {
++	// The same invalid FS has a position when assigned in a statement, but
++	// not when assigned by a command-line operand.
++	stderr, code := rtpRunGoAWK(t, []string{"{ FS = \"[a\" }", "-"}, "a b\n")
++	if !strings.HasPrefix(stderr, `<cmdline>:1:3: invalid regex "[a"`) || strings.Count(stderr, "\n") != 1 {
++		t.Errorf("unexpected stderr with position: %q", stderr)
++	}
++	if code != 1 {
++		t.Errorf("exit code = %d, want 1", code)
++	}
++
++	stderr, code = rtpRunGoAWK(t, []string{"{ print $1 }", "FS=[a", "-"}, "a b\n")
++	if !strings.HasPrefix(stderr, `invalid regex "[a"`) || strings.Count(stderr, "\n") != 1 {
++		t.Errorf("unexpected stderr without position: %q", stderr)
++	}
++	if code != 1 {
++		t.Errorf("exit code = %d, want 1", code)
++	}
++}
+diff --git a/interp/runtime_pos_3f9a1c_test.go b/interp/runtime_pos_3f9a1c_test.go
+new file mode 100644
+index 0000000..bc93ebb
+--- /dev/null
++++ b/interp/runtime_pos_3f9a1c_test.go
+@@ -0,0 +1,368 @@
++// Tests for the source position and call chain of runtime errors.
++
++package interp_test
++
++import (
++	"bytes"
++	"errors"
++	"fmt"
++	"io/fs"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	"github.com/benhoyt/goawk/interp"
++	"github.com/benhoyt/goawk/lexer"
++	"github.com/benhoyt/goawk/parser"
++)
++
++func rtpPos(line, column int) lexer.Position {
++	return lexer.Position{Line: line, Column: column}
++}
++
++// rtpExec parses and runs src with the given input and config, and returns
++// the error from ExecProgram.
++func rtpExec(t *testing.T, src, input string, config *interp.Config) error {
++	t.Helper()
++	if config == nil {
++		config = &interp.Config{}
++	}
++	prog, err := parser.ParseProgram([]byte(src), &parser.ParserConfig{Funcs: config.Funcs})
++	if err != nil {
++		t.Fatalf("parse error: %v", err)
++	}
++	config.Stdin = strings.NewReader(input)
++	if config.Output == nil {
++		config.Output = &bytes.Buffer{}
++	}
++	config.Error = &bytes.Buffer{}
++	_, err = interp.ExecProgram(prog, config)
++	return err
++}
++
++// rtpError runs src and returns the *interp.Error it fails with.
++func rtpError(t *testing.T, src, input string, config *interp.Config) *interp.Error {
++	t.Helper()
++	err := rtpExec(t, src, input, config)
++	if err == nil {
++		t.Fatalf("expected an error, got none")
++	}
++	var interpErr *interp.Error
++	if !errors.As(err, &interpErr) {
++		t.Fatalf("expected *interp.Error, got %T: %v", err, err)
++	}
++	return interpErr
++}
++
++func rtpFrames(frames []interp.Frame) string {
++	parts := make([]string, len(frames))
++	for i, f := range frames {
++		parts[i] = fmt.Sprintf("%s@%d:%d", f.Function, f.Position.Line, f.Position.Column)
++	}
++	return "[" + strings.Join(parts, " ") + "]"
++}
++
++// rtpCheck checks the error's message (a trailing "*" matches any suffix),
++// position and frames.
++func rtpCheck(t *testing.T, e *interp.Error, message string, pos lexer.Position, frames string) {
++	t.Helper()
++	if prefix, ok := strings.CutSuffix(message, "*"); ok {
++		if !strings.HasPrefix(e.Error(), prefix) {
++			t.Errorf("Error() = %q, want prefix %q", e.Error(), prefix)
++		}
++	} else if e.Error() != message {
++		t.Errorf("Error() = %q, want %q", e.Error(), message)
++	}
++	if e.Position != pos {
++		t.Errorf("Position = %d:%d, want %d:%d", e.Position.Line, e.Position.Column, pos.Line, pos.Column)
++	}
++	if got := rtpFrames(e.Frames); got != frames {
++		t.Errorf("Frames = %s, want %s", got, frames)
++	}
++}
++
++func TestRuntimeErrorPosFunctionCall(t *testing.T) {
++	e := rtpError(t, `function f(x){return 1/x} BEGIN{f(0)}`, "", nil)
++	rtpCheck(t, e, "division by zero", rtpPos(1, 15), "[f@1:33]")
++}
++
++func TestRuntimeErrorPosNestedCalls(t *testing.T) {
++	src := `function g(x) {
++    y = x + 1
++    return f(x) * 2
++}
++
++function f(x,    z) {
++    z = 1
++    if (z) {
++        z = z % x
++    }
++    return z
++}
++
++BEGIN {
++    print "start"
++    n = g(0)
++}`
++	e := rtpError(t, src, "", nil)
++	rtpCheck(t, e, "division by zero in mod", rtpPos(9, 9), "[f@3:12 g@16:9]")
++}
++
++func TestRuntimeErrorPosStatements(t *testing.T) {
++	tests := []struct {
++		name    string
++		src     string
++		input   string
++		message string
++		pos     lexer.Position
++		frames  string
++	}{
++		{"division in print", `BEGIN { print 1/0 }`, "", "division by zero", rtpPos(1, 9), "[]"},
++		{"second statement on line", `BEGIN { x = 1; y = 2 % x; z = 3 % (x-1) }`, "", "division by zero in mod", rtpPos(1, 27), "[]"},
++		{"augmented assignment", "BEGIN {\n\tx = 5\n\tx /= 0\n}", "", "division by zero", rtpPos(3, 2), "[]"},
++		{"column counts bytes", `BEGIN { s = "é"; t = 1/0 }`, "", "division by zero", rtpPos(1, 19), "[]"},
++		{"if condition", "BEGIN {\n  if (1/0) print \"x\"\n}", "", "division by zero", rtpPos(2, 3), "[]"},
++		{"else branch", `BEGIN { if (x) y = 1; else { z = 2 % 0 } }`, "", "division by zero in mod", rtpPos(1, 30), "[]"},
++		{"while condition", "BEGIN {\n  i = 3\n  while (6 / i--) n++\n}", "", "division by zero", rtpPos(3, 3), "[]"},
++		{"while body", "BEGIN {\n  i = 3\n  while (i > -5) {\n    i--\n    n = 6 / i\n  }\n}", "", "division by zero", rtpPos(5, 5), "[]"},
++		{"do-while condition", "BEGIN {\n  do {\n    x = 1\n  } while (1/0)\n}", "", "division by zero", rtpPos(2, 3), "[]"},
++		{"for init", "BEGIN {\n  for (i = 1/0; i < 3; i++) x = 1\n}", "", "division by zero", rtpPos(2, 3), "[]"},
++		{"for condition", "BEGIN {\n  for (i = 3; 6 / i; i--) x = 1\n}", "", "division by zero", rtpPos(2, 3), "[]"},
++		{"for post", "BEGIN {\n  for (i = 0; i < 3; i += 1/i) x = 1\n}", "", "division by zero", rtpPos(2, 3), "[]"},
++		{"for body", "BEGIN {\n  for (i = 3; i >= 0; i--)\n    x = 1 / i\n}", "", "division by zero", rtpPos(3, 5), "[]"},
++		{"for-in body", "BEGIN {\n  a[\"k\"]\n  for (k in a) {\n    x = 1\n    NF = -1\n  }\n}", "", "NF set to negative value: -1", rtpPos(5, 5), "[]"},
++		{"bare block", "BEGIN {\n  {\n    x = 1; { y = 1 % 0 }\n  }\n}", "", "division by zero in mod", rtpPos(3, 14), "[]"},
++		{"field assignment", `{ $(1000001) = "x" }`, "a\n", "field index too large: 1000001", rtpPos(1, 3), "[]"},
++		{"field increment", "{\n  n++\n  $(1000002)++\n}", "a\n", "field index too large: 1000002", rtpPos(3, 3), "[]"},
++		{"NF assignment", `NR == 2 { NF = -2 }`, "a\nb\n", "NF set to negative value: -2", rtpPos(1, 11), "[]"},
++		{"special variable", `BEGIN { FS = ","; FS = "[a" }`, "", "invalid regex \"[a\": error parsing regexp: missing closing ]*", rtpPos(1, 19), "[]"},
++		{"dynamic regex", `BEGIN { r = "("; s = "x"; sub(r, "y", s) }`, "", "invalid regex \"(\": error parsing regexp: missing closing )*", rtpPos(1, 27), "[]"},
++		{"printf format", `BEGIN { printf "%d %d\n", 1 }`, "", "format error: got 1 args, expected 2", rtpPos(1, 9), "[]"},
++		{"sprintf format", `BEGIN { x = 1; s = sprintf("%s %s", x) }`, "", "format error: got 1 args, expected 2", rtpPos(1, 16), "[]"},
++		{"error in later record", "{ total += 10 / $1 }", "5\n2\n0\n", "division by zero", rtpPos(1, 3), "[]"},
++		{"END block", "END {\n  print NR\n  print 1 % 0\n}", "a\n", "division by zero in mod", rtpPos(3, 3), "[]"},
++		{"second BEGIN block", "BEGIN { x = 1 }\nBEGIN { y = 1 }\nBEGIN {\n  z = 1/0\n}", "", "division by zero", rtpPos(4, 3), "[]"},
++		{"second END block", "END { x = 1 }\nEND {\n  y = 1; z = 1/0\n}", "", "division by zero", rtpPos(3, 10), "[]"},
++		{"pattern", "NR == 1 { x = 1 }\n  $1 / 0 { print }", "a\n", "division by zero", rtpPos(2, 3), "[]"},
++		{"range pattern end", "NR == 2 { x = 1 }\nNR == 1, $1 % 0 { print }", "a\n", "division by zero in mod", rtpPos(2, 1), "[]"},
++		{"function called from pattern", "function f(x) {\n  return 1/x\n}\nNR == 1 && f($1) { print }", "0\n", "division by zero", rtpPos(2, 3), "[f@4:12]"},
++		{"function called from action", "function f(x) {\n  return 1/x\n}\n{\n  for (i = 1; i <= NF; i++)\n    s += f($i)\n}", "1 2 0\n", "division by zero", rtpPos(2, 3), "[f@6:10]"},
++		{"recursive function", "function fact(n) {\n  if (n == 0) return 1 / n\n  return n * fact(n - 1)\n}\nBEGIN { print fact(2) }", "", "division by zero", rtpPos(2, 15), "[fact@3:14 fact@3:14 fact@5:15]"},
++		{"function in for-in loop", "function f(k) { NF = k }\nBEGIN {\n  a[-1]\n  for (k in a)\n    f(k)\n}", "", "NF set to negative value: -1", rtpPos(1, 17), "[f@5:5]"},
++		{"for-in inside function", "function f(arr,   k) {\n  for (k in arr)\n    x = 1 / k\n}\nBEGIN { a[0]; f(a) }", "", "division by zero", rtpPos(3, 5), "[f@5:15]"},
++		{"function with array param", "function f(arr, k) {\n  arr[k] = 1 / k\n}\nBEGIN { f(a, 1); f(a, 0) }", "", "division by zero", rtpPos(2, 3), "[f@4:18]"},
++	}
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			e := rtpError(t, test.src, test.input, nil)
++			rtpCheck(t, e, test.message, test.pos, test.frames)
++		})
++	}
++}
++
++func TestRuntimeErrorPosIO(t *testing.T) {
++	tests := []struct {
++		name    string
++		src     string
++		config  *interp.Config
++		message string
++		pos     lexer.Position
++	}{
++		{"file write", "BEGIN {\n  print \"x\"\n  print \"y\" > \"out.txt\"\n}", &interp.Config{NoFileWrites: true}, "can't write to file due to NoFileWrites", rtpPos(3, 3)},
++		{"file read", "BEGIN {\n  while ((getline line < \"in.txt\") > 0) n++\n}", &interp.Config{NoFileReads: true}, "can't read from file due to NoFileReads", rtpPos(2, 3)},
++		{"pipe", "BEGIN { x = 1; print \"x\" | \"cat\" }", &interp.Config{NoExec: true}, "can't write to pipe due to NoExec", rtpPos(1, 16)},
++		{"system", "BEGIN {\n  if (1) {\n    status = system(\"true\")\n  }\n}", &interp.Config{NoExec: true}, "can't call system() due to NoExec", rtpPos(3, 5)},
++	}
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			e := rtpError(t, test.src, "", test.config)
++			rtpCheck(t, e, test.message, test.pos, "[]")
++		})
++	}
++}
++
++func TestRuntimeErrorPosCallDepth(t *testing.T) {
++	src := "function f(n) {\n  return f(n + 1)\n}\nBEGIN {\n  x = 1\n  f(1)\n}"
++	e := rtpError(t, src, "", nil)
++	if !strings.HasPrefix(e.Error(), `calling "f" exceeded maximum call depth of `) {
++		t.Fatalf("unexpected error: %v", e)
++	}
++	var depth int
++	_, err := fmt.Sscanf(strings.TrimPrefix(e.Error(), `calling "f" exceeded maximum call depth of `), "%d", &depth)
++	if err != nil || depth <= 0 {
++		t.Fatalf("can't get depth from %q", e.Error())
++	}
++	if e.Position != rtpPos(2, 3) {
++		t.Errorf("Position = %d:%d, want 2:3", e.Position.Line, e.Position.Column)
++	}
++	if len(e.Frames) != depth {
++		t.Fatalf("got %d frames, want %d", len(e.Frames), depth)
++	}
++	for i, frame := range e.Frames[:depth-1] {
++		if frame.Function != "f" || frame.Position != rtpPos(2, 10) {
++			t.Fatalf("frame %d = %s@%d:%d, want f@2:10", i, frame.Function, frame.Position.Line, frame.Position.Column)
++		}
++	}
++	last := e.Frames[depth-1]
++	if last.Function != "f" || last.Position != rtpPos(6, 3) {
++		t.Errorf("last frame = %s@%d:%d, want f@6:3", last.Function, last.Position.Line, last.Position.Column)
++	}
++}
++
++type rtpNativeError struct {
++	code int
++}
++
++func (e *rtpNativeError) Error() string {
++	return fmt.Sprintf("native failure %d", e.code)
++}
++
++var rtpSentinel = errors.New("sentinel failure")
++
++func TestRuntimeErrorPosNativeFunction(t *testing.T) {
++	funcs := map[string]any{
++		"fail": func(s string) (string, error) {
++			if s == "bad" {
++				return "", rtpSentinel
++			}
++			return s, nil
++		},
++		"failcode": func(n int) (int, error) {
++			if n > 1 {
++				return 0, fmt.Errorf("wrapped: %w", &rtpNativeError{code: n})
++			}
++			return n, nil
++		},
++	}
++
++	t.Run("sentinel", func(t *testing.T) {
++		config := &interp.Config{Funcs: funcs}
++		e := rtpError(t, "BEGIN {\n  x = fail(\"ok\")\n  y = fail(\"bad\")\n}", "", config)
++		rtpCheck(t, e, "sentinel failure", rtpPos(3, 3), "[]")
++		if !errors.Is(e, rtpSentinel) {
++			t.Errorf("errors.Is didn't find the native function's error")
++		}
++	})
++
++	t.Run("custom type in function", func(t *testing.T) {
++		config := &interp.Config{Funcs: funcs}
++		src := "function g(n) {\n  return failcode(n) + 1\n}\n{ total += g($1) }"
++		e := rtpError(t, src, "1\n2\n", config)
++		rtpCheck(t, e, "wrapped: native failure 2", rtpPos(2, 3), "[g@4:12]")
++		var nativeErr *rtpNativeError
++		if !errors.As(e, &nativeErr) {
++			t.Fatalf("errors.As didn't find the native function's error")
++		}
++		if nativeErr.code != 2 {
++			t.Errorf("native error code = %d, want 2", nativeErr.code)
++		}
++	})
++
++	t.Run("returned error", func(t *testing.T) {
++		config := &interp.Config{Funcs: funcs}
++		err := rtpExec(t, `BEGIN { print fail("bad") }`, "", config)
++		if !errors.Is(err, rtpSentinel) {
++			t.Fatalf("errors.Is(%v, sentinel) = false", err)
++		}
++		var interpErr *interp.Error
++		if !errors.As(err, &interpErr) {
++			t.Fatalf("expected *interp.Error, got %T", err)
++		}
++		if interpErr.Position != rtpPos(1, 9) {
++			t.Errorf("Position = %d:%d, want 1:9", interpErr.Position.Line, interpErr.Position.Column)
++		}
++	})
++}
++
++func TestRuntimeErrorPosOutsideStatements(t *testing.T) {
++	noPosition := func(t *testing.T, err error) {
++		t.Helper()
++		if err == nil {
++			t.Fatalf("expected an error, got none")
++		}
++		var interpErr *interp.Error
++		if errors.As(err, &interpErr) {
++			if interpErr.Position != (lexer.Position{}) {
++				t.Errorf("Position = %d:%d, want zero", interpErr.Position.Line, interpErr.Position.Column)
++			}
++			if len(interpErr.Frames) != 0 {
++				t.Errorf("Frames = %s, want none", rtpFrames(interpErr.Frames))
++			}
++		}
++	}
++
++	t.Run("missing input file", func(t *testing.T) {
++		missing := filepath.Join(t.TempDir(), "missing.txt")
++		config := &interp.Config{Args: []string{missing}}
++		err := rtpExec(t, "{ print }\nfunction f() { return 1 }", "", config)
++		noPosition(t, err)
++		if !errors.Is(err, fs.ErrNotExist) {
++			t.Errorf("errors.Is(%v, fs.ErrNotExist) = false", err)
++		}
++	})
++
++	t.Run("command-line assignment", func(t *testing.T) {
++		config := &interp.Config{Args: []string{"FS=[a"}}
++		err := rtpExec(t, "{ print $1 }", "a b\n", config)
++		noPosition(t, err)
++		if !strings.HasPrefix(err.Error(), "invalid regex \"[a\"") {
++			t.Errorf("unexpected error: %v", err)
++		}
++	})
++
++	t.Run("config vars", func(t *testing.T) {
++		config := &interp.Config{Vars: []string{"FS", "[b"}}
++		err := rtpExec(t, "BEGIN { x = 1 }", "", config)
++		noPosition(t, err)
++	})
++}
++
++func TestRuntimeErrorPosControlFlow(t *testing.T) {
++	src := `function f(x) { if (x == 3) exit 7; return x * 2 }
++function g(x) { for (k in arr) { if (k == x) return "found" } return "none" }
++NR == 1 { next }
++{ arr[$1]; s = s f($1) " " g($1) " " }
++END { print s }`
++	prog, err := parser.ParseProgram([]byte(src), nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	out := &bytes.Buffer{}
++	status, err := interp.ExecProgram(prog, &interp.Config{
++		Stdin:  strings.NewReader("1\n2\n3\n4\n"),
++		Output: out,
++	})
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if status != 7 {
++		t.Errorf("status = %d, want 7", status)
++	}
++	if out.String() != "4 found \n" {
++		t.Errorf("output = %q", out.String())
++	}
++}
++
++func TestRuntimeErrorPosRepeatedExecute(t *testing.T) {
++	src := "function f(x) {\n  return 10 / x\n}\n{ print f($1) }"
++	prog, err := parser.ParseProgram([]byte(src), nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	p, err := interp.New(prog)
++	if err != nil {
++		t.Fatal(err)
++	}
++	for i := 0; i < 3; i++ {
++		out := &bytes.Buffer{}
++		_, err := p.Execute(&interp.Config{Stdin: strings.NewReader("5\n0\n"), Output: out})
++		var interpErr *interp.Error
++		if !errors.As(err, &interpErr) {
++			t.Fatalf("run %d: expected *interp.Error, got %T: %v", i, err, err)
++		}
++		rtpCheck(t, interpErr, "division by zero", rtpPos(2, 3), "[f@4:9]")
++		if out.String() != "2\n" {
++			t.Errorf("run %d: output = %q", i, out.String())
++		}
++	}
++}
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 0000000..297f719
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,70 @@
++#!/usr/bin/env bash
++# Usage: ./test.sh [--output_path <junit.xml>] <base|new>
++#
++#   base  the repository's existing Go tests (every package), without the
++#         runtime error position tests.
++#   new   the runtime error position tests.
++set -uo pipefail
++
++# The report path is relative to the directory the script is called from.
++OUTPUT_PATH=""
++if [ "${1:-}" = "--output_path" ]; then
++  OUTPUT_PATH="$2"
++  case "$OUTPUT_PATH" in
++    /*) ;;
++    *) OUTPUT_PATH="$PWD/$OUTPUT_PATH" ;;
++  esac
++  shift 2
++fi
++MODE="${1:-new}"
++
++SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++NEW_TEST_FILES="goawk_runtime_pos_3f9a1c_test.go interp/runtime_pos_3f9a1c_test.go"
++
++# Run from a writable copy, so the tests (which build the goawk binary and
++# write test output files) work whatever the permissions on the source
++# directory are, and so base mode can leave the new test files out.
++WORK_DIR="$(mktemp -d)"
++cp -R "$SRC_DIR/." "$WORK_DIR"
++cd "$WORK_DIR"
++
++export GOFLAGS=-buildvcs=false
++export GOTOOLCHAIN=local
++export GOPROXY=off
++# Use the build cache warmed in the image when it is writable, otherwise a
++# private one.
++if [ ! -w "$(go env GOCACHE 2>/dev/null)" ]; then
++  export GOCACHE="$(mktemp -d)"
++fi
++
++JSON_LOG="$(mktemp)"
++
++case "$MODE" in
++  base)
++    rm -f $NEW_TEST_FILES
++    go test -count=1 -json ./... > "$JSON_LOG" 2>&1
++    STATUS=$?
++    ;;
++  new)
++    tests="$(grep -ho '^func Test[A-Za-z0-9_]*' $NEW_TEST_FILES | cut -c6- | sort -u | paste -sd'|')"
++    go test -count=1 -json -run "^(${tests})\$" . ./interp > "$JSON_LOG" 2>&1
++    STATUS=$?
++    ;;
++  *)
++    echo "unknown mode: $MODE (expected base or new)" >&2
++    exit 2
++    ;;
++esac
++
++# Non-JSON output (build errors and the like).
++grep -v '^{' "$JSON_LOG"
++go-junit-report -parser gojson -in "$JSON_LOG" -out "$WORK_DIR/report.xml" >/dev/null 2>&1
++grep -E '"Action":"(pass|fail|skip)","Package":"[^"]*","Test"' "$JSON_LOG" \
++  | sed -E 's/.*"Action":"([a-z]+)","Package":"([^"]*)","Test":"([^"]*)".*/\1 \2 \3/'
++
++if [ -n "$OUTPUT_PATH" ]; then
++  mkdir -p "$(dirname "$OUTPUT_PATH")"
++  cp "$WORK_DIR/report.xml" "$OUTPUT_PATH"
++fi
++
++exit $STATUS

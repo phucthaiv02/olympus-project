@@ -1,0 +1,650 @@
+diff --git a/pkl-core/src/main/java/org/pkl/core/ast/member/TypeAliasNode.java b/pkl-core/src/main/java/org/pkl/core/ast/member/TypeAliasNode.java
+index 1e4a5382..60adc5f6 100644
+--- a/pkl-core/src/main/java/org/pkl/core/ast/member/TypeAliasNode.java
++++ b/pkl-core/src/main/java/org/pkl/core/ast/member/TypeAliasNode.java
+@@ -27,6 +27,7 @@ import org.pkl.core.ast.expression.primary.ExecuteCustomThisWithRootNode;
+ import org.pkl.core.ast.expression.primary.GetTypeAliasModuleNode;
+ import org.pkl.core.ast.type.UnresolvedTypeNode;
+ import org.pkl.core.runtime.TypeParameter;
++import org.pkl.core.runtime.VmLanguage;
+ import org.pkl.core.runtime.VmTypeAlias;
+ import org.pkl.core.runtime.VmTyped;
+ import org.pkl.core.runtime.VmUtils;
+@@ -89,8 +90,14 @@ public final class TypeAliasNode extends ExpressionNode {
+ 
+     VmUtils.evaluateAnnotations(frame, this, annotationNodes, annotations);
+     initTypeAliasModule(typeAnnotationNode, module);
+-    var bodyTypeNode = typeAnnotationNode.execute(frame);
+-    cachedTypeAlias.initTypeCheckNode(bodyTypeNode);
++    cachedTypeAlias.beginResolution(
++        VmLanguage.get(this).localContext.get().getTypeArgumentDepth());
++    try {
++      var bodyTypeNode = typeAnnotationNode.execute(frame);
++      cachedTypeAlias.initTypeCheckNode(bodyTypeNode);
++    } finally {
++      cachedTypeAlias.endResolution();
++    }
+ 
+     return cachedTypeAlias;
+   }
+diff --git a/pkl-core/src/main/java/org/pkl/core/ast/type/TypeNode.java b/pkl-core/src/main/java/org/pkl/core/ast/type/TypeNode.java
+index addf2b03..f637738a 100644
+--- a/pkl-core/src/main/java/org/pkl/core/ast/type/TypeNode.java
++++ b/pkl-core/src/main/java/org/pkl/core/ast/type/TypeNode.java
+@@ -2506,13 +2506,25 @@ public abstract class TypeNode extends PklNode {
+   public static final class TypeAliasTypeNode extends TypeNode {
+     private final VmTypeAlias typeAlias;
+     private final TypeNode[] typeArgumentNodes;
+-    @Child private TypeNode aliasedTypeNode;
++
++    /**
++     * {@code null} for a recursive reference to a type alias whose body was still being resolved
++     * when this node was created. Such a reference is expanded when it is first used, so that a
++     * recursive type is only expanded as deep as the values it checks.
++     */
++    @Child private @Nullable TypeNode aliasedTypeNode;
++
++    /** Guards {@link #acceptTypeNode} against walking a recursive type alias forever. */
++    private boolean isVisiting;
+ 
+     public TypeAliasTypeNode(
+         SourceSection sourceSection, VmTypeAlias typeAlias, TypeNode[] typeArgumentNodes) {
+       super(sourceSection);
+ 
+-      if (!typeAlias.isInitialized()) {
++      var isRecursiveReference = !typeAlias.isInitialized();
++      if (isRecursiveReference
++          && !typeAlias.isGuardedRecursiveReference(
++              VmLanguage.get(this).localContext.get().getTypeArgumentDepth())) {
+         CompilerDirectives.transferToInterpreter();
+         throw exceptionBuilder().evalError("cyclicTypeAlias").build();
+       }
+@@ -2530,12 +2542,39 @@ public abstract class TypeNode extends PklNode {
+ 
+       this.typeAlias = typeAlias;
+       this.typeArgumentNodes = typeArgumentNodes;
+-      aliasedTypeNode = typeAlias.instantiate(typeArgumentNodes);
++      aliasedTypeNode = isRecursiveReference ? null : typeAlias.instantiate(typeArgumentNodes);
++    }
++
++    private TypeAliasTypeNode(TypeAliasTypeNode unexpandedNode, TypeNode[] typeArgumentNodes) {
++      super(unexpandedNode.sourceSection);
++      this.typeAlias = unexpandedNode.typeAlias;
++      this.typeArgumentNodes = typeArgumentNodes;
++    }
++
++    /** Returns an unexpanded copy of this node with the given type arguments. */
++    public TypeAliasTypeNode withTypeArguments(TypeNode[] typeArgumentNodes) {
++      assert aliasedTypeNode == null;
++      return new TypeAliasTypeNode(this, typeArgumentNodes);
++    }
++
++    /** Tells if this is a recursive reference that has not been expanded yet. */
++    public boolean isUnexpanded() {
++      return aliasedTypeNode == null;
++    }
++
++    public TypeNode[] getTypeArgumentNodes() {
++      return typeArgumentNodes;
+     }
+ 
+     @Override
+     protected VmType doGetType() {
+-      return new VmType.AliasType(typeAlias, toTypes(typeArgumentNodes), aliasedTypeNode.getType());
++      var typeArguments = toTypes(typeArgumentNodes);
++      var expandedNode = aliasedTypeNode;
++      if (expandedNode == null) {
++        return new VmType.AliasType(
++            typeAlias, typeArguments, () -> getAliasedTypeNode().getType());
++      }
++      return new VmType.AliasType(typeAlias, typeArguments, expandedNode.getType());
+     }
+ 
+     public VmTypeAlias getTypeAlias() {
+@@ -2544,12 +2583,12 @@ public abstract class TypeNode extends PklNode {
+ 
+     @Override
+     public FrameSlotKind getFrameSlotKind() {
+-      return aliasedTypeNode.getFrameSlotKind();
++      return getAliasedTypeNode().getFrameSlotKind();
+     }
+ 
+     @Override
+     public TypeNode initWriteSlotNode(int slot) {
+-      aliasedTypeNode.initWriteSlotNode(slot);
++      getAliasedTypeNode().initWriteSlotNode(slot);
+       return this;
+     }
+ 
+@@ -2565,7 +2604,7 @@ public abstract class TypeNode extends PklNode {
+ 
+     protected Object executeLazily(VirtualFrame frame, Object value) {
+       try {
+-        return aliasedTypeNode.executeLazily(frame, value);
++        return getAliasedTypeNode().executeLazily(frame, value);
+       } catch (VmTypeMismatchException e) {
+         throw withInsertedStackFrame(e);
+       }
+@@ -2575,7 +2614,7 @@ public abstract class TypeNode extends PklNode {
+     @Override
+     public Object executeEagerly(VirtualFrame frame, Object value) {
+       try {
+-        return aliasedTypeNode.executeEagerly(frame, value);
++        return getAliasedTypeNode().executeEagerly(frame, value);
+       } catch (VmTypeMismatchException e) {
+         throw withInsertedStackFrame(e);
+       }
+@@ -2584,7 +2623,7 @@ public abstract class TypeNode extends PklNode {
+     @Override
+     public Object executeAndSet(VirtualFrame frame, Object value) {
+       try {
+-        return aliasedTypeNode.executeAndSet(frame, value);
++        return getAliasedTypeNode().executeAndSet(frame, value);
+       } catch (VmTypeMismatchException e) {
+         throw withInsertedStackFrame(e);
+       }
+@@ -2634,17 +2673,40 @@ public abstract class TypeNode extends PklNode {
+         return newMixin(language, qualifiedName);
+       }
+ 
+-      return aliasedTypeNode.createDefaultValue(
+-          frame, language, headerSection, qualifiedName, isPreCall, typeArgumentOverrides);
++      return getAliasedTypeNode()
++          .createDefaultValue(
++              frame, language, headerSection, qualifiedName, isPreCall, typeArgumentOverrides);
+     }
+ 
+     @Override
+     protected boolean acceptTypeNode(boolean visitTypeArguments, TypeNodeConsumer consumer) {
+-      return consumer.accept(this) && aliasedTypeNode.acceptTypeNode(visitTypeArguments, consumer);
++      if (!consumer.accept(this)) return false;
++      var expandedNode = aliasedTypeNode;
++      if (expandedNode != null) {
++        return expandedNode.acceptTypeNode(visitTypeArguments, consumer);
++      }
++      for (var typeArgumentNode : typeArgumentNodes) {
++        if (!typeArgumentNode.acceptTypeNode(visitTypeArguments, consumer)) return false;
++      }
++      // Visit the body of a recursive reference without expanding it.
++      // Its type variables are not substituted, which doesn't matter to any consumer.
++      if (isVisiting || !typeAlias.isInitialized()) return true;
++      isVisiting = true;
++      try {
++        return typeAlias.getTypeNode().acceptTypeNode(visitTypeArguments, consumer);
++      } finally {
++        isVisiting = false;
++      }
+     }
+ 
+     public TypeNode getAliasedTypeNode() {
+-      return aliasedTypeNode;
++      var expandedNode = aliasedTypeNode;
++      if (expandedNode == null) {
++        CompilerDirectives.transferToInterpreterAndInvalidate();
++        expandedNode = insert(typeAlias.instantiate(typeArgumentNodes));
++        aliasedTypeNode = expandedNode;
++      }
++      return expandedNode;
+     }
+   }
+ 
+diff --git a/pkl-core/src/main/java/org/pkl/core/ast/type/UnresolvedTypeNode.java b/pkl-core/src/main/java/org/pkl/core/ast/type/UnresolvedTypeNode.java
+index 24a56795..a47fa076 100644
+--- a/pkl-core/src/main/java/org/pkl/core/ast/type/UnresolvedTypeNode.java
++++ b/pkl-core/src/main/java/org/pkl/core/ast/type/UnresolvedTypeNode.java
+@@ -247,91 +247,101 @@ public abstract class UnresolvedTypeNode extends PklNode {
+       if (baseType instanceof VmClass clazz) {
+         checkNumberOfTypeArguments(clazz);
+ 
+-        if (clazz.isCollectionClass()) {
+-          return new CollectionTypeNode(sourceSection, typeArgumentNodes[0].execute(frame));
+-        }
+-
+-        if (clazz.isListClass()) {
+-          return new ListTypeNode(sourceSection, typeArgumentNodes[0].execute(frame));
+-        }
+-
+-        if (clazz.isSetClass()) {
+-          return SetTypeNodeGen.create(sourceSection, typeArgumentNodes[0].execute(frame));
++        var localContext = VmLanguage.get(this).localContext.get();
++        localContext.enterTypeArguments();
++        try {
++          return resolveClassType(frame, clazz);
++        } finally {
++          localContext.exitTypeArguments();
+         }
++      }
+ 
+-        if (clazz.isMapClass()) {
+-          return new MapTypeNode(
+-              sourceSection,
+-              typeArgumentNodes[0].execute(frame),
+-              typeArgumentNodes[1].execute(frame));
++      if (baseType instanceof VmTypeAlias typeAlias) {
++        var argLength = typeArgumentNodes.length;
++        var resolvedTypeArgumentNodes = new TypeNode[argLength];
++        for (var i = 0; i < argLength; i++) {
++          resolvedTypeArgumentNodes[i] = typeArgumentNodes[i].execute(frame);
+         }
++        return new TypeAliasTypeNode(sourceSection, typeAlias, resolvedTypeArgumentNodes);
++      }
+ 
+-        if (clazz.isListingClass()) {
+-          return new ListingTypeNode(sourceSection, language, typeArgumentNodes[0].execute(frame));
+-        }
++      var module = (VmTyped) baseType;
++      throw exceptionBuilder()
++          .evalError("notAParameterizableClass", module.getModuleInfo().getModuleName())
++          .withSourceSection(typeArgumentNodes[0].sourceSection)
++          .build();
++    }
+ 
+-        if (clazz.isMappingClass()) {
+-          return new MappingTypeNode(
+-              sourceSection,
+-              language,
+-              typeArgumentNodes[0].execute(frame),
+-              typeArgumentNodes[1].execute(frame));
+-        }
++    private TypeNode resolveClassType(VirtualFrame frame, VmClass clazz) {
++      if (clazz.isCollectionClass()) {
++        return new CollectionTypeNode(sourceSection, typeArgumentNodes[0].execute(frame));
++      }
+ 
+-        if (clazz.isPairClass()) {
+-          return new PairTypeNode(
+-              sourceSection,
+-              typeArgumentNodes[0].execute(frame),
+-              typeArgumentNodes[1].execute(frame));
+-        }
++      if (clazz.isListClass()) {
++        return new ListTypeNode(sourceSection, typeArgumentNodes[0].execute(frame));
++      }
+ 
+-        if (clazz.isFunctionClass()) {
+-          return FunctionClassTypeNodeGen.create(
+-              sourceSection, typeArgumentNodes[0].execute(frame));
+-        }
++      if (clazz.isSetClass()) {
++        return SetTypeNodeGen.create(sourceSection, typeArgumentNodes[0].execute(frame));
++      }
+ 
+-        if (clazz.isFunctionNClass()) {
+-          var argLength = typeArgumentNodes.length;
+-          var resolvedTypeArgumentNodes = new TypeNode[argLength];
+-          for (var i = 0; i < argLength; i++) {
+-            resolvedTypeArgumentNodes[i] = typeArgumentNodes[i].execute(frame);
+-          }
+-          return FunctionNClassTypeNodeGen.create(sourceSection, resolvedTypeArgumentNodes);
+-        }
++      if (clazz.isMapClass()) {
++        return new MapTypeNode(
++            sourceSection,
++            typeArgumentNodes[0].execute(frame),
++            typeArgumentNodes[1].execute(frame));
++      }
+ 
+-        if (clazz.isClassClass()) {
+-          return ClassClassTypeNodeGen.create(sourceSection, typeArgumentNodes[0].execute(frame));
+-        }
++      if (clazz.isListingClass()) {
++        return new ListingTypeNode(sourceSection, language, typeArgumentNodes[0].execute(frame));
++      }
+ 
+-        if (clazz.isVarArgsClass()) {
+-          return new VarArgsTypeNode(sourceSection, typeArgumentNodes[0].execute(frame));
+-        }
++      if (clazz.isMappingClass()) {
++        return new MappingTypeNode(
++            sourceSection,
++            language,
++            typeArgumentNodes[0].execute(frame),
++            typeArgumentNodes[1].execute(frame));
++      }
+ 
+-        if (clazz.isReferenceClass()) {
+-          return ReferenceTypeNodeGen.create(
+-              sourceSection,
+-              typeArgumentNodes[0].execute(frame),
+-              typeArgumentNodes[1].execute(frame));
+-        }
++      if (clazz.isPairClass()) {
++        return new PairTypeNode(
++            sourceSection,
++            typeArgumentNodes[0].execute(frame),
++            typeArgumentNodes[1].execute(frame));
++      }
+ 
+-        throw exceptionBuilder()
+-            .evalError("notAParameterizableClass", clazz.getDisplayName())
+-            .withSourceSection(typeArgumentNodes[0].sourceSection)
+-            .build();
++      if (clazz.isFunctionClass()) {
++        return FunctionClassTypeNodeGen.create(
++            sourceSection, typeArgumentNodes[0].execute(frame));
+       }
+ 
+-      if (baseType instanceof VmTypeAlias typeAlias) {
++      if (clazz.isFunctionNClass()) {
+         var argLength = typeArgumentNodes.length;
+         var resolvedTypeArgumentNodes = new TypeNode[argLength];
+         for (var i = 0; i < argLength; i++) {
+           resolvedTypeArgumentNodes[i] = typeArgumentNodes[i].execute(frame);
+         }
+-        return new TypeAliasTypeNode(sourceSection, typeAlias, resolvedTypeArgumentNodes);
++        return FunctionNClassTypeNodeGen.create(sourceSection, resolvedTypeArgumentNodes);
++      }
++
++      if (clazz.isClassClass()) {
++        return ClassClassTypeNodeGen.create(sourceSection, typeArgumentNodes[0].execute(frame));
++      }
++
++      if (clazz.isVarArgsClass()) {
++        return new VarArgsTypeNode(sourceSection, typeArgumentNodes[0].execute(frame));
++      }
++
++      if (clazz.isReferenceClass()) {
++        return ReferenceTypeNodeGen.create(
++            sourceSection,
++            typeArgumentNodes[0].execute(frame),
++            typeArgumentNodes[1].execute(frame));
+       }
+ 
+-      var module = (VmTyped) baseType;
+       throw exceptionBuilder()
+-          .evalError("notAParameterizableClass", module.getModuleInfo().getModuleName())
++          .evalError("notAParameterizableClass", clazz.getDisplayName())
+           .withSourceSection(typeArgumentNodes[0].sourceSection)
+           .build();
+     }
+@@ -409,6 +419,8 @@ public abstract class UnresolvedTypeNode extends PklNode {
+       return typeNode instanceof StringLiteralTypeNode
+           || typeNode instanceof UnionOfStringLiteralsTypeNode
+           || typeNode instanceof TypeAliasTypeNode typeAliasTypeNode
++              // a recursive reference is never a union of string literals
++              && !typeAliasTypeNode.isUnexpanded()
+               && isStringOrUnionOfStringLiterals(typeAliasTypeNode.getAliasedTypeNode());
+     }
+ 
+diff --git a/pkl-core/src/main/java/org/pkl/core/runtime/VmLocalContext.java b/pkl-core/src/main/java/org/pkl/core/runtime/VmLocalContext.java
+index 36c21327..57f6d83c 100644
+--- a/pkl-core/src/main/java/org/pkl/core/runtime/VmLocalContext.java
++++ b/pkl-core/src/main/java/org/pkl/core/runtime/VmLocalContext.java
+@@ -39,6 +39,13 @@ public class VmLocalContext {
+ 
+   private boolean instrumentationEverUsed = false;
+ 
++  /**
++   * The number of type arguments of class types (e.g. {@code Listing<...>}) currently being
++   * resolved. Used to tell whether a reference to a type alias that is still being resolved is
++   * guarded by a type argument.
++   */
++  private int typeArgumentDepth = 0;
++
+   public VmLocalContext() {}
+ 
+   public void shouldEagerTypecheck(boolean shouldEagerTypecheck) {
+@@ -94,4 +101,16 @@ public class VmLocalContext {
+   public boolean isInstrumentationEverUsed() {
+     return instrumentationEverUsed;
+   }
++
++  public void enterTypeArguments() {
++    typeArgumentDepth++;
++  }
++
++  public void exitTypeArguments() {
++    typeArgumentDepth--;
++  }
++
++  public int getTypeArgumentDepth() {
++    return typeArgumentDepth;
++  }
+ }
+diff --git a/pkl-core/src/main/java/org/pkl/core/runtime/VmType.java b/pkl-core/src/main/java/org/pkl/core/runtime/VmType.java
+index fdaf94d1..144df28e 100644
+--- a/pkl-core/src/main/java/org/pkl/core/runtime/VmType.java
++++ b/pkl-core/src/main/java/org/pkl/core/runtime/VmType.java
+@@ -19,6 +19,7 @@ import com.oracle.truffle.api.frame.VirtualFrame;
+ import java.util.Arrays;
+ import java.util.List;
+ import java.util.function.Function;
++import java.util.function.Supplier;
+ import org.jspecify.annotations.Nullable;
+ import org.pkl.core.PType;
+ import org.pkl.core.PType.Alias;
+@@ -53,8 +54,9 @@ public abstract sealed class VmType {
+   public final boolean equals(@Nullable Object value) {
+     if (this == value) return true;
+     if (!(value instanceof VmType other)) return false;
++    if (this instanceof AliasType at && at.isSameInstantiation(other)) return true;
+     while (other instanceof AliasType at) {
+-      other = at.aliasedType;
++      other = at.getAliasedType();
+     }
+     return doIsEquivalentTo(other);
+   }
+@@ -70,7 +72,7 @@ public abstract sealed class VmType {
+         || other == NothingType.INSTANCE
+         || other instanceof TypeVariableType
+         || (other instanceof UnionType ut && ut.allElementsMatch(this::isSupertypeOf))
+-        || (other instanceof AliasType at && isSupertypeOf(at.aliasedType))
++        || (other instanceof AliasType at && isSupertypeOf(at.getAliasedType()))
+         || (other instanceof ConstrainedType ct && isSupertypeOf(ct.baseType));
+   }
+ 
+@@ -598,16 +600,23 @@ public abstract sealed class VmType {
+ 
+   public static final class AliasType extends VmType {
+     private final VmTypeAlias typeAlias;
+-    private final @Nullable VmClass clazz;
++    private @Nullable VmClass clazz;
+     private final VmType[] typeArguments;
+-    private final VmType aliasedType;
++    private @Nullable VmType aliasedType;
++
++    /** Computes {@link #aliasedType} of a recursive reference when it is first needed. */
++    private @Nullable Supplier<VmType> aliasedTypeSupplier;
++
++    private final boolean isRecursiveReference;
+ 
+     /** For intrinsified typealiases with an undetermined class (e.g. NonNull) */
+     public AliasType(VmTypeAlias typeAlias) {
+       this.typeAlias = typeAlias;
+-      this.aliasedType = typeAlias.getTypeNode().getType();
++      var aliasedType = typeAlias.getTypeNode().getType();
++      this.aliasedType = aliasedType;
+       this.typeArguments = new VmType[0];
+       this.clazz = aliasedType.getVmClass();
++      this.isRecursiveReference = false;
+     }
+ 
+     /** For intrinsified typealiases with an inherent class (e.g. Int aliases) */
+@@ -616,6 +625,7 @@ public abstract sealed class VmType {
+       this.aliasedType = typeAlias.getTypeNode().getType();
+       this.typeArguments = new VmType[0];
+       this.clazz = clazz;
++      this.isRecursiveReference = false;
+     }
+ 
+     /** For arbitrary typealiases */
+@@ -624,6 +634,16 @@ public abstract sealed class VmType {
+       this.typeArguments = typeArguments;
+       this.clazz = aliasedType.getVmClass();
+       this.aliasedType = aliasedType;
++      this.isRecursiveReference = false;
++    }
++
++    /** For recursive references to a typealias, whose aliased type is computed on demand */
++    public AliasType(
++        VmTypeAlias typeAlias, VmType[] typeArguments, Supplier<VmType> aliasedTypeSupplier) {
++      this.typeAlias = typeAlias;
++      this.typeArguments = typeArguments;
++      this.aliasedTypeSupplier = aliasedTypeSupplier;
++      this.isRecursiveReference = true;
+     }
+ 
+     /** For reification */
+@@ -636,6 +656,7 @@ public abstract sealed class VmType {
+       this.typeArguments = typeArguments;
+       this.clazz = clazz;
+       this.aliasedType = aliasedType;
++      this.isRecursiveReference = false;
+     }
+ 
+     public VmTypeAlias getVmTypeAlias() {
+@@ -643,17 +664,37 @@ public abstract sealed class VmType {
+     }
+ 
+     public VmType getAliasedType() {
+-      return aliasedType;
++      var result = aliasedType;
++      if (result == null) {
++        assert aliasedTypeSupplier != null;
++        result = aliasedTypeSupplier.get();
++        aliasedType = result;
++        clazz = result.getVmClass();
++        aliasedTypeSupplier = null;
++      }
++      return result;
++    }
++
++    /**
++     * Tells if this type and {@code other} instantiate the same typealias with the same type
++     * arguments. Checked before comparing aliased types, which never terminates for recursive
++     * typealiases.
++     */
++    private boolean isSameInstantiation(VmType other) {
++      return other instanceof AliasType at
++          && at.typeAlias == typeAlias
++          && Arrays.equals(at.typeArguments, typeArguments);
+     }
+ 
+     @Override
+     public @Nullable VmClass getVmClass() {
++      getAliasedType();
+       return clazz;
+     }
+ 
+     @Override
+     protected boolean doIsEquivalentTo(VmType other) {
+-      return aliasedType.equals(other);
++      return getAliasedType().equals(other);
+     }
+ 
+     @Override
+@@ -678,12 +719,12 @@ public abstract sealed class VmType {
+             && typeAlias == BaseModule.getUIntTypeAlias()) return true;
+       }
+ 
+-      return aliasedType.isSupertypeOf(other);
++      return getAliasedType().isSupertypeOf(other);
+     }
+ 
+     @Override
+     public PType export() {
+-      return new Alias(typeAlias.export(), exportTypes(typeArguments), aliasedType.export());
++      return new Alias(typeAlias.export(), exportTypes(typeArguments), getAliasedType().export());
+     }
+ 
+     @Override
+@@ -700,11 +741,15 @@ public abstract sealed class VmType {
+ 
+     @Override
+     public int hashCode() {
+-      return aliasedType.hashCode();
++      // the aliased type of a recursive reference contains the reference itself
++      return isRecursiveReference ? typeAlias.hashCode() : getAliasedType().hashCode();
+     }
+ 
+     @Override
+     public VmType reify(VirtualFrame frame) {
++      // reifying the aliased type of a recursive reference would not terminate
++      if (isRecursiveReference) return this;
++      var aliasedType = getAliasedType();
+       var aliased = aliasedType.reify(frame);
+       return aliased == aliasedType
+           ? this
+diff --git a/pkl-core/src/main/java/org/pkl/core/runtime/VmTypeAlias.java b/pkl-core/src/main/java/org/pkl/core/runtime/VmTypeAlias.java
+index ddcf3b63..d7d51c92 100644
+--- a/pkl-core/src/main/java/org/pkl/core/runtime/VmTypeAlias.java
++++ b/pkl-core/src/main/java/org/pkl/core/runtime/VmTypeAlias.java
+@@ -33,6 +33,7 @@ import org.pkl.core.ast.VmModifier;
+ import org.pkl.core.ast.expression.primary.ExecuteCustomThisWithRootNode;
+ import org.pkl.core.ast.type.TypeNode;
+ import org.pkl.core.ast.type.TypeNode.ConstrainedTypeNode;
++import org.pkl.core.ast.type.TypeNode.TypeAliasTypeNode;
+ import org.pkl.core.ast.type.TypeNode.TypeVariableNode;
+ import org.pkl.core.ast.type.TypeNode.UnknownTypeNode;
+ import org.pkl.core.ast.type.UnresolvedTypeNode;
+@@ -51,6 +52,12 @@ public final class VmTypeAlias extends VmValue {
+ 
+   private @Nullable TypeNode typeNode;
+ 
++  /**
++   * While the body of this type alias is being resolved, the type argument depth at which its
++   * resolution started; otherwise {@code -1}.
++   */
++  private int resolutionTypeArgumentDepth = -1;
++
+   @GuardedBy("pTypeAliasLock")
+   private @Nullable TypeAlias __pTypeAlias;
+ 
+@@ -88,6 +95,23 @@ public final class VmTypeAlias extends VmValue {
+     this.typeNode = typeNode;
+   }
+ 
++  public void beginResolution(int typeArgumentDepth) {
++    resolutionTypeArgumentDepth = typeArgumentDepth;
++  }
++
++  public void endResolution() {
++    resolutionTypeArgumentDepth = -1;
++  }
++
++  /**
++   * Tells if a reference to this type alias, made while its body is still being resolved, is
++   * nested in a type argument that was entered after the resolution started. Such a reference
++   * cannot expand forever without consuming a value, and is resolved lazily.
++   */
++  public boolean isGuardedRecursiveReference(int typeArgumentDepth) {
++    return resolutionTypeArgumentDepth != -1 && typeArgumentDepth > resolutionTypeArgumentDepth;
++  }
++
+   public SourceSection getHeaderSection() {
+     return headerSection;
+   }
+@@ -199,12 +223,31 @@ public final class VmTypeAlias extends VmValue {
+           : typeArgumentNodes[typeVarNode.getTypeParameter().index()];
+     }
+ 
+-    var clone = (TypeNode) typeNode.deepCopy();
++    return substituteTypeVariables(typeNode, typeArgumentNodes);
++  }
++
++  private TypeNode substituteTypeVariables(TypeNode node, TypeNode[] typeArgumentNodes) {
++    if (node instanceof TypeVariableNode typeVarNode) {
++      return typeArgumentNodes.length == 0
++          ? new UnknownTypeNode(sourceSection)
++          : deepCopy(typeArgumentNodes[typeVarNode.getTypeParameter().index()]);
++    }
++
++    var clone = deepCopy(node);
+     clone.accept(
+         new NodeVisitor() {
+           @Override
+           public boolean visit(com.oracle.truffle.api.nodes.Node node) {
+-            if (node instanceof TypeVariableNode typeVarNode) {
++            if (node instanceof TypeAliasTypeNode aliasTypeNode && aliasTypeNode.isUnexpanded()) {
++              // a recursive reference is expanded on first use; substitute its type arguments now
++              var aliasTypeArgumentNodes = aliasTypeNode.getTypeArgumentNodes();
++              var substituted = new TypeNode[aliasTypeArgumentNodes.length];
++              for (var i = 0; i < substituted.length; i++) {
++                substituted[i] =
++                    substituteTypeVariables(aliasTypeArgumentNodes[i], typeArgumentNodes);
++              }
++              node.replace(aliasTypeNode.withTypeArguments(substituted));
++            } else if (node instanceof TypeVariableNode typeVarNode) {
+               var index = typeVarNode.getTypeParameter().index();
+               node.replace(
+                   typeArgumentNodes.length == 0
