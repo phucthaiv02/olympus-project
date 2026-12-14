@@ -47,6 +47,8 @@ Mức độ: HIGH (chặn, phải sửa) / MEDIUM (reviewer có thể bắt, nê
 | R9 | platform Verify Solution + Solution Quality | 2026-12-14 | solution v9 + test.patch v11 | PASS | 0 | 0 | 5 | |
 | R9 | platform Test Quality (TQ1) | 2026-12-14 | solution v9 + test.patch v11 | FAIL (2 blocking) | 2 | 0 | 4 | |
 | R10 | sửa test theo TQ1 | 2026-12-14 | solution v9 + test.patch v12 | PASS (local) | 0 | 0 | 0 | |
+| R10 | platform Verify Solution + Test Quality (TQ2) | 2026-12-14 | D2 / desc v6 / test v2.6.4 / sol v2.6.2 | FAIL (2 blocking) | 2 | 0 | 4 | |
+| R11 | sửa test theo TQ2 | 2026-12-14 | D2 / desc v6 / test v2.6.5 / sol v2.6.2 | PASS (probe) | 0 | 0 | 0 | |
 
 ## Entries
 
@@ -509,3 +511,37 @@ Mức độ: HIGH (chặn, phải sửa) / MEDIUM (reviewer có thể bắt, nê
 - Đã dừng: verify local trên test.patch v12, vòng chờ kết quả platform, review test độc lập (`work/review-tq/`, chưa xong).
 - Còn chạy trên platform (không huỷ): Verify Solution job `nx7atz50jjv9ccn71p12z439d98m2cj6` và Test Quality xếp hàng sau, trên test.patch v12 / solution v9.
 - Next: đọc kết quả Test Quality khi tiếp tục.
+
+### [R10] platform Verify Solution + Test Quality (TQ2) — D2 / desc v6 / test v2.6.4 / sol v2.6.2 — 2026-12-14
+- Result: FAIL (Test Quality 2 blocking, 4 non-blocking); Verify Solution PASS
+- Verify Solution job `nx7atz50jjv9ccn71p12z439d98m2cj6`: "Solution satisfies the verify_solution contract. p2p: 56 tests, f2p: 57 tests. Harbor oracle passed."
+- Test Quality job `nx71hsvnfffqkht812mr17dx258m308s`, JSON `checks/tq-2026-12-14-b.json`: "Found 2 blocking fairness issues and 4 non-blocking." Hai blocking của TQ1 không còn.
+- Findings:
+  - [HIGH] blocking[0] không test nào kiểm func value được giải phóng khi python bỏ nó — evidence: "A solution whose python class for a func type has no __del__ (or one that does nothing), so `for i in range(1000): c = funcvals.Counter()` leaves 1000 handles registered (`_funcvals.NumHandles()` grows by 1000 …), passes all the tests."
+  - [HIGH] blocking[1] không test func value có kiểu là named func type của package khác — evidence: "A solution that generates python classes only for the bound package's own func types, so `func Canceler() context.CancelFunc` fails in python with `AttributeError: module 'go' has no attribute 'context_CancelFunc'`, passes all the tests."
+  - [LOW] notBlocking[0] script python chạy qua exec.Command không có deadline (`funcvals_3fa2c9_test.go:259`).
+  - [LOW] notBlocking[1] hai subprocess kiểm thoát sạch không có timeout (`pycallables.py:107`, `:120`).
+  - [LOW] notBlocking[2] vòng kiểm giải phóng callable dùng `time.sleep(0.01)` (`pycallables.py:95-102`).
+  - [LOW] notBlocking[3] `TestPlainCFuncValueArgs3fa2c9` gọi hàm nội bộ `funcSupported` thay vì kiểm hành vi quan sát được (`bind/funcvals_3fa2c9_test.go:26`).
+- Counts: HIGH 2, MEDIUM 0, LOW 4
+- Next: sửa test.
+
+### [R11] sửa test theo TQ2 — D2 / desc v6 / test v2.6.5 / sol v2.6.2 — 2026-12-14
+- Sửa (solution không đổi):
+  - blocking[0]: `keep.py` thêm "func values held after python dropped them: 0" (1000 lần `funcvals.Counter()` rồi bỏ, so `_funcvals.NumHandles()` trước/sau `gc.collect()`). `_funcvals` import trong hàm, không giữ ở global của script: khi script giữ `_funcvals` ở global, cffi in "Exception ignored in … __del__ … 'NoneType' object has no attribute 'DecRef'" lúc thoát cho cả class struct (`Op.__del__`), tức lỗi có sẵn của cffi lúc tắt interpreter, không thuộc task.
+  - blocking[1]: fixture thêm `Canceler() context.CancelFunc`, `Canceled()`, `Cancel(f context.CancelFunc)`; `named.py` thêm 4 dòng (kết quả callable, truyền lại Go, gọi từ python, python callable thay cho nó).
+  - notBlocking[0]: mỗi script chạy qua `exec.CommandContext` với hạn 5 phút, quá hạn thì fail riêng script đó kèm output.
+  - notBlocking[1]: hai `subprocess.run` trong `pycallables.py` thêm `timeout=120`.
+  - notBlocking[3]: bỏ `bind/funcvals_3fa2c9_test.go` và hai chỗ trong `test.sh`; fixture thêm `SliceSummer/ApplySlice`, `ComplexAbs/ApplyComplex`, `Greeter/Greet`, `calls.py` thêm "Go func values of other signatures passed back: 6 5.0 hello go" (chạy trên mọi backend).
+  - Không sửa notBlocking[2]: finalizer của Go chạy trên goroutine riêng, bỏ sleep thì kết quả phụ thuộc lịch GC hơn.
+- Probe (Docker, image `olympus-task-gopy-func-values:c0e75b5e2b11` / `fd0af3f1bc62`): `TestFuncValues3fa2c9` PASS 5 backend (`work/probe-tq2b.txt`). Mutation `__del__` của func type thành `pass` → keep fail trên cả 5 backend với "func values held after python dropped them: 1000" (`work/probe-mut-del.txt`).
+- Push: version `kd721eyaacg76she7wfvvsm4hn8ks9x9`, pull `work/pull-after-push-12-14d` khớp 4 file; chạy Verify Solution + Test Quality trên platform, verify local (`--repeat 3`, `verify-run-v15.txt`) chạy song song.
+- Next: đọc kết quả Test Quality.
+
+### [R11] verify local — D2 / desc v6 / test v2.6.5 / sol v2.6.2 — 2026-12-14 17:09
+- Result: PASS
+- Image `olympus-task-gopy-func-values:c0e75b5e2b11` (`fd0af3f1bc62`); `verify-run-v15.txt`, artifacts `checks/verify-2026-12-14-1709`.
+- Base không solution 57 test (0 fail, 1 skip); new không solution 0 pass; có solution base 0 fail, new 56 pass; 3 lượt, 0 flaky.
+- Findings: không có.
+- Next: chờ Verify Solution + Test Quality trên platform.
+

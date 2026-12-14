@@ -92,6 +92,12 @@ Mức độ: HIGH (chặn, phải sửa) / MEDIUM (reviewer có thể bắt, nê
 | R26 | platform agent runs: phân tích 10 run trên bản test/solution hiện tại (đọc test-log, junit, eval) | 2026-12-14 | d3 + test `735746bb` + solution `af0c176f` | FAIL tiêu chí (0/9 giải; 1 Vega còn chạy) | 1 | 2 | 1 | |
 | R27 | sửa description (conversion) d4 → d5 → d6 + push + TPQ | 2026-12-14 | d4/d5 + test `735746bb` + solution `af0c176f` | FAIL (TPQ d4, d5: too_prescriptive); d6 đã push, chưa chạy TPQ | 1 | 0 | 0 | |
 | R28 | sửa description d7 (giữ d3, chỉ thêm cụm conversion) + push | 2026-12-14 | d7 + test `735746bb` + solution `af0c176f` | PASS (push); chưa chạy TPQ | 0 | 0 | 0 | |
+| R29 | push description v11 (= d6: d7 + câu ví dụ bằng lời thường) | 2026-12-14 | D1 / desc v11 / test v1.11.1 / sol v1.11.1 | PASS (push); chưa chạy TPQ | 0 | 0 | 0 | |
+| R30 | bỏ test Convert + phần chặn conversion của solution; description v13 (d3 + câu loại trừ) + push + TPQ | 2026-12-14 | D1 / desc v13 / test v1.13.1 / sol v1.13.1 | FAIL (TPQ: too_prescriptive, câu ví dụ) | 1 | 1 | 0 | |
+| R31 | description v14 (ví dụ lời thường + đoạn loại trừ cuối), v15 (d3 + đoạn loại trừ cuối) + push + TPQ | 2026-12-14 | D1 / desc v14, v15 / test v1.15.1 / sol v1.15.1 | FAIL (TPQ cả hai: too_prescriptive ×3) | 1 | 0 | 0 | |
+| R32 | verify local (quality-check stage 2, checks 1–3) | 2026-12-14 | test v1.13.1 + sol v1.13.1 (= v1.15.1) | FAIL (solution không biên dịch: import thừa) | 1 | 0 | 0 | |
+| R32 | verify local (checks 1–3) + push solution v1.15.2 | 2026-12-14 | D1 / desc v15 / test v1.15.1 / sol v1.15.2 | PASS | 0 | 0 | 0 | |
+| R33 | description v16 (bản người dùng viết, sửa nhẹ) + push + TPQ | 2026-12-14 | D1 / desc v16 / test v1.16.1 / sol v1.16.1 | PASS (TPQ) | 0 | 0 | 0 | |
 
 ## Entries
 
@@ -1361,5 +1367,84 @@ Tóm tắt: 7 vòng, blocking 3 → 2 → 1 → 1 → 1 → 1 → 0. Test mới 
 - Findings: không có.
 - Counts: HIGH 0, MEDIUM 0, LOW 0
 - Next: prechecks + TPQ trên d7 (chờ người dùng); mọi check và run khác stale.
+- Reference result:
+- Agreement:
+
+### [R29] task-generator (Mode B) — push description v11 — D1 / desc v11 / test v1.11.1 / sol v1.11.1 — 2026-12-14
+- Result: PASS (push); TPQ chưa chạy.
+- Inputs: yêu cầu người dùng "sửa luôn cả câu ví dụ" trên d7 → đúng bản d6. Theo bố cục mới (`tasks/draft/llgo-c-union/`, `version.sh`): d6 (`work/description-push-d6.md`) lưu thành description v11, d7 (`work/description-push-d7.md`, R28) thành v12; test/solution đang trên platform (md5 LF khớp `work/pull-d7/`) lưu lại thành v1.11.1 (nội dung không đổi so với v1.8.2). `version.sh stage --description v11 --test v1.11.1 --solution v1.11.1`, push `shipd problems push … -d submission` (`work/push-v11.json`, platform version `kd721t0634sm47mm4mc6kygphs8kr277`), `version.sh pushed`. Trước push platform là v12 (`work/pull-pre-v11/`); sau push `work/pull-v11/`: description = v11 từng byte, test/solution/Dockerfile/task.json không đổi.
+- Ánh xạ tên cũ trong R27–R28: d4 = v9, d5 = v10, d6 = v11, d7 = v12.
+- Findings: không có.
+- Counts: HIGH 0, MEDIUM 0, LOW 0
+- Next: prechecks + TPQ trên v11 (chờ người dùng).
+- Reference result:
+- Agreement:
+
+### [R30] task-generator (Mode B) + sửa test/solution + push + Task Prompt Quality — D1 / desc v13 / test v1.13.1 / sol v1.13.1 — 2026-12-14
+- Result: FAIL (TPQ). Verify local (stage 2) đang chạy nền (`work/verify-v13.log`), chưa có kết quả.
+- Inputs: người dùng chọn phương án 2 sau R26: đưa conversion union ↔ struct thường ra khỏi phạm vi, bỏ test, thêm câu loại trừ. Sửa trên worktree `work/wt-v13` (03fc93dd4 + solution v1.11.1 + test v1.11.1):
+  - Test: bỏ `TestReflectConvertsAUnionAsTheCompilerDoes` (`test/cunion_4f7a/convert_b81c2e_test.go`) và kiểu `One`, `OneStruct`, `ValueStruct` (`types_b81c2e.go`, chỉ test này dùng). Giữ `TestConvertingBetweenUnionTypesKeepsTheBytes` (union ↔ union) và `TestWritingAMemberLeavesTheBytesAfterTheUnion`. Giữ exec bit `test.sh` (100755).
+  - Solution: bỏ lời gọi `ctx.validateUnionConversions()` (`cl/compile.go`), `validateUnionConversions`/`unionConversionPos`/`unionLayoutMismatch` + import `sort` (`cl/union.go`), `Program.SameLayout` (`ssa/union.go`, không còn ai gọi), đoạn doc "A union and an ordinary struct … `unsafe.Pointer` still reinterprets the storage as in C." Conversion union ↔ struct giờ đi đường field-by-field có sẵn trong `ChangeType` (`ssa/expr.go`). `gofmt -l` sạch; build không chạy được trên Windows (thiếu llvm) → dựa vào verify trong container.
+  - Patch sinh lại bằng `git diff 03fc93dd4 HEAD -- <file của solution|test>`; kiểm cách sinh: tái tạo đúng từng byte solution v1.11.1 và test v1.11.1 (sau khi giữ mode 100755).
+  - Description v13 = d3 (v8) + cuối đoạn 2: "Converting between a union and an ordinary struct is not part of this task." (261 từ, ASCII, LF).
+  - `version.sh save` → description v13, test v1.13.1, solution v1.13.1; `stage`; push `shipd problems push … -d submission` (`work/push-v13.json`); pull `work/pull-v13/`: cả 5 file khớp `submission/`. Trước push platform là v11 (`work/pull-pre-v13/`).
+- Static gate (`static_gate.sh`): FAIL "install/build step added in test.patch" (có từ R2, `go build ./cmd/llgo` trong mode new, đã xác nhận báo nhầm, platform Verify Tests PASS); WARN "out-of-scope sentence"; các WARN còn lại có từ trước.
+- Kiểm đọc (check 4–6): grep test còn lại không có `ConvertibleTo`/`AssignableTo`/`.Convert(`/gán struct literal cho union; không còn tham chiếu `validateUnion*`/`SameLayout`; doc không còn nhắc conversion union ↔ struct.
+- TPQ: job `nx718f2trd25qx81swt81p2kfn8m3f49` (06:55Z) → FAIL — JSON `checks/tpq-v13-2026-12-14.json`.
+- Findings:
+  - [HIGH] description (TPQ) — too_prescriptive major, trích câu ví dụ: "For example, `//llgo:union` placed directly above `type Value struct { I int32; D float64; P *byte }` will give you a type similar to `union Value { int32_t i; double d; char *p; }` in C." — evidence: `checks/tpq-v13-2026-12-14.json` comments[0]. Câu này giống hệt d3 (PASS 11/12) và đã bị trích ở d4 → TPQ ổn định chê câu này từ 14/12.
+  - [MEDIUM] description (check 7) — câu loại trừ "… is not part of this task." thuộc loại `references/checks.md` dòng 61 bảo bỏ ("X is not part of this change"); static gate WARN "out-of-scope sentence". Giữ theo lựa chọn của người dùng; TPQ lần này không trích câu này.
+- Counts: HIGH 1, MEDIUM 1, LOW 0
+- Next: chờ verify; thay câu ví dụ bằng bản lời thường (như v11) trên v13 → push → TPQ.
+- Reference result:
+- Agreement:
+
+### [R31] task-generator (Mode B) — description v14, v15 + push + Task Prompt Quality — D1 / desc v14, v15 / test v1.14.1, v1.15.1 / sol v1.14.1, v1.15.1 — 2026-12-14
+- Result: FAIL (TPQ trên v14 và v15). Test/solution không đổi so với v1.13.1 (lưu lại dưới X.Y mới theo quy tắc version).
+- Inputs: phần loại trừ viết theo task đã accepted `tasks/accepted/llgo-link-type` (đoạn riêng cuối bài: "… is outside the remit. …, none of these fall within the scope of this task.").
+  - v14 = v13 bỏ câu loại trừ ở đoạn 2, câu ví dụ thành lời thường ("For example, a struct with an int32, a float64 and a byte pointer marked with `//llgo:union` should behave like the C union with the same three members."), thêm đoạn cuối "Converting a union to or from an ordinary struct, either directly or through pointers, is outside the remit of this task." TPQ job `nx77w1ntvpfxb064sswp0zp2h98m3mwr` (06:57Z, tự chạy sau push; `run-check` báo "Task Prompt Quality is still running") → FAIL, 3 comment too_prescriptive major: câu ví dụ mới + câu liệt kê kiểu field; "The fields in the union declaration assign names and types to each member of the union."; "Values are stored the same way as unions in C …". JSON `checks/tpq-v14-2026-12-14.json`.
+  - v15 = d3 (v8) nguyên văn + đoạn cuối như trên (268 từ). Push `-d submission`, pull `work/pull-v15/` khớp cả 5 file. TPQ job `nx72g6k06hs1amxymxwkwtkn5n8m2syw` (06:58Z, 2,7 s) → FAIL, 3 comment too_prescriptive major phủ gần hết bài: câu liệt kê kiểu field; đoạn 2 câu 3–4 + cả đoạn 3 + đoạn loại trừ; đoạn 2 câu 1–2. JSON `checks/tpq-v15-2026-12-14.json`.
+- Quan sát: từ 14/12 mọi lần TPQ chạy ~2,7 s (d5, v13, v14, v15) và trích các đoạn khác nhau mỗi lần, kể cả đoạn giữ nguyên từ d3; d3 PASS ngày 11/12 sau 160 s (R22, job `nx7d1e8g…`). Cùng một đoạn lúc bị trích lúc không (đoạn 3: trích ở d5, v15; không trích ở v13, v14).
+- Findings:
+  - [HIGH] description / platform — TPQ FAIL trên mọi bản thử 14/12 (d4, d5, v13, v14, v15), trích cả đoạn không đổi so với bản đã PASS; thời gian chạy 2,7 s so với 160 s trước đây → nhiều khả năng TPQ trên platform đã đổi cách chấm, sửa câu chữ từng chỗ không hội tụ — evidence: `checks/tpq-v15-2026-12-14.json` (executionTimeSeconds 2.676933, comments[0..2]), R22 ("job `nx7d1e8g2y78ghv9tgw0vwanrs8kw9r6`, 160 s → PASS").
+- Counts: HIGH 1, MEDIUM 0, LOW 0
+- Next: người dùng quyết: (a) chạy TPQ trên đúng d3 (v8) để xác nhận TPQ đã đổi; (b) viết lại cả bài theo giọng "nhờ việc"; (c) hỏi platform/admin.
+- Reference result:
+- Agreement:
+
+### [R32] verify local (quality-check, checks 1–3) — test v1.13.1 + solution v1.13.1 (nội dung = v1.14.1, v1.15.1) — 2026-12-14
+- Result: FAIL — solution không biên dịch.
+- Run: `verify.sh tasks/draft/llgo-c-union --repeat 2` → `work/verify-v13.log`, artifacts `checks/verify-2026-12-14-1354/`. Image `olympus-task-llgo-c-union:a89e24eee0c9` (id `12666a5532e4`, như R25).
+- Kết quả: base không solution 2792/2792 pass; new không solution 0/37 pass (đúng: 38 test cũ − 1 test Convert đã bỏ); flakiness 0 ở cả 4 chế độ. Với solution: base 5 fail, new 41 không pass, "base and new test sets disjoint (1 shared)" — tất cả do `cl` và `internal/cabi` "[build failed]".
+- Findings:
+  - [HIGH] solution — `cl/union.go:30:2: "golang.org/x/tools/go/ssa" imported and not used` sau khi xoá `validateUnionConversions`/`unionConversionPos` (R30); R30 chỉ chạy `gofmt` trên Windows (không build được vì thiếu llvm) nên không bắt được — evidence: `checks/verify-2026-12-14-1354/solution-base-1.log`. Solution v1.13.1/v1.14.1/v1.15.1 (đã push ở R30, R31) đều hỏng; bản trên platform hiện là v1.15.1.
+- Sửa: bỏ import `golang.org/x/tools/go/ssa` trong `cl/union.go` (worktree `work/wt-v13`); kiểm import còn lại của `cl/union.go`, `ssa/union.go` đều được dùng; `go build ./...` + `go vet ./cl ./ssa` trong image (`--network none`): build sạch, vet chỉ còn cảnh báo có sẵn `cl/inline_test.go:364`. Lưu solution v1.15.2 (khác v1.15.1 đúng dòng import), stage desc v15 / test v1.15.1 / sol v1.15.2 (chưa push).
+- Bài học: sau khi xoá code trong solution, build trong image trước khi lưu version/push, không dựa vào gofmt.
+- Counts: HIGH 1, MEDIUM 0, LOW 0
+- Next: verify lại trên v1.15.2 (`work/verify-v15.log`, đang chạy); PASS thì push solution v1.15.2.
+- Reference result:
+- Agreement:
+
+### [R32] verify local (quality-check, checks 1–3) + push — D1 / desc v15 / test v1.15.1 / sol v1.15.2 — 2026-12-14
+- Result: PASS (checks 1–3); đã push.
+- Run: `verify.sh tasks/draft/llgo-c-union --repeat 2` → `work/verify-v15.log`, artifacts `checks/verify-2026-12-14-1412/`. Image `olympus-task-llgo-c-union:a89e24eee0c9` (id `12666a5532e4`).
+- Kết quả: base không solution 2792/2792; new không solution 0/37 pass; base có solution 0 fail; new có solution 37/37; base/new rời nhau; flaky 0/2792, 0/37 ở cả hai chế độ.
+- Push `shipd problems push … -d submission` (`work/push-s1152.json`); pull `work/pull-s1152/` khớp cả 5 file. Platform giờ: desc v15 / test v1.15.1 / sol v1.15.2.
+- Chưa làm: check 4–7 đầy đủ của quality-check (chỉ kiểm đọc phần thay đổi ở R30); TPQ v15 FAIL (R31) vẫn mở.
+- Counts: HIGH 0, MEDIUM 0, LOW 0
+- Next: người dùng quyết hướng TPQ (R31); sau đó chạy lại quality checks trên platform (mọi check stale).
+- Reference result:
+- Agreement:
+
+### [R33] Task generator (Mode B) + platform push + TPQ — D1 / desc v16 / test v1.16.1 / sol v1.16.1 — 2026-12-14
+- Result: PASS (TPQ).
+- Inputs: người dùng tự viết một description mới (giọng văn khác d3, giữ đoạn loại trừ ở cuối) và yêu cầu "sửa lại 1 chút cho đúng", "hạn chế sửa nhiều". Có 5 chỗ được sửa: (1) ví dụ thành khối ```go```; (2) "It is desirable that "union" have" → ""Union" must have"; (3) "the alignment and offset of each field" → "the size and alignment of the union, its offset within a struct that contains it" (mọi field của union có offset 0, test kiểm offset của union trong struct); (4) `//go: linkname` → `//go:linkname`; (5) "take and return unions, and structs" → "take or return unions, or structs". 245 từ, LF, không có newline cuối.
+- Versions: `version.sh save` → description v16 (`work/description-v16.md`); test v1.16.1 = test v1.15.1, solution v1.16.1 = solution v1.15.2 (nội dung không đổi, lưu lại dưới X.Y mới); `stage`.
+- Push: `shipd problems push … -d submission` (`work/push-v16.json`, platform version `kd721t0634sm47mm4mc6kygphs8kr277`); trước push `work/pull-pre-v16/`; sau push `work/pull-v16/` khớp cả 5 file với `submission/`; `version.sh pushed`.
+- TPQ: `run-check --check=descriptionQuality`, job `nx77fvbyp0h2t7bhwz67sqdh9n8m226r`, 111 s → PASS, nguyên văn "The prompt check found nothing to flag.", 0 comment. JSON `checks/tpq-v16-2026-12-14.json`.
+- Ghi chú: các bản v9–v15 viết lại từ d3 đều FAIL too_prescriptive; bản viết theo giọng mô tả yêu cầu của người dùng thì PASS.
+- Chưa làm: quality-check checks 4–7 đầy đủ trên v16; các check platform khác (prechecks, Scope Gate, Verify, SQ, RH, TQ) stale từ R30.
+- Counts: HIGH 0, MEDIUM 0, LOW 0
+- Next: quality-check 4–7 trên v16, rồi chạy lại quality checks trên platform; sau đó quick check 1 run Orion.
 - Reference result:
 - Agreement:

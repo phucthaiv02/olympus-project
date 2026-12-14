@@ -3,10 +3,10 @@
 Các file push lên platform (`shipd problems push <id> -d submission`). Tạo và đổi bằng `.claude/skills/_shared/version.sh`.
 
 - Dockerfile: v1
-- Description: v10
-- Test: v1.8.2
-- Solution: v1.8.2
-- Pushed: 2026-12-14 (~11:37 +0700, push of d5) (platform version kd721t0634sm47mm4mc6kygphs8kr277)
+- Description: v16
+- Test: v1.16.1
+- Solution: v1.16.1
+- Pushed: 2026-12-14 (platform version kd721t0634sm47mm4mc6kygphs8kr277)
 - Challenge ID: kh73rh7y5rr504nf24pna99vgh8kspvq
 - Language: go
 - Category: feature_request

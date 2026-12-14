@@ -1,0 +1,389 @@
+// Copyright 2026-present, The go-python Authors.  All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package bind
+
+import (
+	"fmt"
+	"go/types"
+	"strings"
+)
+
+// A Go func value crosses to python as a handle, which the python side wraps
+// in an object of the class of its func type (genFuncType), a go.GoFunc:
+// calling the object calls the func value, through the exported
+// <id>___call__.  Passed back to Go, as an argument, field, variable, slice
+// element or map value, the handle gives Go the original func value.  nil
+// crosses as None.  A named func type and an unnamed one with the same
+// signature are assignable to each other, as in Go: the python side checks
+// that (go.func_handle) and funcFromHandle_<id> converts the func value.
+//
+// A python callable works the other way round: go.func_handle registers it
+// under an id, and <id>_FromCallable makes the Go func value that calls it,
+// which Go may keep and call from any goroutine.  The handle of such a value
+// is -2 - its id, both ways: funcFromHandle_<id> takes the value made for
+// that id, and a value Go got from python crosses back as that same number,
+// so python gets the callable back.  Once Go no longer holds the value, its
+// id is reported (GopyTakeReleasedPyFunc) and python drops the callable.
+
+// genTypeHandleFunc writes the converters between a func value of sym and its
+// handle.
+func (g *pyGen) genTypeHandleFunc(sym *symbol) {
+	gonm := sym.goname
+	g.gofile.Printf("\n// Converters for func value handles for type: %s\n", gonm)
+	g.gofile.Printf("func %s(h CGoHandle) %s {\n", sym.fromHandle, gonm)
+	g.gofile.Indent()
+	g.gofile.Printf("if h <= -2 {\n")
+	g.gofile.Indent()
+	g.gofile.Printf("f, _ := gopyTakePyFunc(int64(-2 - h)).(%s)\n", gonm)
+	g.gofile.Printf("return f\n")
+	g.gofile.Outdent()
+	g.gofile.Printf("}\n")
+	g.gofile.Printf("p := gopyh.VarFromHandle((gopyh.CGoHandle)(h), %q)\n", gonm)
+	g.gofile.Printf("if p == nil {\n")
+	g.gofile.Indent()
+	g.gofile.Printf("return nil\n")
+	g.gofile.Outdent()
+	g.gofile.Printf("}\n")
+	g.gofile.Printf("if f, ok := p.(%s); ok {\n", gonm)
+	g.gofile.Indent()
+	g.gofile.Printf("return f\n")
+	g.gofile.Outdent()
+	g.gofile.Printf("}\n")
+	g.gofile.Printf("// a func value of another type with the same signature\n")
+	g.gofile.Printf("var f %s\n", gonm)
+	g.gofile.Printf("if v, t := reflect.ValueOf(p), reflect.TypeOf(f); v.Type().ConvertibleTo(t) {\n")
+	g.gofile.Indent()
+	g.gofile.Printf("f = v.Convert(t).Interface().(%s)\n", gonm)
+	g.gofile.Outdent()
+	g.gofile.Printf("}\n")
+	g.gofile.Printf("return f\n")
+	g.gofile.Outdent()
+	g.gofile.Printf("}\n")
+	g.gofile.Printf("func %s(p interface{}) CGoHandle {\n", sym.go2py)
+	g.gofile.Indent()
+	g.gofile.Printf("if id, ok := gopyPyFuncID(p); ok {\n")
+	g.gofile.Indent()
+	g.gofile.Printf("return CGoHandle(-2 - id)\n")
+	g.gofile.Outdent()
+	g.gofile.Printf("}\n")
+	g.gofile.Printf("return CGoHandle(gopyh.Register(%q, p))\n", gonm)
+	g.gofile.Outdent()
+	g.gofile.Printf("}\n")
+}
+
+// genFuncType writes the python class of the func type sym, with its
+// __call__ and the methods of a named func type.
+func (g *pyGen) genFuncType(sym *symbol) {
+	clsNm := sym.pyPkgId(g.pkg.pkg)
+	if g.pkg == goPackage {
+		// a func type of a package outside the targeted ones: its class is
+		// defined in the go module itself
+		clsNm = sym.id
+	}
+	sig := sym.gotyp.Underlying().(*types.Signature)
+
+	g.pywrap.Printf(`
+# Python type for func type %[2]s
+class %[1]s(go.GoFunc):
+	""%[3]q""
+`, clsNm, sym.goname, sym.doc)
+	g.pywrap.Indent()
+	g.pywrap.Printf("_gotype = %q\n", sym.goname)
+	g.pywrap.Printf("_gosig = %q\n", sym.pyfuncsig)
+	if sym.isNamed() {
+		g.pywrap.Printf("_gonamed = True\n")
+	} else {
+		g.pywrap.Printf("_gonamed = False\n")
+	}
+	if g.shim.callbackSupported(g, sym) {
+		g.genFuncFromCallable(sym)
+		g.pywrap.Printf("_from_callable = staticmethod(_%s.%s_FromCallable)\n", g.cfg.Name, sym.id)
+	}
+	g.pywrap.Printf("@staticmethod\n")
+	g.pywrap.Printf("def _wraps():\n")
+	g.pywrap.Indent()
+	g.pywrap.Printf("return [%s]\n", g.pyFuncWraps(sym))
+	g.pywrap.Outdent()
+	g.pywrap.Printf("def __init__(self, *args, **kwargs):\n")
+	g.pywrap.Indent()
+	g.pywrap.Printf(`"""
+handle=A Go func value is always initialized with an explicit handle=arg,
+or converted from a Go func value of the same signature
+"""
+`)
+	g.pywrap.Printf("self.handle = 0\n")
+	g.pywrap.Printf("if len(kwargs) == 1 and 'handle' in kwargs:\n")
+	g.pywrap.Indent()
+	g.pywrap.Printf("self.handle = kwargs['handle']\n")
+	g.pywrap.Outdent()
+	g.pywrap.Printf("elif len(args) == 1 and len(kwargs) == 0 and isinstance(args[0], go.GoFunc):\n")
+	g.pywrap.Indent()
+	g.pywrap.Printf("self.handle = go.func_convert(type(self), args[0])\n")
+	g.pywrap.Outdent()
+	g.pywrap.Printf("else:\n")
+	g.pywrap.Indent()
+	g.pywrap.Printf("raise TypeError('%s can only be made from a Go func value')\n", clsNm)
+	g.pywrap.Outdent()
+	g.pywrap.Printf("_%s.IncRef(self.handle)\n", g.pypkgname)
+	g.pywrap.Outdent()
+	// _decref is bound now: at interpreter exit the module may be torn down
+	// before a func value python still holds
+	g.pywrap.Printf("def __del__(self, _decref=_%s.DecRef):\n", g.pypkgname)
+	g.pywrap.Indent()
+	g.pywrap.Printf("_decref(self.handle)\n")
+	g.pywrap.Outdent()
+	g.pywrap.Printf("def __repr__(self):\n")
+	g.pywrap.Indent()
+	g.pywrap.Printf("return '<Go func value of type %s>'\n", strings.ReplaceAll(sym.goname, "'", ""))
+	g.pywrap.Outdent()
+
+	if call, err := g.newFuncCall(sym, sig); err == nil {
+		g.genMethod(sym, call)
+	}
+
+	// the methods of a named func type of a package outside the targeted
+	// ones are not bound, as for the other external types
+	if ntyp, ok := sym.gotyp.(*types.Named); ok && g.pkg != nil && ntyp.Obj().Pkg() == g.pkg.pkg {
+		sname := ntyp.Obj().Name()
+		for i := 0; i < ntyp.NumMethods(); i++ {
+			meth := ntyp.Method(i)
+			if !meth.Exported() {
+				continue
+			}
+			m, err := newFuncFrom(g.pkg, sname, meth, meth.Type().(*types.Signature))
+			if err != nil {
+				continue
+			}
+			g.genMethod(sym, m)
+		}
+	}
+	g.pywrap.Outdent()
+	g.pywrap.Printf("\n")
+}
+
+// newFuncCall returns the Func that calls a func value of sym, of signature sig.
+func (g *pyGen) newFuncCall(sym *symbol, sig *types.Signature) (*Func, error) {
+	ret, haserr, err := isPyCompatFunc(sig)
+	if err != nil {
+		return nil, err
+	}
+	sv, err := newSignatureFrom(g.pkg, sig)
+	if err != nil {
+		return nil, err
+	}
+	return &Func{
+		pkg:        g.pkg,
+		sig:        sv,
+		typ:        sym.gotyp,
+		name:       "__call__",
+		id:         sym.id + "___call__",
+		doc:        fmt.Sprintf("calls the Go func value of type %s", sym.goname),
+		ret:        ret,
+		err:        haserr,
+		isVariadic: sig.Variadic(),
+		isCall:     true,
+	}, nil
+}
+
+// pyWrapHandle returns the python expression that wraps expr, a handle of a
+// value of sym, in an object of sym's python class cls.
+func pyWrapHandle(sym *symbol, cls, expr string) string {
+	if sym.isSignature() {
+		return fmt.Sprintf("go.func_wrap(%s, %s)", cls, expr)
+	}
+	return fmt.Sprintf("%s(handle=%s)", cls, expr)
+}
+
+// pyHandleOf returns the python expression for the handle that gives Go the
+// python value of the python variable value, for a value of sym, whose
+// python class is cls.
+func pyHandleOf(sym *symbol, cls, value string) string {
+	if sym.isSignature() {
+		return fmt.Sprintf("go.func_handle(%s, %s)", cls, value)
+	}
+	return value + ".handle"
+}
+
+// pyFuncWraps returns the (index, class) of the parameters of the func type
+// sym that are func values themselves: a python callable registered for sym
+// gets them as handles, which go._PyFunc wraps.
+func (g *pyGen) pyFuncWraps(sym *symbol) string {
+	sig := sym.gotyp.Underlying().(*types.Signature)
+	var wraps []string
+	for i := 0; i < sig.Params().Len(); i++ {
+		psym := current.symtype(sig.Params().At(i).Type())
+		if psym != nil && psym.isSignature() {
+			wraps = append(wraps, fmt.Sprintf("(%d, %s)", i, psym.pyPkgId(g.pkg.pkg)))
+		}
+	}
+	return strings.Join(wraps, ", ")
+}
+
+// genFuncFromCallable writes <id>_FromCallable, which makes the Go func value
+// of type sym that calls the python callable fn, registered under the id
+// pyid (see go.func_handle), for funcFromHandle_<id> to take.
+func (g *pyGen) genFuncFromCallable(sym *symbol) {
+	fnm := sym.id + "_FromCallable"
+	goArg, pyArg := g.shim.callbackParam(g, "fn", sym)
+	g.gofile.Printf("\n//export %s\n", fnm)
+	g.gofile.Printf("func %s(%s, pyid CGoHandle) {\n", fnm, goArg)
+	g.gofile.Indent()
+	g.gofile.Print(g.shim.callbackPrologue("fn"))
+	g.gofile.Printf("_call := %s\n", g.shim.callbackArg(g, "fn", sym))
+	g.gofile.Printf("ref := &gopyPyFuncRef{id: int64(pyid), release: %s}\n", g.shim.callbackRelease("fn"))
+	// the func value Go holds: a closure of its own, that holds ref, so that
+	// ref's finalizer runs once Go no longer holds it
+	sig := sym.gotyp.Underlying().(*types.Signature)
+	var params, args []string
+	for i := 0; i < sig.Params().Len(); i++ {
+		params = append(params, fmt.Sprintf("_a%d %s", i, current.typeGoName(sig.Params().At(i).Type())))
+		args = append(args, fmt.Sprintf("_a%d", i))
+	}
+	result, ret := "", ""
+	if sig.Results().Len() == 1 {
+		result, ret = " "+current.typeGoName(sig.Results().At(0).Type()), "return "
+	}
+	g.gofile.Printf("var f %s = func(%s)%s {\n", sym.goname, strings.Join(params, ", "), result)
+	g.gofile.Indent()
+	// ref stays reachable until the call returns, so that its finalizer
+	// can't let python drop the callable while Go is still calling it
+	g.gofile.Printf("defer runtime.KeepAlive(ref)\n")
+	g.gofile.Printf("%s_call(%s)\n", ret, strings.Join(args, ", "))
+	g.gofile.Outdent()
+	g.gofile.Printf("}\n")
+	g.gofile.Printf("gopyKeepPyFunc(f, ref)\n")
+	g.gofile.Outdent()
+	g.gofile.Printf("}\n")
+	keep := ""
+	if _, plainC := g.shim.(plainCShim); plainC {
+		// the module keeps what Go calls the callable through (cffi: its
+		// ffi.callback; C++: its registry entry) under the id pyid, for as
+		// long as Go holds the func value made from it, until go.py lets go
+		// of that id (see cffi_build.py, pybind11_build.py)
+		keep = ", keep_callbacks='pyid'"
+	}
+	g.pybuild.Printf("mod.add_function('%s', None, [%s, param('%s', 'pyid')]%s)\n", fnm, pyArg, PyHandle, keep)
+}
+
+// goFuncValuesGo is the part of the cgo shim, the same for every backend,
+// that keeps the Go func values made from python callables (see the comment
+// at the top of this file).
+const goFuncValuesGo = `
+// gopyPyFuncs holds the Go func values made from python callables: those
+// not yet taken by funcFromHandle, by id; the id of each one Go still holds,
+// by the address of its closure; the code that such closures run (one per
+// func type); and the ids of those Go no longer holds, for python to drop.
+var gopyPyFuncs = struct {
+	sync.Mutex
+	pending  map[int64]interface{}
+	ids      map[uintptr]int64
+	codes    map[uintptr]bool
+	released []int64
+}{pending: map[int64]interface{}{}, ids: map[uintptr]int64{}, codes: map[uintptr]bool{}}
+
+// gopyFuncAddr returns the address of the closure of the func value f, which
+// tells it apart from every other func value that is still alive, or 0.
+// Go func values are not comparable and reflect has no identity for them
+// (Value.Pointer gives the code, shared by every closure of one func
+// literal), so this reads the data word of the interface holding f, as the
+// gc toolchain lays it out.
+func gopyFuncAddr(f interface{}) uintptr {
+	v := reflect.ValueOf(f)
+	if v.Kind() != reflect.Func || v.IsNil() {
+		return 0
+	}
+	// a func value is a pointer to its closure, which an interface holds as is
+	return (*[2]uintptr)(unsafe.Pointer(&f))[1]
+}
+
+// gopyPyFuncRef is held by a func value made from a python callable (see
+// <id>_FromCallable), until Go no longer holds that value.
+type gopyPyFuncRef struct {
+	id      int64
+	addr    uintptr
+	release func()
+}
+
+// gopyKeepPyFunc makes the func value f, which holds ref and calls the
+// python callable of id ref.id, known under that id: ref.release, if not
+// nil, frees what f needs once Go no longer holds it.
+func gopyKeepPyFunc(f interface{}, ref *gopyPyFuncRef) {
+	ref.addr = gopyFuncAddr(f)
+	runtime.SetFinalizer(ref, func(r *gopyPyFuncRef) {
+		gopyPyFuncs.Lock()
+		// f may be gone already, and its address taken by a newer one
+		if gopyPyFuncs.ids[r.addr] == r.id {
+			delete(gopyPyFuncs.ids, r.addr)
+		}
+		gopyPyFuncs.released = append(gopyPyFuncs.released, r.id)
+		gopyPyFuncs.Unlock()
+		if r.release != nil {
+			r.release()
+		}
+	})
+	gopyPyFuncs.Lock()
+	gopyPyFuncs.pending[ref.id] = f
+	gopyPyFuncs.ids[ref.addr] = ref.id
+	gopyPyFuncs.codes[reflect.ValueOf(f).Pointer()] = true
+	gopyPyFuncs.Unlock()
+}
+
+// gopyTakePyFunc returns the func value made for the python callable of id.
+func gopyTakePyFunc(id int64) interface{} {
+	gopyPyFuncs.Lock()
+	defer gopyPyFuncs.Unlock()
+	f := gopyPyFuncs.pending[id]
+	delete(gopyPyFuncs.pending, id)
+	return f
+}
+
+// gopyPyFuncID returns the id of the python callable that the func value f
+// calls, if Go got f from python.  The address of a func value Go no longer
+// holds may be listed until its finalizer runs, and taken meanwhile by any
+// other closure: only one that runs the code of an <id>_FromCallable closure
+// can be the one listed.
+func gopyPyFuncID(f interface{}) (int64, bool) {
+	addr := gopyFuncAddr(f)
+	if addr == 0 {
+		return 0, false
+	}
+	code := reflect.ValueOf(f).Pointer()
+	gopyPyFuncs.Lock()
+	defer gopyPyFuncs.Unlock()
+	if !gopyPyFuncs.codes[code] {
+		return 0, false
+	}
+	id, ok := gopyPyFuncs.ids[addr]
+	return id, ok
+}
+
+// GopyDropPendingPyFunc forgets the func value made for the python callable
+// of id, if Go never took it, and reports whether it did.
+//export GopyDropPendingPyFunc
+func GopyDropPendingPyFunc(id CGoHandle) CGoHandle {
+	gopyPyFuncs.Lock()
+	defer gopyPyFuncs.Unlock()
+	if _, ok := gopyPyFuncs.pending[int64(id)]; !ok {
+		return 0
+	}
+	delete(gopyPyFuncs.pending, int64(id))
+	return 1
+}
+
+// GopyTakeReleasedPyFunc returns the id of a python callable that Go no
+// longer holds, or 0 if there is none.
+//export GopyTakeReleasedPyFunc
+func GopyTakeReleasedPyFunc() CGoHandle {
+	gopyPyFuncs.Lock()
+	defer gopyPyFuncs.Unlock()
+	n := len(gopyPyFuncs.released)
+	if n == 0 {
+		return 0
+	}
+	id := gopyPyFuncs.released[n-1]
+	gopyPyFuncs.released = gopyPyFuncs.released[:n-1]
+	return CGoHandle(id)
+}
+`

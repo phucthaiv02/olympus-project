@@ -1,5 +1,14 @@
-Add the directive `//llgo:union` to the structure type declaration. For example, `//llgo:union` placed directly above `type Value struct { I int32; D float64; P *byte }` will give you a type similar to `union Value { int32_t i; double d; char *p; }` in C. The fields of a union can be integers, floating-point numbers, booleans, pointers, arrays, or structures composed of those types, or other unions.
+Add the directive `//llgo:union` before the definition of the type. So, for example,
 
-The fields in the union declaration assign names and types to each member of the union. Values are stored the same way as unions in C, so writing to one field and reading to another will display the same byte just written. For the user, union is a commonly named data type, so its value should not change regardless of where that data type is used, including when a function that takes or returns a union is called through reflection, or converted to same-layout structs. A Go pointer stored within a union must keep the object it points to existing as long as the union is in use.
+```go
+//llgo:union
+type Value struct { I int32; D float64; P *byte }
+```
 
-The program must produce output equivalent to a C program constructed using clang, including size, alignment, internal offset within the struct, values read from one field after being written to another, and calls to C functions declared with //go:linkname that receive or return a union or a struct containing it. Since C cannot compare unions, two union values are considered equal (both with == and as map keys) if and only if their memory contents are equal.
+is equivalent to `union Value { int32_t i; double d; char *p; }` in C. Fields may be any integer type, floating point, boolean, array, pointer, or a combination of these, or another union.
+
+Each field of the union gives the name of, and type for, that member. As with C, the bytes written to any field will be read out correctly if read from a different field. "Union" must have a single meaning throughout the program, no matter how many places it appears, and in particular when passed to, and returned from, functions via reflection. Any objects pointed to by a field of type pointer within a union must remain alive while the union itself lives.
+
+It is expected that the output of the program will match that of a corresponding C program written with clang. This includes the size and alignment of the union, its offset within a struct that contains it, and data read and written via different fields. Also relevant are calls to C functions, specified via `//go:linkname`, which take or return unions, or structs which contain unions. Two unions are equal, for purposes of comparison with == or as keys in a map, if they have identical contents.
+
+Conversion between a union and a normal struct, directly or via pointers, is not required.

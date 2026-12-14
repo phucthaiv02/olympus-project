@@ -4,9 +4,9 @@ Các file push lên platform (`shipd problems push <id> -d submission`). Tạo v
 
 - Dockerfile: v2
 - Description: v6
-- Test: v2.6.4
+- Test: v2.6.5
 - Solution: v2.6.2
-- Pushed: 2026-12-14 (R10, ~13:50; pull work/pull-after-push-12-14c matches) (platform version not logged for latest push (log calls it 'platform v0'); only logged versionId is kd721eyaacg76she7wfvvsm4hn8ks9x9 from the first push R1 2026-12-11)
+- Pushed: 2026-12-14 (platform version kd721eyaacg76she7wfvvsm4hn8ks9x9)
 - Challenge ID: kh7bhj8ssft2hqmb9p0mkc8yfx8kshny
 - Language: go
 - Category: feature_request
