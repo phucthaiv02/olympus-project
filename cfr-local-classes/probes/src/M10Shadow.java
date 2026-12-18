@@ -1,0 +1,1 @@
+public class M10Shadow { static String f() { String r = ""; for (int i = 0; i < 2; i++) { int j = i * 10; class Item { int v() { return j; } } r += new Item().v(); } { int j = 7; class Item { int v() { return -j; } } r += new Item().v(); } return r; } public static void main(String[] a) { System.out.println(f()); } }

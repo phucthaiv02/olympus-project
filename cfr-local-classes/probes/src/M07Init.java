@@ -1,0 +1,1 @@
+public class M07Init { static String f(int p, String q) { class Fi { int a = p * 2; String b = q + a; final int c; { c = a + p; } String s() { return a + b + c; } } return new Fi().s(); } public static void main(String[] a) { System.out.println(f(3, "q")); } }

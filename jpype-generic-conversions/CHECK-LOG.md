@@ -10,6 +10,8 @@ Mức độ: HIGH (chặn, phải sửa) / MEDIUM (reviewer có thể bắt, nê
 | R1 | task-generator (Mode A, pilot) | 2026-12-11 | v1 (pilot, chưa có test/solution) | PASS | 0 | 2 | 0 | |
 | R1 | local rollout (thử trước) | 2026-12-11 | v1 pilot (40 phút) | PARTIAL — không hợp lệ (lỗi môi trường: site-packages không ghi được), 144.506 | 1 | 1 | 0 | |
 | R2 | task-generator (Mode B, sửa Dockerfile) | 2026-12-11 | v1b (chỉ Dockerfile) | PASS | 0 | 0 | 0 | |
+| R2 | local rollout (thử trước) | 2026-12-18 | v1b | PARTIAL — không hợp lệ (bị cắt ở phút 30, docker client rớt), 175.723 | 1 | 1 | 0 | |
+| R2 | local rollout (thử trước, lần 2) | 2026-12-18 | v1b | FAIL (169.430 < 250K) → Mode A | 1 | 1 | 0 | |
 
 ## Entries
 
@@ -41,3 +43,23 @@ Mức độ: HIGH (chặn, phải sửa) / MEDIUM (reviewer có thể bắt, nê
 - Findings: không có.
 - File đổi: `Dockerfile`.
 - Next: rollout thử v1b (đủ dài, `--timeout-min 180`) — chưa chạy trong đêm 2026-12-11.
+
+### [R2] local rollout (thử trước) — v1b — 2026-12-18 02:31
+- Result: PARTIAL — không hợp lệ (run bị cắt ở phút 30 do kết nối docker CLI ↔ engine rớt, agent còn đang chạy)
+- Run: `ROLLOUT_MEMORY=1800m ROLLOUT_CPUS=4 bash _scout/run-rollout.sh jpype-generic-conversions jpype-generic-conversions/jpype --model "sonnet[1m]" --timeout-min 180` (chạy song song với llgo-c-bitfields, mỗi run nửa máy); thư mục `rollouts/20261218-015959/`; image `olympus-task-jpype-generic-conversions:cacf14bd47d5` (50270abe9992).
+- Số liệu tới lúc bị cắt: sequence length 175.723, 0 compact, 58 request, 30 phút; 28 file sửa (Java `TypeResolver`, C++ `jp_classhints`, `jp_generic`, Python `_jgeneric.py`); 5 lần chạy test, 0 lần đỏ.
+- Findings:
+  - [HIGH] môi trường — run bị cắt, không phải agent tự dừng — evidence: `docker events`: không có `exec_die` của lệnh claude trước 19:31:21Z; `exec_die ... 137` khi script `kill` container; cùng giây đó các container khác (bold_robinson, dazzling_edison, dazzling_wilson) chết exit 1; lời cuối agent "Next is the existing suite, to check for regressions" (chưa xong). Run llgo-c-bitfields chạy song song bị cắt cùng giây 02:31:18.
+  - [MEDIUM] dấu hiệu dễ (giống R1) — evidence: `analysis.md`: "Chạy test 5 lần, 0 lần có lỗi".
+- Sửa: `rollout.sh` chạy agent bằng `docker exec -d` (output ghi trong container, host theo dõi mỗi 30 s), để client rớt không cắt run.
+- Next: chạy lại rollout (đã chạy lại 02:34 với script đã sửa).
+
+### [R2] local rollout (thử trước, lần 2) — v1b — 2026-12-18 02:55
+- Result: FAIL (169.430 < 250K)
+- Run: `ROLLOUT_MEMORY=1800m ROLLOUT_CPUS=4 bash _scout/run-rollout.sh jpype-generic-conversions jpype-generic-conversions/jpype --model "sonnet[1m]" --timeout-min 180` (rollout.sh bản `docker exec -d`); thư mục `rollouts/20261218-023410/`; image `olympus-task-jpype-generic-conversions:cacf14bd47d5` (50270abe9992).
+- Số liệu: sequence length 169.430, cửa sổ [169.430], 0 compact, 70 request, 19 phút, 2,24 USD; agent tự kết thúc (success).
+- Findings:
+  - [HIGH] task quá ngắn, bản đầu xanh ngay — evidence: `analysis.md` "Chạy test 11 lần, 0 lần có lỗi"; tín hiệu SHORT + STOPPED_EARLY.
+  - [MEDIUM] P1 yếu: chuyển đổi đi qua một chỗ — evidence: `workspace.diff` 16 file, phần lõi gom vào `jpype/_jgeneric.py` (217 dòng) + `native/common/jp_generics.cpp` mới.
+- Đánh giá: `rollouts/20261218-023410/evaluation.md`.
+- Next: Mode A (bỏ ý tưởng; không viết test/solution). Ba lượt đo 144K / 176K (bị cắt) / 169K đều < 250K.

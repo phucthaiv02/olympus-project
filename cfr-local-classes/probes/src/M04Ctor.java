@@ -1,0 +1,1 @@
+public class M04Ctor { final String v; static final String S; static { int base = 5; class SI { int g() { return base * 3; } } S = "s" + new SI().g(); } M04Ctor(int z) { class InCtor { int g() { return z + 1; } } v = "v" + new InCtor().g(); } public static void main(String[] a) { System.out.println(new M04Ctor(4).v + S); } }

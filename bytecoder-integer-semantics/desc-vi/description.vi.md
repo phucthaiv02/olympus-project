@@ -1,0 +1,7 @@
+Hãy sửa Bytecoder để phép tính trên `int` và `long` trong chương trình đã dịch cho cùng kết quả như khi chạy trên JVM, với cả backend JavaScript (`compile js`) lẫn backend Wasm (`compile wasm`). Chương trình của tôi dùng `long` cho ID, timestamp và hash, và dùng `byte`, `short`, `char` khi đọc dữ liệu nhị phân. Sau khi dịch, nhiều giá trị in ra khác với JVM, và có chỗ chương trình dừng hẳn thay vì ném exception mà tôi bắt được. Ví dụ, `System.out.println(1L << 40)` phải in ra `1099511627776`, và `x / y` với `y` bằng 0 phải ném `ArithmeticException` như trên JVM.
+
+Với người dùng, `int` và `long` là các kiểu nguyên thuỷ bình thường của Java, nên `long` phải là số nguyên có dấu 64-bit thật và `int` là số nguyên có dấu 32-bit thật, theo đúng quy tắc của Java ở mọi nơi giá trị được dùng. Đó là hằng số, phép toán số học và phép toán bit, phép so sánh, chuyển đổi giữa các kiểu số (kể cả sang `byte`, `short`, `char`, và từ số thực quá lớn hay NaN), field, phần tử mảng, tham số và giá trị trả về, boxing, lambda và method reference, và nối chuỗi. Điều này cũng phải đúng trong các lớp của thư viện chuẩn làm việc với số nguyên, ví dụ `Long`, `Math`, `System.currentTimeMillis` và `java.util.Random`.
+
+Khi một giá trị `long` đi qua ranh giới với JavaScript, ví dụ tham số hay giá trị trả về của một method `native` được import từ host, phía JavaScript nhận và trả về `BigInt` ở cả hai backend.
+
+Một chương trình chỉ tính toán với số nguyên phải in ra đúng những gì nó in khi chạy bằng `java`, kể cả khi phép tính ném exception.

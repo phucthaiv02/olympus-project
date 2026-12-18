@@ -1,0 +1,1035 @@
+ cl/import.go                  |  38 ++++
+ internal/bitfield/bitfield.go |  64 ++++++
+ runtime/abi/bitfield.go       | 197 +++++++++++++++++++
+ ssa/abi/type.go               |  24 ++-
+ ssa/abitype.go                |  13 +-
+ ssa/bitfield.go               | 441 ++++++++++++++++++++++++++++++++++++++++++
+ ssa/datastruct.go             |   6 +
+ ssa/expr.go                   |   4 +
+ ssa/memory.go                 |   6 +
+ ssa/package.go                |   6 +
+ ssa/package_syntax.go         |   2 +
+ ssa/type.go                   |  10 +
+ ssa/type_layout.go            |   3 +
+ 13 files changed, 808 insertions(+), 6 deletions(-)
+diff --git a/cl/import.go b/cl/import.go
+index 4b18792..98e1897 100644
+--- a/cl/import.go
++++ b/cl/import.go
+@@ -24,6 +24,7 @@ import (
+ 	"go/token"
+ 	"go/types"
+ 	"os"
++	"strconv"
+ 	"strings"
+ 
+ 	"golang.org/x/tools/go/ssa"
+@@ -1037,6 +1038,7 @@ func ParsePkgSyntaxWithOptions(prog llssa.Program, fset *token.FileSet, pkg *typ
+ 	if prog.PackageSyntaxParsed(pkg) {
+ 		return nil
+ 	}
++	collectBitFieldTags(prog, files)
+ 	if err := validateInternalDirectives(fset, pkg.Path(), files, options.AllowInternalDirectives); err != nil {
+ 		return err
+ 	}
+@@ -1283,3 +1285,39 @@ func replaceGoName(v string, pos int) string {
+ }
+ 
+ // -----------------------------------------------------------------------------
++
++// collectBitFieldTags records the `bits` tags of every struct type, before the
++// package is type checked. The checker asks for field offsets without tags.
++func collectBitFieldTags(prog llssa.Program, files []*ast.File) {
++	var tags map[token.Pos]string
++	for _, file := range files {
++		ast.Inspect(file, func(n ast.Node) bool {
++			st, ok := n.(*ast.StructType)
++			if !ok || st.Fields == nil {
++				return true
++			}
++			for _, field := range st.Fields.List {
++				if field.Tag == nil || !strings.Contains(field.Tag.Value, "bits") {
++					continue
++				}
++				tag, err := strconv.Unquote(field.Tag.Value)
++				if err != nil {
++					continue
++				}
++				if tags == nil {
++					tags = make(map[token.Pos]string)
++				}
++				if len(field.Names) == 0 {
++					tags[embeddedStructFieldPos(field.Type)] = tag
++				}
++				for _, name := range field.Names {
++					tags[name.Pos()] = tag
++				}
++			}
++			return true
++		})
++	}
++	if tags != nil {
++		prog.SetBitFieldTags(tags)
++	}
++}
+diff --git a/internal/bitfield/bitfield.go b/internal/bitfield/bitfield.go
+new file mode 100644
+index 0000000..2561cba
+--- /dev/null
++++ b/internal/bitfield/bitfield.go
+@@ -0,0 +1,64 @@
++// Package bitfield describes C bit-fields declared with `bits:"N"` struct tags.
++package bitfield
++
++import (
++	"fmt"
++	"go/types"
++	"strconv"
++
++	"github.com/xgo-dev/llgo/runtime/abi"
++)
++
++// Field describes a struct field that carries a valid `bits` tag.
++type Field struct {
++	// Width is the number of bits; zero for a zero-width `_` bit-field.
++	Width int
++	// Signed tells whether reads sign-extend.
++	Signed bool
++	// Size is the size in bytes of the declared type (the C storage unit).
++	Size uintptr
++}
++
++// Classify examines the field and its tag. present reports whether the tag
++// has a `bits` key at all. When present is true and err is nil, info describes
++// the bit-field; otherwise err explains why the tag is invalid.
++// wordSize is the size in bytes of Go's int, uint and uintptr.
++func Classify(f *types.Var, tag string, wordSize int64) (info Field, present bool, err error) {
++	raw, present := abi.LookupStructTag(tag, abi.BitFieldTagKey)
++	if !present {
++		return Field{}, false, nil
++	}
++	basic, _ := f.Type().Underlying().(*types.Basic)
++	if basic == nil || basic.Info()&(types.IsInteger|types.IsBoolean) == 0 {
++		return Field{}, true, fmt.Errorf("invalid bits tag on field %s: type %s is not an integer or bool", f.Name(), f.Type())
++	}
++	var size int64
++	switch basic.Kind() {
++	case types.Bool, types.Int8, types.Uint8:
++		size = 1
++	case types.Int16, types.Uint16:
++		size = 2
++	case types.Int32, types.Uint32:
++		size = 4
++	case types.Int64, types.Uint64:
++		size = 8
++	default: // int, uint, uintptr
++		size = wordSize
++	}
++	n, err := strconv.Atoi(raw)
++	if err != nil || n < 0 || raw == "" || raw[0] == '+' || raw[0] == '-' {
++		return Field{}, true, fmt.Errorf("invalid bits tag %q on field %s: width is not a number", raw, f.Name())
++	}
++	if n == 0 {
++		if f.Name() != "_" {
++			return Field{}, true, fmt.Errorf("invalid bits tag on field %s: zero-width bit-field must be blank", f.Name())
++		}
++	} else if int64(n) > size*8 {
++		return Field{}, true, fmt.Errorf("invalid bits tag %q on field %s: width exceeds the %d bits of type %s", raw, f.Name(), size*8, f.Type())
++	}
++	return Field{
++		Width:  n,
++		Signed: basic.Info()&types.IsUnsigned == 0 && basic.Info()&types.IsBoolean == 0,
++		Size:   uintptr(size),
++	}, true, nil
++}
+diff --git a/runtime/abi/bitfield.go b/runtime/abi/bitfield.go
+new file mode 100644
+index 0000000..7adb02a
+--- /dev/null
++++ b/runtime/abi/bitfield.go
+@@ -0,0 +1,197 @@
++package abi
++
++// This file implements the C bit-field struct layout used by `bits:"N"` struct
++// tags. The compiler and reflect.StructOf share it so that both agree with the
++// layout clang gives to the equivalent C struct (Itanium C++ ABI rules, which
++// are also used for C by the supported targets).
++
++// BitFieldTagKey is the struct tag key that declares a bit-field.
++const BitFieldTagKey = "bits"
++
++// LookupStructTag returns the value of the key in a conventional struct tag.
++// It follows reflect.StructTag.Lookup, except that escape sequences in the
++// value are returned verbatim (they never form a valid bit width).
++func LookupStructTag(tag, key string) (value string, ok bool) {
++	for tag != "" {
++		i := 0
++		for i < len(tag) && tag[i] == ' ' {
++			i++
++		}
++		tag = tag[i:]
++		if tag == "" {
++			break
++		}
++		i = 0
++		for i < len(tag) && tag[i] > ' ' && tag[i] != ':' && tag[i] != '"' && tag[i] != 0x7f {
++			i++
++		}
++		if i == 0 || i+1 >= len(tag) || tag[i] != ':' || tag[i+1] != '"' {
++			break
++		}
++		name := tag[:i]
++		tag = tag[i+1:]
++		i = 1
++		for i < len(tag) && tag[i] != '"' {
++			if tag[i] == '\\' {
++				i++
++			}
++			i++
++		}
++		if i >= len(tag) {
++			break
++		}
++		qvalue := tag[1:i]
++		tag = tag[i+1:]
++		if key == name {
++			return qvalue, true
++		}
++	}
++	return "", false
++}
++
++// ParseBitFieldTag reports the width declared by the `bits` key of tag.
++// present is false when the tag has no such key. When present, ok tells whether
++// the value is a plain non-negative decimal number; width is meaningful only
++// then.
++func ParseBitFieldTag(tag string) (width int, present, ok bool) {
++	v, present := LookupStructTag(tag, BitFieldTagKey)
++	if !present {
++		return 0, false, false
++	}
++	if v == "" || len(v) > 6 {
++		return 0, true, false
++	}
++	for i := 0; i < len(v); i++ {
++		c := v[i]
++		if c < '0' || c > '9' {
++			return 0, true, false
++		}
++		width = width*10 + int(c-'0')
++	}
++	return width, true, true
++}
++
++// BitLayoutParams selects the target dependent rules of the layout.
++type BitLayoutParams struct {
++	// ZeroLenAlign makes a zero-width bit-field raise the alignment of the
++	// struct to the alignment of its declared type (AArch64, ARM).
++	ZeroLenAlign bool
++	// UnnamedAlign makes an unnamed non-zero-width bit-field raise the
++	// alignment of the struct (none of the supported targets).
++	UnnamedAlign bool
++}
++
++// BitLayoutField describes one struct field for BitLayout.
++type BitLayoutField struct {
++	// Size and Align are the size and alignment, in bytes, of the field type.
++	Size, Align uintptr
++	// Bits is 0 for an ordinary field, otherwise the bit-field width. A
++	// zero-width bit-field is expressed by Zero.
++	Bits int
++	// Bit is true for a bit-field (including a zero-width one).
++	Bit bool
++	// Named is false for blank (`_`) bit-fields.
++	Named bool
++}
++
++// BitLayout is the result of ComputeBitLayout.
++type BitLayout struct {
++	// BitOffset is the bit offset from the start of the struct of every field
++	// (a multiple of 8 for ordinary fields).
++	BitOffset []uintptr
++	// RunBase is, for each bit-field, the byte offset of the first byte of
++	// the run of consecutive bit-fields it belongs to, and RunSize the
++	// number of bytes that run covers. They are zero for ordinary fields.
++	RunBase, RunSize []uintptr
++	Size, Align      uintptr
++}
++
++func alignUp(x, a uintptr) uintptr {
++	if a <= 1 {
++		return x
++	}
++	return (x + a - 1) / a * a
++}
++
++// ComputeBitLayout lays out the fields like clang does for a C struct.
++func ComputeBitLayout(fields []BitLayoutField, p BitLayoutParams) BitLayout {
++	n := len(fields)
++	l := BitLayout{
++		BitOffset: make([]uintptr, n),
++		RunBase:   make([]uintptr, n),
++		RunSize:   make([]uintptr, n),
++		Align:     1,
++	}
++	var bits uintptr // current data size in bits
++	runStart := -1
++	closeRun := func(end int) {
++		if runStart < 0 {
++			return
++		}
++		base := l.RunBase[runStart]
++		size := (bits+7)/8 - base
++		for i := runStart; i < end; i++ {
++			l.RunSize[i] = size
++		}
++		runStart = -1
++	}
++	for i, f := range fields {
++		align := f.Align
++		if align == 0 {
++			align = 1
++		}
++		if !f.Bit {
++			closeRun(i)
++			off := alignUp((bits+7)/8, align)
++			l.BitOffset[i] = off * 8
++			bits = (off + f.Size) * 8
++			if align > l.Align {
++				l.Align = align
++			}
++			continue
++		}
++		if runStart < 0 {
++			runStart = i
++			l.RunBase[i] = (bits + 7) / 8
++		} else {
++			l.RunBase[i] = l.RunBase[runStart]
++		}
++		unit := f.Size * 8
++		abits := align * 8
++		w := uintptr(f.Bits)
++		if w == 0 {
++			bits = alignUp(bits, abits)
++			l.BitOffset[i] = bits
++			if p.ZeroLenAlign && align > l.Align {
++				l.Align = align
++			}
++			continue
++		}
++		off := bits
++		if off%abits+w > unit {
++			off = alignUp(off, abits)
++		}
++		l.BitOffset[i] = off
++		bits = off + w
++		if (f.Named || p.UnnamedAlign) && align > l.Align {
++			l.Align = align
++		}
++	}
++	closeRun(n)
++	l.Size = alignUp((bits+7)/8, l.Align)
++	return l
++}
++
++// DefaultBitLayoutParams returns the layout rules clang uses for the target.
++func DefaultBitLayoutParams(goos, goarch string) BitLayoutParams {
++	switch goarch {
++	case "arm":
++		return BitLayoutParams{ZeroLenAlign: true, UnnamedAlign: true}
++	case "arm64":
++		if goos == "darwin" || goos == "ios" {
++			return BitLayoutParams{}
++		}
++		return BitLayoutParams{ZeroLenAlign: true, UnnamedAlign: true}
++	}
++	return BitLayoutParams{}
++}
+diff --git a/ssa/abi/type.go b/ssa/abi/type.go
+index 986193e..df11e7e 100644
+--- a/ssa/abi/type.go
++++ b/ssa/abi/type.go
+@@ -284,6 +284,13 @@ func (b *Builder) IsRegularMemory(t types.Type) bool {
+ 	case *types.Interface:
+ 		return false
+ 	case *types.Struct:
++		for i, n := 0, t.NumFields(); i < n; i++ {
++			// Bit-fields share storage with padding bits, so the whole
++			// struct cannot be compared or hashed as plain memory.
++			if _, ok := abi.LookupStructTag(t.Tag(i), abi.BitFieldTagKey); ok {
++				return false
++			}
++		}
+ 		switch n := t.NumFields(); n {
+ 		case 0:
+ 			return true
+@@ -298,7 +305,7 @@ func (b *Builder) IsRegularMemory(t types.Type) bool {
+ 			for i := 0; i < n; i++ {
+ 				fields[i] = t.Field(i)
+ 			}
+-			offsets := b.Sizes.Offsetsof(fields)
++			offsets := b.structOffsets(t, fields)
+ 			end := b.Size(t)
+ 			for i := 0; i < n; i++ {
+ 				f := fields[i]
+@@ -421,7 +428,7 @@ func (b *Builder) PtrBytes(t types.Type) uintptr {
+ 		if field == -1 {
+ 			return 0
+ 		}
+-		return uintptr(b.Sizes.Offsetsof(fields)[field]) + bytes
++		return uintptr(b.structOffsets(t, fields)[field]) + bytes
+ 	case *types.Map:
+ 		return b.PtrSize
+ 	case *types.Array:
+@@ -587,3 +594,16 @@ func (b *Builder) EqualName(t types.Type) string {
+ 	}
+ 	panic("unsupported equal: " + t.String())
+ }
++
++// StructSizes is implemented by Sizes that know the layout of a whole struct
++// type, whose tags the field list alone does not carry.
++type StructSizes interface {
++	StructOffsetsof(*types.Struct) []int64
++}
++
++func (b *Builder) structOffsets(t *types.Struct, fields []*types.Var) []int64 {
++	if s, ok := b.Sizes.(StructSizes); ok {
++		return s.StructOffsetsof(t)
++	}
++	return b.Sizes.Offsetsof(fields)
++}
+diff --git a/ssa/abitype.go b/ssa/abitype.go
+index 410de68..b505bf6 100644
+--- a/ssa/abitype.go
++++ b/ssa/abitype.go
+@@ -421,11 +421,16 @@ func (b Builder) abiStructFields(t *types.Struct, name string) llvm.Value {
+ }
+ 
+ func (b Builder) abiStructFieldOffsets(t *types.Struct) []int64 {
+-	fields := make([]*types.Var, t.NumFields())
+-	for i := range fields {
+-		fields[i] = t.Field(i)
++	offsets := (*goProgram)(b.Prog).StructOffsetsof(t)
++	if bs := b.Prog.structBits(t); bs != nil {
++		// A bit-field records its bit offset from the start of the struct.
++		for i, info := range bs.infos {
++			if info.bit {
++				offsets[i] = int64(bs.layout.BitOffset[i])
++			}
++		}
+ 	}
+-	return b.Prog.abi.Sizes.Offsetsof(fields)
++	return offsets
+ }
+ 
+ /*
+diff --git a/ssa/bitfield.go b/ssa/bitfield.go
+new file mode 100644
+index 0000000..49f3af1
+--- /dev/null
++++ b/ssa/bitfield.go
+@@ -0,0 +1,441 @@
++/*
++ * Copyright (c) 2026 The XGo Authors (xgo.dev). All rights reserved.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package ssa
++
++import (
++	"go/token"
++	"go/types"
++	"strings"
++
++	"github.com/xgo-dev/llgo/internal/bitfield"
++	"github.com/xgo-dev/llgo/runtime/abi"
++	"github.com/xgo-dev/llvm"
++)
++
++// C bit-fields are declared with a `bits:"N"` struct tag. A struct that has
++// them is laid out like the equivalent C struct. In LLVM, every run of
++// consecutive bit-fields becomes one byte array stored in the element of the
++// run's first field; the other fields of the run get an empty array. That
++// keeps the index of every Go field equal to its LLVM element index. Reading
++// and writing a bit-field loads and stores the few bytes it spans.
++
++type bitFieldInfo struct {
++	bit    bool
++	width  int // zero only for a zero-width bit-field
++	signed bool
++	named  bool
++}
++
++type bitStruct struct {
++	infos  []bitFieldInfo
++	layout abi.BitLayout
++	head   []int // for a bit-field, the index of the first field of its run
++}
++
++// bitSpan locates a bit-field inside its run.
++type bitSpan struct {
++	byteOff int // from the run start
++	shift   int // within the first byte
++	nbytes  int
++}
++
++func (bs *bitStruct) span(idx int) bitSpan {
++	rel := int(bs.layout.BitOffset[idx] - bs.layout.RunBase[idx]*8)
++	w := bs.infos[idx].width
++	sh := rel % 8
++	return bitSpan{rel / 8, sh, (sh + w + 7) / 8}
++}
++
++// SetBitFieldTags registers the struct tags of fields by position. Struct
++// layout queries made by the type checker only see the fields, not their tags.
++func (p Program) SetBitFieldTags(tags map[token.Pos]string) {
++	p.packageSyntax.mu.Lock()
++	defer p.packageSyntax.mu.Unlock()
++	for pos, tag := range tags {
++		if pos.IsValid() {
++			p.packageSyntax.bitFieldTags[pos] = tag
++		}
++	}
++}
++
++func (p Program) registeredBitTag(f *types.Var) string {
++	p.packageSyntax.mu.RLock()
++	defer p.packageSyntax.mu.RUnlock()
++	if len(p.packageSyntax.bitFieldTags) == 0 {
++		return ""
++	}
++	return p.packageSyntax.bitFieldTags[f.Pos()]
++}
++
++func (p Program) bitLayoutParams() abi.BitLayoutParams {
++	return abi.DefaultBitLayoutParams(p.target.effectiveGOOS(), p.target.effectiveGOARCH())
++}
++
++// cAlign64 is the alignment C gives to 64-bit scalars.
++func (p Program) cAlign64() int64 {
++	return int64(p.td.ABITypeAlignment(p.tyInt64()))
++}
++
++func (p *goProgram) bitAlignof(t types.Type) int64 {
++	if b, ok := t.Underlying().(*types.Basic); ok {
++		switch b.Kind() {
++		case types.Int64, types.Uint64, types.Float64:
++			return Program(p).cAlign64()
++		}
++	}
++	return p.Alignof(t)
++}
++
++// structBits returns the bit-field description of st, or nil if it has none.
++func (p Program) structBits(st *types.Struct) *bitStruct {
++	n := st.NumFields()
++	found := false
++	for i := 0; i < n; i++ {
++		if strings.Contains(st.Tag(i), abi.BitFieldTagKey) {
++			found = true
++			break
++		}
++	}
++	if !found {
++		return nil
++	}
++	if v, ok := p.bitStructs.Load(st); ok {
++		bs, _ := v.(*bitStruct)
++		return bs
++	}
++	bs := p.computeBitStruct(st.NumFields(), st.Field, st.Tag)
++	p.bitStructs.Store(st, bs)
++	return bs
++}
++
++func (p Program) computeBitStruct(n int, field func(int) *types.Var, tag func(int) string) *bitStruct {
++	gp := (*goProgram)(p)
++	word := int64(p.GoWordSize())
++	infos := make([]bitFieldInfo, n)
++	fields := make([]abi.BitLayoutField, n)
++	any := false
++	for i := 0; i < n; i++ {
++		f := field(i)
++		spec, present, err := bitfield.Classify(f, tag(i), word)
++		if present && err == nil {
++			any = true
++			infos[i] = bitFieldInfo{bit: true, width: spec.Width, signed: spec.Signed, named: f.Name() != "_"}
++			align := uintptr(spec.Size)
++			if spec.Size == 8 {
++				align = uintptr(p.cAlign64())
++			}
++			fields[i] = abi.BitLayoutField{Size: spec.Size, Align: align, Bits: spec.Width, Bit: true, Named: f.Name() != "_"}
++			continue
++		}
++		t := f.Type()
++		fields[i] = abi.BitLayoutField{Size: uintptr(gp.Sizeof(t)), Align: uintptr(gp.bitAlignof(t))}
++	}
++	if !any {
++		return nil
++	}
++	bs := &bitStruct{infos: infos, head: make([]int, n)}
++	bs.layout = abi.ComputeBitLayout(fields, p.bitLayoutParams())
++	for i := range infos {
++		if infos[i].bit {
++			if i > 0 && infos[i-1].bit {
++				bs.head[i] = bs.head[i-1]
++			} else {
++				bs.head[i] = i
++			}
++		}
++	}
++	return bs
++}
++
++// bitStructOf returns the description for the struct type t, if any.
++func (p Program) bitStructOf(t types.Type) *bitStruct {
++	if st, ok := t.Underlying().(*types.Struct); ok {
++		return p.structBits(st)
++	}
++	return nil
++}
++
++// containsBitStruct tells whether t is, or contains by value, a bit-field struct.
++func (p Program) containsBitStruct(t types.Type) bool {
++	switch u := t.Underlying().(type) {
++	case *types.Struct:
++		if v, ok := p.bitContains.Load(u); ok {
++			return v.(bool)
++		}
++		res := false
++		for i := 0; i < u.NumFields() && !res; i++ {
++			if strings.Contains(u.Tag(i), abi.BitFieldTagKey) {
++				res = true
++			}
++		}
++		for i := 0; i < u.NumFields() && !res; i++ {
++			res = p.containsBitStruct(u.Field(i).Type())
++		}
++		p.bitContains.Store(u, res)
++		return res
++	case *types.Array:
++		return p.containsBitStruct(u.Elem())
++	}
++	return false
++}
++
++// bitSourceLayout computes the source layout of a type holding bit-fields.
++func (p *goProgram) bitSourceLayout(t types.Type) (sourceLayout, bool) {
++	prog := Program(p)
++	switch u := t.Underlying().(type) {
++	case *types.Struct:
++		if !prog.containsBitStruct(u) {
++			return sourceLayout{}, false
++		}
++		if bs := prog.structBits(u); bs != nil {
++			return sourceLayout{int64(bs.layout.Size), int64(bs.layout.Align)}, true
++		}
++		l, _ := p.bitNestedFieldsLayout(u.NumFields(), u.Field)
++		return l, true
++	case *types.Array:
++		if prog.containsBitStruct(u) {
++			elem := sourceLayout{p.Sizeof(u.Elem()), p.Alignof(u.Elem())}
++			return arraySourceLayout(elem, u.Len()), true
++		}
++	}
++	return sourceLayout{}, false
++}
++
++func (p *goProgram) bitNestedFieldsLayout(n int, field func(int) *types.Var) (sourceLayout, []int64) {
++	return aggregateSourceLayout(n, func(i int) sourceLayout {
++		t := field(i).Type()
++		return sourceLayout{p.Sizeof(t), p.Alignof(t)}
++	}, true)
++}
++
++// bitFieldsOffsets computes field offsets for Offsetsof.
++func (p *goProgram) bitFieldsOffsets(fields []*types.Var) ([]int64, bool) {
++	prog := Program(p)
++	if len(fields) == 0 {
++		return nil, false
++	}
++	tags := make([]string, len(fields))
++	have := false
++	for i, f := range fields {
++		tags[i] = prog.registeredBitTag(f)
++		if tags[i] != "" {
++			have = true
++		}
++	}
++	if have {
++		if bs := prog.computeBitStruct(len(fields), func(i int) *types.Var { return fields[i] }, func(i int) string { return tags[i] }); bs != nil {
++			offsets := make([]int64, len(fields))
++			for i := range offsets {
++				offsets[i] = int64(bs.layout.BitOffset[i] / 8)
++			}
++			return offsets, true
++		}
++	}
++	for _, f := range fields {
++		if prog.containsBitStruct(f.Type()) {
++			_, offsets := p.bitNestedFieldsLayout(len(fields), func(i int) *types.Var { return fields[i] })
++			return offsets, true
++		}
++	}
++	return nil, false
++}
++
++// bitStructBody builds the LLVM element types of a bit-field struct.
++func (p Program) bitStructBody(fields []llvm.Type, bs *bitStruct) []llvm.Type {
++	body := make([]llvm.Type, len(fields), len(fields)+1)
++	copy(body, fields)
++	for i, info := range bs.infos {
++		if !info.bit {
++			continue
++		}
++		size := 0
++		if bs.head[i] == i {
++			size = int(bs.layout.RunSize[i])
++		}
++		body[i] = llvm.ArrayType(p.tyInt8(), size)
++	}
++	if a := int(bs.layout.Align); a > 1 {
++		body = append(body, llvm.ArrayType(p.ctx.IntType(a*8), 0))
++	}
++	return body
++}
++
++// bitFieldRefInfo is what a pointer to a bit-field needs to be dereferenced.
++type bitFieldRefInfo struct {
++	st  Type
++	idx int
++	bs  *bitStruct
++}
++
++type bitFieldRefKey struct {
++	st  Type
++	idx int
++}
++
++// bitFieldRef returns a pointer to a bit-field. It is represented by the
++// pointer to the whole struct and can only be loaded from or stored to.
++func (b Builder) bitFieldRef(x Expr, st Type, idx int, bs *bitStruct) Expr {
++	prog := b.Prog
++	key := bitFieldRefKey{st, idx}
++	t, ok := prog.bitRefs[key]
++	if !ok {
++		field := prog.Field(st, idx)
++		t = &aType{prog.tyVoidPtr(), rawType{types.NewPointer(field.raw.Type)}, vkBitFieldRef}
++		if prog.bitRefs == nil {
++			prog.bitRefs = make(map[bitFieldRefKey]Type)
++			prog.bitRefInfos = make(map[Type]*bitFieldRefInfo)
++		}
++		prog.bitRefs[key] = t
++		prog.bitRefInfos[t] = &bitFieldRefInfo{st, idx, bs}
++	}
++	return Expr{x.impl, t}
++}
++
++func (b Builder) bitIntType(nbytes int) llvm.Type {
++	return b.Prog.ctx.IntType(nbytes * 8)
++}
++
++// bitExtract extracts the field from the loaded span.
++func (b Builder) bitExtract(span llvm.Value, sp bitSpan, info bitFieldInfo, dst Type) llvm.Value {
++	bits := sp.nbytes * 8
++	v := span
++	if left := bits - sp.shift - info.width; left != 0 {
++		v = b.impl.CreateShl(v, llvm.ConstInt(v.Type(), uint64(left), false), "")
++	}
++	if right := bits - info.width; right != 0 {
++		if info.signed {
++			v = b.impl.CreateAShr(v, llvm.ConstInt(v.Type(), uint64(right), false), "")
++		} else {
++			v = b.impl.CreateLShr(v, llvm.ConstInt(v.Type(), uint64(right), false), "")
++		}
++	}
++	if dst.kind == vkBool {
++		zero := llvm.ConstInt(v.Type(), 0, false)
++		return llvm.CreateICmp(b.impl, llvm.IntNE, v, zero)
++	}
++	dbits := dst.ll.IntTypeWidth()
++	switch {
++	case bits < dbits:
++		if info.signed {
++			v = b.impl.CreateSExt(v, dst.ll, "")
++		} else {
++			v = b.impl.CreateZExt(v, dst.ll, "")
++		}
++	case bits > dbits:
++		v = b.impl.CreateTrunc(v, dst.ll, "")
++	}
++	return v
++}
++
++func (b Builder) bitRunPtr(ref Expr, info *bitFieldRefInfo, sp bitSpan) llvm.Value {
++	prog := b.Prog
++	run := llvm.CreateStructGEP(b.impl, prog.storageType(info.st), ref.impl, info.bs.head[info.idx])
++	if sp.byteOff == 0 {
++		return run
++	}
++	off := llvm.ConstInt(prog.ctx.Int32Type(), uint64(sp.byteOff), false)
++	return llvm.CreateInBoundsGEP(b.impl, prog.tyInt8(), run, []llvm.Value{off})
++}
++
++func (b Builder) loadBitField(ref Expr) Expr {
++	prog := b.Prog
++	info := prog.bitRefInfos[ref.Type]
++	bi := info.bs.infos[info.idx]
++	dst := prog.Field(info.st, info.idx)
++	sp := info.bs.span(info.idx)
++	ptr := b.bitRunPtr(ref, info, sp)
++	ld := llvm.CreateLoad(b.impl, b.bitIntType(sp.nbytes), ptr)
++	ld.SetAlignment(1)
++	return Expr{b.bitExtract(ld, sp, bi, dst), prog.withoutNativeStorage(dst)}
++}
++
++func (b Builder) storeBitField(ref, val Expr) Expr {
++	prog := b.Prog
++	info := prog.bitRefInfos[ref.Type]
++	bi := info.bs.infos[info.idx]
++	val = checkExpr(val, ref.raw.Type.(*types.Pointer).Elem(), b)
++	sp := info.bs.span(info.idx)
++	ptr := b.bitRunPtr(ref, info, sp)
++	it := b.bitIntType(sp.nbytes)
++	bits := sp.nbytes * 8
++	v := val.impl
++	if val.kind == vkBool {
++		v = b.impl.CreateZExt(v, it, "")
++	} else if dbits := v.Type().IntTypeWidth(); dbits < bits {
++		v = b.impl.CreateZExt(v, it, "")
++	} else if dbits > bits {
++		v = b.impl.CreateTrunc(v, it, "")
++	}
++	mask := ^uint64(0)
++	if bi.width < 64 {
++		mask = uint64(1)<<uint(bi.width) - 1
++	}
++	mask &= ^uint64(0) >> uint(64-bits)
++	v = b.impl.CreateAnd(v, llvm.ConstInt(it, mask, false), "")
++	if sp.shift != 0 {
++		v = b.impl.CreateShl(v, llvm.ConstInt(it, uint64(sp.shift), false), "")
++	}
++	keep := ^(mask << uint(sp.shift)) & (^uint64(0) >> uint(64-bits))
++	old := llvm.CreateLoad(b.impl, it, ptr)
++	old.SetAlignment(1)
++	merged := b.impl.CreateAnd(old, llvm.ConstInt(it, keep, false), "")
++	merged = b.impl.CreateOr(merged, v, "")
++	st := b.impl.CreateStore(merged, ptr)
++	st.SetAlignment(1)
++	return Expr{st, prog.Void()}
++}
++
++// bitFieldOfValue reads a bit-field from a struct value.
++func (b Builder) bitFieldOfValue(x Expr, idx int, bs *bitStruct) Expr {
++	prog := b.Prog
++	dst := prog.Field(x.Type, idx)
++	sp := bs.span(idx)
++	run := b.impl.CreateExtractValue(x.impl, bs.head[idx], "")
++	it := b.bitIntType(sp.nbytes)
++	var span llvm.Value
++	for k := 0; k < sp.nbytes; k++ {
++		by := b.impl.CreateExtractValue(run, sp.byteOff+k, "")
++		if sp.nbytes > 1 {
++			by = b.impl.CreateZExt(by, it, "")
++			if k > 0 {
++				by = b.impl.CreateShl(by, llvm.ConstInt(it, uint64(8*k), false), "")
++			}
++		}
++		if k == 0 {
++			span = by
++		} else {
++			span = b.impl.CreateOr(span, by, "")
++		}
++	}
++	return Expr{b.bitExtract(span, sp, bs.infos[idx], dst), dst}
++}
++
++// StructOffsetsof returns the field offsets of a struct type in bytes.
++func (p *goProgram) StructOffsetsof(t *types.Struct) []int64 {
++	if bs := Program(p).structBits(t); bs != nil {
++		offsets := make([]int64, t.NumFields())
++		for i := range offsets {
++			offsets[i] = int64(bs.layout.BitOffset[i] / 8)
++		}
++		return offsets
++	}
++	fields := make([]*types.Var, t.NumFields())
++	for i := range fields {
++		fields[i] = t.Field(i)
++	}
++	return p.Offsetsof(fields)
++}
+diff --git a/ssa/datastruct.go b/ssa/datastruct.go
+index b40002d..b2e6b68 100644
+--- a/ssa/datastruct.go
++++ b/ssa/datastruct.go
+@@ -49,6 +49,9 @@ func (b Builder) FieldAddr(x Expr, idx int) Expr {
+ 	prog := b.Prog
+ 	b.assertStaticNilDeref(x)
+ 	tstruc := prog.Elem(x.Type)
++	if bs := prog.bitStructOf(tstruc.raw.Type); bs != nil && bs.infos[idx].bit {
++		return b.bitFieldRef(x, tstruc, idx, bs)
++	}
+ 	telem := prog.Field(tstruc, idx)
+ 	pt := prog.Pointer(telem)
+ 	return Expr{llvm.CreateStructGEP(b.impl, prog.storageType(tstruc), x.impl, idx), pt}
+@@ -65,6 +68,9 @@ func (b Builder) getField(x Expr, idx int) Expr {
+ 		storage := b.Prog.rawType(x.RawType().Underlying())
+ 		return b.getField(Expr{b.simdToStorage(x.impl, x.Type), storage}, idx)
+ 	}
++	if bs := b.Prog.bitStructOf(x.raw.Type); bs != nil && bs.infos[idx].bit {
++		return b.bitFieldOfValue(x, idx, bs)
++	}
+ 	tfld := b.Prog.Field(x.Type, idx)
+ 	fld := llvm.CreateExtractValue(b.impl, x.impl, idx)
+ 	fld = b.unwrapStructField(x.Type, idx, fld)
+diff --git a/ssa/expr.go b/ssa/expr.go
+index 5efa41a..9c632ae 100644
+--- a/ssa/expr.go
++++ b/ssa/expr.go
+@@ -205,6 +205,10 @@ func (p Program) Zero(t Type) Expr {
+ 	case *types.Pointer, *types.Signature, *types.Chan:
+ 		return Expr{llvm.ConstNull(t.ll), t}
+ 	case *types.Struct:
++		if p.structBits(u) != nil {
++			ret = llvm.ConstNull(t.ll)
++			break
++		}
+ 		n := u.NumFields()
+ 		flds := make([]llvm.Value, n)
+ 		for i := 0; i < n; i++ {
+diff --git a/ssa/memory.go b/ssa/memory.go
+index 703c54a..0e1953a 100644
+--- a/ssa/memory.go
++++ b/ssa/memory.go
+@@ -562,6 +562,9 @@ func (b Builder) Load(ptr Expr) Expr {
+ 	if ptr.kind == vkPyVarRef {
+ 		return b.pyLoad(ptr)
+ 	}
++	if ptr.kind == vkBitFieldRef {
++		return b.loadBitField(ptr)
++	}
+ 	b.assertStaticNilDeref(ptr)
+ 	storageType := b.Prog.Elem(ptr.Type)
+ 	telem := b.Prog.withoutNativeStorage(storageType)
+@@ -585,6 +588,9 @@ func (b Builder) Load(ptr Expr) Expr {
+ func (b Builder) Store(ptr, val Expr) Expr {
+ 	raw := ptr.raw.Type
+ 	dbgInstrf("Store %v, %v, %v\n", raw, ptr.impl, val.impl)
++	if ptr.kind == vkBitFieldRef {
++		return b.storeBitField(ptr, val)
++	}
+ 	storageType := b.Prog.Elem(ptr.Type)
+ 	if storageType.kind == vkFuncPtr && val.kind == vkClosure {
+ 		// The raw signature alone does not distinguish a C pointer slot from
+diff --git a/ssa/package.go b/ssa/package.go
+index 54fbb8d..24a98a2 100644
+--- a/ssa/package.go
++++ b/ssa/package.go
+@@ -25,6 +25,7 @@ import (
+ 	"maps"
+ 	"runtime"
+ 	"strconv"
++	"sync"
+ 	"unsafe"
+ 
+ 	"github.com/xgo-dev/llgo/internal/env"
+@@ -119,6 +120,11 @@ func Initialize(flags InitFlags) {
+ // -----------------------------------------------------------------------------
+ 
+ type aProgram struct {
++	bitStructs  sync.Map // *types.Struct -> *bitStruct
++	bitContains sync.Map // *types.Struct -> bool
++	bitRefs     map[bitFieldRefKey]Type
++	bitRefInfos map[Type]*bitFieldRefInfo
++
+ 	ctx      llvm.Context
+ 	funcPtrs map[types.Type]Type
+ 	typs     typeutil.Map // rawType -> Type
+diff --git a/ssa/package_syntax.go b/ssa/package_syntax.go
+index 9ffd846..a79f989 100644
+--- a/ssa/package_syntax.go
++++ b/ssa/package_syntax.go
+@@ -40,6 +40,7 @@ type packageSyntaxData struct {
+ 	nativeTypes           []nativeTypeDecl
+ 	nativeStructFields    map[token.Pos]bool
+ 	nativeStructVars      map[*types.Var]bool
++	bitFieldTags          map[token.Pos]string
+ }
+ 
+ func newPackageSyntaxData() *packageSyntaxData {
+@@ -53,6 +54,7 @@ func newPackageSyntaxData() *packageSyntaxData {
+ 		typeCallConvs:        make(map[string]CallConv),
+ 		nativeStructFields:   make(map[token.Pos]bool),
+ 		nativeStructVars:     make(map[*types.Var]bool),
++		bitFieldTags:         make(map[token.Pos]string),
+ 	}
+ }
+ 
+diff --git a/ssa/type.go b/ssa/type.go
+index 5500e30..c0cebd7 100644
+--- a/ssa/type.go
++++ b/ssa/type.go
+@@ -61,6 +61,7 @@ const (
+ 	vkStruct
+ 	vkSIMD
+ 	vkChan
++	vkBitFieldRef // pointer to a C bit-field; only valid as an operand of Load and Store
+ )
+ 
+ // -----------------------------------------------------------------------------
+@@ -100,6 +101,9 @@ func (p *goProgram) Alignof(T types.Type) int64 {
+ }
+ 
+ func (p *goProgram) goAlignof(T types.Type) int64 {
++	if layout, ok := p.bitSourceLayout(T); ok {
++		return layout.align
++	}
+ 	if layout, ok := p.hostLayout(T); ok {
+ 		return layout.align
+ 	}
+@@ -136,6 +140,9 @@ func (p *goProgram) Offsetsof(fields []*types.Var) (ret []int64) {
+ 	if abi.IsClosureFields(fields) {
+ 		return []int64{0, ptrSize}
+ 	}
++	if offsets, ok := p.bitFieldsOffsets(fields); ok {
++		return offsets
++	}
+ 	if _, offsets, ok := p.vectorStructLayout(fields, native); ok {
+ 		return offsets
+ 	}
+@@ -159,6 +166,9 @@ func (p *goProgram) Sizeof(T types.Type) int64 {
+ }
+ 
+ func (p *goProgram) goSizeof(T types.Type) int64 {
++	if layout, ok := p.bitSourceLayout(T); ok {
++		return layout.size
++	}
+ 	if layout, ok := p.hostLayout(T); ok {
+ 		return layout.size
+ 	}
+diff --git a/ssa/type_layout.go b/ssa/type_layout.go
+index 8d7b8f3..285b202 100644
+--- a/ssa/type_layout.go
++++ b/ssa/type_layout.go
+@@ -73,6 +73,9 @@ func (p Program) structLayout(typ Type) (structLayout, bool) {
+ func (p Program) toLLVMStructBody(raw *types.Struct, native bool) ([]llvm.Type, *structLayout) {
+ 	host := hasHostLayout(raw)
+ 	fields := p.toLLVMFields(raw, native)
++	if bs := p.structBits(raw); bs != nil {
++		return p.bitStructBody(fields, bs), nil
++	}
+ 	goarch := p.target.effectiveGOARCH()
+ 	if native || len(fields) == 0 {
+ 		return fields, nil

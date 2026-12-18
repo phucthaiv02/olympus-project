@@ -1,0 +1,1621 @@
+ doc/changes/generic-conversion.bugfix.rst          |   1 +
+ jpype/_jgeneric.py                                 | 217 ++++++++++++
+ native/CMakeLists.txt                              |   1 +
+ native/common/include/jp_generics.h                |  75 +++++
+ native/common/include/jp_match.h                   |   3 +
+ native/common/include/jp_method.h                  |  12 +
+ native/common/jp_field.cpp                         |  14 +
+ native/common/jp_generics.cpp                      |  92 ++++++
+ native/common/jp_method.cpp                        |  90 ++++-
+ native/common/jp_methoddispatch.cpp                |  12 +
+ native/common/jp_proxy.cpp                         |  12 +-
+ .../src/main/java/org/jpype/JPypeGenerics.java     | 364 +++++++++++++++++++++
+ .../src/main/java/org/jpype/proxy/JPypeProxy.java  |  20 +-
+ native/python/pyjp_module.cpp                      |  38 +++
+ test/harness/jpype/generics/Sink.java              | 259 +++++++++++++++
+ test/jpypetest/test_generic_conversion.py          | 122 +++++++
+ 16 files changed, 1326 insertions(+), 6 deletions(-)
+diff --git a/doc/changes/generic-conversion.bugfix.rst b/doc/changes/generic-conversion.bugfix.rst
+new file mode 100644
+index 0000000..776050f
+--- /dev/null
++++ b/doc/changes/generic-conversion.bugfix.rst
+@@ -0,0 +1 @@
++Python values passed to Java types with declared type arguments, such as ``List<Integer>``, ``Map<String, List<Short>>`` or ``Function<Integer, Integer>``, are now converted according to those type arguments instead of being boxed as ``Long``/``Double``.  This applies to method and constructor arguments (including varargs), field assignments, the return values of Python callables used as functional interfaces and the return values of ``@JImplements`` classes.  Type variables are resolved from the receiver or the implemented interface.
+diff --git a/jpype/_jgeneric.py b/jpype/_jgeneric.py
+new file mode 100644
+index 0000000..c2f450f
+--- /dev/null
++++ b/jpype/_jgeneric.py
+@@ -0,0 +1,217 @@
++# *****************************************************************************
++#
++#   Licensed under the Apache License, Version 2.0 (the "License");
++#   you may not use this file except in compliance with the License.
++#   You may obtain a copy of the License at
++#
++#       http://www.apache.org/licenses/LICENSE-2.0
++#
++#   Unless required by applicable law or agreed to in writing, software
++#   distributed under the License is distributed on an "AS IS" BASIS,
++#   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++#   See the License for the specific language governing permissions and
++#   limitations under the License.
++#
++#   See NOTICE file for details.
++#
++# *****************************************************************************
++""" Conversion of Python values according to declared Java generic types.
++
++When a Python value is passed to a Java parameter, field or return such as
++``List<Integer>`` the elements, keys, values and callable results must be
++converted using the type arguments, as if they were passed directly to a
++parameter of that type.  The declared types are resolved on the Java side
++(``org.jpype.JPypeGenerics``) into ``Node`` trees; this module walks the tree.
++
++These functions are called from the native layer.
++"""
++from collections.abc import Mapping, Sequence, Set
++
++import _jpype
++from . import _jclass
++
++_JObject = _jpype._JObject
++_JClass = _jpype._JClass
++_JProxy = _jpype._JProxy
++_convertTo = _jpype._convertTo
++
++_classes = {}
++
++
++def _generics():
++    return _jclass.JClass("org.jpype.JPypeGenerics")
++
++
++def _cls(name):
++    try:
++        return _classes[name]
++    except KeyError:
++        c = _classes[name] = _jclass.JClass(name).class_
++        return c
++
++
++def _isJava(obj):
++    return isinstance(obj, (_JObject, _JClass))
++
++
++def _candidate(obj):
++    return obj is not None and not _isJava(obj)
++
++
++def needs(executable):
++    return bool(_generics().needsResolution(executable))
++
++
++def convert_args(executable, receiver, args, first, count, indirect):
++    """ Convert the arguments of a call.
++
++    Args:
++      executable: the java.lang.reflect.Method or Constructor
++      receiver: the object receiving the call or None
++      args: tuple of arguments starting at parameter ``first``
++      first: index of the first argument in the parameter list
++      count: total number of entries in the native parameter list
++      indirect: true if arguments past the last parameter are varargs
++
++    Returns:
++      A tuple with the converted arguments.
++    """
++    cls = None
++    if receiver is not None:
++        try:
++            cls = receiver.getClass()
++        except Exception:  # pragma: no cover
++            cls = None
++    nodes = _generics().resolveParameters(executable, cls)
++    if nodes is None:
++        return args
++    n = len(nodes)
++    shift = count - n
++    out = list(args)
++    for j, value in enumerate(args):
++        if not _candidate(value):
++            continue
++        g = first + j - shift
++        node = None
++        if indirect and g >= n - 1:
++            last = nodes[n - 1]
++            if last is not None:
++                node = last.component
++        elif 0 <= g < n:
++            node = nodes[g]
++        if node is not None:
++            out[j] = convert(value, node)
++    return tuple(out)
++
++
++def convert_field(field, receiver, value):
++    cls = None
++    if receiver is not None:
++        try:
++            cls = receiver.getClass()
++        except Exception:  # pragma: no cover
++            cls = None
++    node = _generics().resolveField(field, cls)
++    if node is None:
++        return value
++    return convert(value, node)
++
++
++def convert(obj, node):
++    """ Convert a Python value to the type described by node.
++
++    Java objects and None are passed on unchanged.  If the value is not
++    one that can be converted using the type arguments it is converted as
++    it would be without them.
++    """
++    if not _candidate(obj):
++        return obj
++    raw = node.raw
++    component = node.component
++    if component is not None:
++        try:
++            return _convertArray(obj, raw, component)
++        except TypeError:
++            return _convertTo(raw, obj)
++    args = node.args
++    if isinstance(obj, _JProxy):
++        return _convertTo(raw, obj)
++    kind = _collectionKind(obj, node)
++    if kind is not None:
++        # Elements that cannot be converted by the type arguments are
++        # handled as they would have been without them.
++        if args is None:
++            # Raw types use Object for their type arguments.
++            args = [_generics().objectNode()] * len(raw.getTypeParameters())
++        try:
++            return _convertCollection(obj, kind, args)
++        except TypeError:
++            return _convertTo(raw, obj)
++    if callable(obj) and not isinstance(obj, (str, Mapping, Set, Sequence)):
++        ret = node.functionalReturn()
++        if ret is not None:
++            return _convertTo(raw, _wrapCallable(obj, ret))
++    return _convertTo(raw, obj)
++
++
++def _collectionKind(obj, node):
++    """ Determine which Java collection a Python collection becomes."""
++    if isinstance(obj, (str, _JProxy)):
++        return None
++    raw = node.raw
++    n = len(node.args) if node.args is not None else len(raw.getTypeParameters())
++    if isinstance(obj, Mapping):
++        if n == 2 and raw.isAssignableFrom(_cls("java.util.LinkedHashMap")):
++            return "java.util.LinkedHashMap"
++    elif isinstance(obj, Set):
++        if n == 1 and raw.isAssignableFrom(_cls("java.util.LinkedHashSet")):
++            return "java.util.LinkedHashSet"
++    elif isinstance(obj, Sequence):
++        if n == 1 and raw.isAssignableFrom(_cls("java.util.ArrayList")):
++            return "java.util.ArrayList"
++    return None
++
++
++def _convertCollection(obj, kind, args):
++    out = _jclass.JClass(kind)()
++    if isinstance(obj, Mapping):
++        for k, v in obj.items():
++            out.put(convert(k, args[0]), convert(v, args[1]))
++    else:
++        for v in obj:
++            out.add(convert(v, args[0]))
++    return out
++
++
++def can_match(executable, param, count, component, obj):
++    """ Check if a Python collection can be passed to a parameter by
++    converting it according to the type arguments of the declared type."""
++    nodes = _generics().resolveParameters(executable, None)
++    if nodes is None:
++        return False
++    g = param - (count - len(nodes))
++    if not 0 <= g < len(nodes):
++        return False
++    node = nodes[g]
++    if node is not None and component:
++        node = node.component
++    if node is None:
++        return False
++    return node.args is not None and _collectionKind(obj, node) is not None
++
++
++def _wrapCallable(func, ret):
++    def wrapper(*args):
++        return convert(func(*args), ret)
++    return wrapper
++
++
++def _convertArray(obj, raw, component):
++    if isinstance(obj, str) or not isinstance(obj, Sequence):
++        return _convertTo(raw, obj)
++    items = [convert(v, component) for v in obj]
++    arr = _jclass.JClass("java.lang.reflect.Array").newInstance(
++        raw.getComponentType(), len(items))
++    for i, v in enumerate(items):
++        arr[i] = v
++    return arr
+diff --git a/native/CMakeLists.txt b/native/CMakeLists.txt
+index 100fc09..5939058 100644
+--- a/native/CMakeLists.txt
++++ b/native/CMakeLists.txt
+@@ -27,6 +27,7 @@ set(JPYPE_NATIVE_SRC
+         common/jp_field.cpp
+         common/jp_floattype.cpp
+         common/jp_functional.cpp
++        common/jp_generics.cpp
+         common/jp_gc.cpp
+         common/jp_inttype.cpp
+         common/jp_javaframe.cpp
+diff --git a/native/common/include/jp_generics.h b/native/common/include/jp_generics.h
+new file mode 100644
+index 0000000..84ee7b0
+--- /dev/null
++++ b/native/common/include/jp_generics.h
+@@ -0,0 +1,75 @@
++/*****************************************************************************
++   Licensed under the Apache License, Version 2.0 (the "License");
++   you may not use this file except in compliance with the License.
++   You may obtain a copy of the License at
++
++		http://www.apache.org/licenses/LICENSE-2.0
++
++   Unless required by applicable law or agreed to in writing, software
++   distributed under the License is distributed on an "AS IS" BASIS,
++   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++   See the License for the specific language governing permissions and
++   limitations under the License.
++
++   See NOTICE file for details.
++ *****************************************************************************/
++#ifndef _JP_GENERICS_H_
++#define _JP_GENERICS_H_
++
++/** Support for converting Python values according to the declared generic
++ * type of the Java parameter, field or return that receives them.
++ *
++ * The resolution of the declared types is done in Java (org.jpype.JPypeGenerics)
++ * and the conversion of the values in Python (jpype._jgeneric).
++ */
++namespace JPGenerics
++{
++
++/** Wrap a Java object as a Python object. */
++JPPyObject wrap(JPJavaFrame& frame, jobject obj);
++
++/** Check if a Python object is a candidate for generic conversion.
++ *
++ * Java objects and None are passed on unchanged.
++ */
++bool isCandidate(PyObject* obj);
++
++/** Check if an executable has parameters that need generic conversion. */
++bool needsResolution(JPJavaFrame& frame, jobject executable);
++
++/** Check if a Python collection can be converted to a parameter.
++ *
++ * @param param is the index in the parameter list.
++ * @param count is the length of the parameter list.
++ * @param component is true to check the component of a varargs array.
++ */
++bool canMatch(JPJavaFrame& frame, jobject executable, size_t param, size_t count,
++		bool component, PyObject* value);
++
++/** Convert a value by the resolved generic type.
++ *
++ * @param value is the Python value.
++ * @param node is a org.jpype.JPypeGenerics.Node
++ * @return the converted value.
++ */
++JPPyObject convert(JPJavaFrame& frame, PyObject* value, jobject node);
++
++/** Convert the arguments of a call.
++ *
++ * @param executable is the method or constructor.
++ * @param receiver is the object receiving the call or null.
++ * @param args is a tuple of the arguments that map to the Java parameters.
++ * @param first is the index of the first of the args in the parameter list.
++ * @param count is the length of the parameter list.
++ * @param indirect is true if the trailing arguments are packed into varargs.
++ * @return a tuple of the same length as args.
++ */
++JPPyObject convertArgs(JPJavaFrame& frame, jobject executable, PyObject* receiver,
++		PyObject* args, size_t first, size_t count, bool indirect);
++
++/** Convert a value to be assigned to a field. */
++JPPyObject convertField(JPJavaFrame& frame, jobject field, jobject receiver, PyObject* value);
++
++}
++
++#endif
+diff --git a/native/common/include/jp_match.h b/native/common/include/jp_match.h
+index 672f115..c0f86bd 100644
+--- a/native/common/include/jp_match.h
++++ b/native/common/include/jp_match.h
+@@ -92,6 +92,9 @@ public:
+ 	std::vector<JPMatch> m_Arguments;
+ 	JPMatch::Type m_Type;
+ 	bool m_IsVarIndirect;
++	/** True if an argument was matched only by converting it with the type
++	 * arguments of the declared type.  Such matches lose to other overloads. */
++	bool m_IsGeneric{false};
+ 	char m_Offset;
+ 	char m_Skip;
+ 	long m_Hash{-1};
+diff --git a/native/common/include/jp_method.h b/native/common/include/jp_method.h
+index b0c3068..4600b59 100644
+--- a/native/common/include/jp_method.h
++++ b/native/common/include/jp_method.h
+@@ -92,6 +92,14 @@ public:
+ 	string matchReport(JPPyObjectVector& args);
+ 	bool checkMoreSpecificThan(JPMethod* other) const;
+ 
++	/** Check if a Python value can be converted to a parameter using its
++	 * declared type arguments, though not by its class alone.
++	 *
++	 * @param param is the index in the parameter list.
++	 * @param component is true to check the component of a varargs array.
++	 */
++	bool matchGeneric(JPJavaFrame &frame, size_t param, bool component, PyObject* obj);
++
+ 	jobject getJava()
+ 	{
+ 		return m_Method.get();
+@@ -102,6 +110,8 @@ public:
+ private:
+ 	void packArgs(JPJavaFrame &frame, JPMethodMatch &match, vector<jvalue> &v, JPPyObjectVector &arg);
+ 	void ensureTypeCache();
++	bool isGeneric(JPJavaFrame &frame);
++	JPPyObject convertGenerics(JPJavaFrame &frame, JPMethodMatch &match, JPPyObjectVector &arg);
+ 
+ 	JPMethod(const JPMethod& o);
+ 
+@@ -115,6 +125,8 @@ private:
+ 	JPMethodList             m_MoreSpecificOverloads;
+ 	jint                     m_Modifiers{};
+ 	long                     m_Hash{-1};
++	// 0 = unknown, 1 = no generic parameters, 2 = has generic parameters
++	int                      m_Generic{0};
+ } ;
+ 
+ #endif // _JPMETHOD_H_
+diff --git a/native/common/jp_field.cpp b/native/common/jp_field.cpp
+index fa1d8dc..8d837a1 100644
+--- a/native/common/jp_field.cpp
++++ b/native/common/jp_field.cpp
+@@ -15,6 +15,8 @@
+  *****************************************************************************/
+ #include "jpype.h"
+ #include "jp_field.h"
++#include "pyjp.h"
++#include "jp_generics.h"
+ 
+ JPField::JPField(JPJavaFrame& frame,
+ 		JPClass* cls,
+@@ -47,6 +49,12 @@ void JPField::setStaticField(PyObject *pyobj)
+ {
+ 	JP_TRACE_IN("JPField::setStaticAttribute");
+ 	JPJavaFrame frame = JPJavaFrame::outer();
++	if (!m_Type->isPrimitive() && JPGenerics::isCandidate(pyobj))
++	{
++		JPPyObject conv = JPGenerics::convertField(frame, m_Field.get(), nullptr, pyobj);
++		m_Type->setStaticField(frame, m_Class->getJavaClass(), m_FieldID, conv.get());
++		return;
++	}
+ 	m_Type->setStaticField(frame, m_Class->getJavaClass(), m_FieldID, pyobj);
+ 	JP_TRACE_OUT;
+ }
+@@ -65,6 +73,12 @@ void JPField::setField(jobject inst, PyObject *pyobj)
+ {
+ 	JP_TRACE_IN("JPField::setAttribute");
+ 	JPJavaFrame frame = JPJavaFrame::outer();
++	if (!m_Type->isPrimitive() && JPGenerics::isCandidate(pyobj))
++	{
++		JPPyObject conv = JPGenerics::convertField(frame, m_Field.get(), inst, pyobj);
++		m_Type->setField(frame, inst, m_FieldID, conv.get());
++		return;
++	}
+ 	m_Type->setField(frame, inst, m_FieldID, pyobj);
+ 	JP_TRACE_OUT;
+ }
+diff --git a/native/common/jp_generics.cpp b/native/common/jp_generics.cpp
+new file mode 100644
+index 0000000..a1e5118
+--- /dev/null
++++ b/native/common/jp_generics.cpp
+@@ -0,0 +1,92 @@
++/*****************************************************************************
++   Licensed under the Apache License, Version 2.0 (the "License");
++   you may not use this file except in compliance with the License.
++   You may obtain a copy of the License at
++
++		http://www.apache.org/licenses/LICENSE-2.0
++
++   Unless required by applicable law or agreed to in writing, software
++   distributed under the License is distributed on an "AS IS" BASIS,
++   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++   See the License for the specific language governing permissions and
++   limitations under the License.
++
++   See NOTICE file for details.
++ *****************************************************************************/
++#include "jpype.h"
++#include "pyjp.h"
++#include "jp_generics.h"
++
++namespace JPGenerics
++{
++
++static JPPyObject hook(const char* name)
++{
++	JPPyObject mod = JPPyObject::call(PyImport_ImportModule("jpype._jgeneric"));
++	return JPPyObject::call(PyObject_GetAttrString(mod.get(), name));
++}
++
++JPPyObject wrap(JPJavaFrame& frame, jobject obj)
++{
++	if (obj == nullptr)
++		return JPPyObject::use(Py_None);
++	JPClass* cls = frame.findClassForObject(obj);
++	jvalue v;
++	v.l = obj;
++	return cls->convertToPythonObject(frame, v, false);
++}
++
++bool isCandidate(PyObject* obj)
++{
++	return obj != Py_None && PyJPValue_getJPClass(obj) == nullptr;
++}
++
++bool needsResolution(JPJavaFrame& frame, jobject executable)
++{
++	JPPyObject fn = hook("needs");
++	JPPyObject ex = wrap(frame, executable);
++	JPPyObject res = JPPyObject::call(PyObject_CallFunctionObjArgs(fn.get(), ex.get(), nullptr));
++	return PyObject_IsTrue(res.get()) == 1;
++}
++
++bool canMatch(JPJavaFrame& frame, jobject executable, size_t param, size_t count,
++		bool component, PyObject* value)
++{
++	JPPyObject fn = hook("can_match");
++	JPPyObject ex = wrap(frame, executable);
++	JPPyObject p = JPPyObject::call(PyLong_FromSize_t(param));
++	JPPyObject c = JPPyObject::call(PyLong_FromSize_t(count));
++	JPPyObject comp = JPPyObject::use(component ? Py_True : Py_False);
++	JPPyObject res = JPPyObject::call(PyObject_CallFunctionObjArgs(fn.get(), ex.get(),
++			p.get(), c.get(), comp.get(), value, nullptr));
++	return PyObject_IsTrue(res.get()) == 1;
++}
++
++JPPyObject convert(JPJavaFrame& frame, PyObject* value, jobject node)
++{
++	JPPyObject fn = hook("convert");
++	JPPyObject n = wrap(frame, node);
++	return JPPyObject::call(PyObject_CallFunctionObjArgs(fn.get(), value, n.get(), nullptr));
++}
++
++JPPyObject convertArgs(JPJavaFrame& frame, jobject executable, PyObject* receiver,
++		PyObject* args, size_t first, size_t count, bool indirect)
++{
++	JPPyObject fn = hook("convert_args");
++	JPPyObject ex = wrap(frame, executable);
++	JPPyObject f = JPPyObject::call(PyLong_FromSize_t(first));
++	JPPyObject c = JPPyObject::call(PyLong_FromSize_t(count));
++	JPPyObject i = JPPyObject::use(indirect ? Py_True : Py_False);
++	return JPPyObject::call(PyObject_CallFunctionObjArgs(fn.get(), ex.get(),
++			receiver == nullptr ? Py_None : receiver, args, f.get(), c.get(), i.get(), nullptr));
++}
++
++JPPyObject convertField(JPJavaFrame& frame, jobject field, jobject receiver, PyObject* value)
++{
++	JPPyObject fn = hook("convert_field");
++	JPPyObject f = wrap(frame, field);
++	JPPyObject r = wrap(frame, receiver);
++	return JPPyObject::call(PyObject_CallFunctionObjArgs(fn.get(), f.get(), r.get(), value, nullptr));
++}
++
++}
+diff --git a/native/common/jp_method.cpp b/native/common/jp_method.cpp
+index 4209509..d24cc31 100644
+--- a/native/common/jp_method.cpp
++++ b/native/common/jp_method.cpp
+@@ -17,6 +17,7 @@
+ #include "jp_arrayclass.h"
+ #include "jp_method.h"
+ #include "pyjp.h"
++#include "jp_generics.h"
+ 
+ JPMethod::JPMethod(JPJavaFrame& frame,
+ 		JPClass* claz,
+@@ -51,7 +52,7 @@ string JPMethod::toString() const
+ 	return m_Name;
+ }
+ 
+-JPMatch::Type matchVars(JPJavaFrame &frame, JPMethodMatch& match, JPPyObjectVector &arg, size_t start, JPClass *vartype)
++JPMatch::Type matchVars(JPJavaFrame &frame, JPMethod* method, JPMethodMatch& match, JPPyObjectVector &arg, size_t start, size_t param, JPClass *vartype)
+ {
+ 	JP_TRACE_IN("JPMethod::matchVars");
+ 	auto *arraytype = dynamic_cast<JPArrayClass*>( vartype);
+@@ -63,6 +64,12 @@ JPMatch::Type matchVars(JPJavaFrame &frame, JPMethodMatch& match, JPPyObjectVect
+ 	{
+ 		JPMatch::Type quality = type->findJavaConversion(match[i]);
+ 
++		if (quality < JPMatch::_implicit && method->matchGeneric(frame, param, true, arg[i]))
++		{
++			quality = match[i].type = JPMatch::_implicit;
++			match.m_IsGeneric = true;
++		}
++
+ 		if (quality < JPMatch::_implicit)
+ 		{
+ 			return JPMatch::_none;
+@@ -87,6 +94,7 @@ JPMatch::Type JPMethod::matches(JPJavaFrame &frame, JPMethodMatch& methodMatch,
+ 	methodMatch.m_Offset = 0;
+ 	methodMatch.m_Skip = 0;
+ 	methodMatch.m_IsVarIndirect = false;
++	methodMatch.m_IsGeneric = false;
+ 	methodMatch.m_Type = JPMatch::_exact;
+ 
+ 	size_t len = arg.size();
+@@ -137,7 +145,7 @@ JPMatch::Type JPMethod::matches(JPJavaFrame &frame, JPMethodMatch& methodMatch,
+ 		if (methodMatch.m_Type < JPMatch::_implicit && len >= tlen)
+ 		{
+ 			// Must match the array type
+-			methodMatch.m_Type = matchVars(frame, methodMatch, arg, tlen - 1 + methodMatch.m_Offset, type);
++			methodMatch.m_Type = matchVars(frame, this, methodMatch, arg, tlen - 1 + methodMatch.m_Offset, tlen - 1, type);
+ 			methodMatch.m_IsVarIndirect = true;
+ 			JP_TRACE("Indirect vargs", methodMatch.m_Type);
+ 		} else if (len < tlen)
+@@ -160,6 +168,11 @@ JPMatch::Type JPMethod::matches(JPJavaFrame &frame, JPMethodMatch& methodMatch,
+ 		size_t j = i + methodMatch.m_Offset;
+ 		JPClass *type = m_ParameterTypes[i];
+ 		JPMatch::Type ematch = type->findJavaConversion(methodMatch.m_Arguments[j]);
++		if (ematch < JPMatch::_implicit && matchGeneric(frame, i, false, arg[j]))
++		{
++			ematch = methodMatch.m_Arguments[j].type = JPMatch::_implicit;
++			methodMatch.m_IsGeneric = true;
++		}
+ 		JP_TRACE("Result", ematch);
+ 		if (ematch < methodMatch.m_Type)
+ 		{
+@@ -175,6 +188,52 @@ JPMatch::Type JPMethod::matches(JPJavaFrame &frame, JPMethodMatch& methodMatch,
+ 	JP_TRACE_OUT; // GCOVR_EXCL_LINE
+ }
+ 
++bool JPMethod::isGeneric(JPJavaFrame &frame)
++{
++	if (m_Generic == 0)
++	{
++		// The check itself calls Java methods, including this one, so
++		// mark it as not generic while the answer is computed.
++		m_Generic = 1;
++		m_Generic = JPGenerics::needsResolution(frame, m_Method.get()) ? 2 : 1;
++	}
++	return m_Generic == 2;
++}
++
++bool JPMethod::matchGeneric(JPJavaFrame &frame, size_t param, bool component, PyObject* obj)
++{
++	if (!JPGenerics::isCandidate(obj) || !isGeneric(frame))
++		return false;
++	return JPGenerics::canMatch(frame, m_Method.get(), param, m_ParameterTypes.size(), component, obj);
++}
++
++JPPyObject JPMethod::convertGenerics(JPJavaFrame &frame, JPMethodMatch &match, JPPyObjectVector &arg)
++{
++	if (!isGeneric(frame))
++		return JPPyObject();
++
++	// Only Python values need conversion
++	size_t start = match.m_Skip;
++	size_t len = arg.size();
++	bool found = false;
++	for (size_t i = start; i < len && !found; ++i)
++		found = JPGenerics::isCandidate(arg[i]);
++	if (!found)
++		return JPPyObject();
++
++	JPPyObject args = JPPyObject::call(PyTuple_New(len - start));
++	for (size_t i = start; i < len; ++i)
++	{
++		Py_INCREF(arg[i]);
++		PyTuple_SET_ITEM(args.get(), i - start, arg[i]);
++	}
++	PyObject* receiver = nullptr;
++	if (match.m_Skip == 1 && match.m_Offset == 0 && PyJPValue_getJPClass(arg[0]) != nullptr)
++		receiver = arg[0];
++	return JPGenerics::convertArgs(frame, m_Method.get(), receiver, args.get(),
++			match.m_Skip - match.m_Offset, m_ParameterTypes.size(), match.m_IsVarIndirect);
++}
++
+ void JPMethod::packArgs(JPJavaFrame &frame, JPMethodMatch &match,
+ 		vector<jvalue> &v, JPPyObjectVector &arg)
+ {
+@@ -185,6 +244,12 @@ void JPMethod::packArgs(JPJavaFrame &frame, JPMethodMatch &match,
+ 	JP_TRACE("offset", match.m_Offset == 1);
+ 	JP_TRACE("arguments length", len);
+ 	JP_TRACE("types length", tlen);
++
++	// Convert the values according to the declared generic types.
++	JPPyObject generic = convertGenerics(frame, match, arg);
++	PyObject* items = generic.get();
++	size_t skip = match.m_Skip;
++
+ 	if (match.m_IsVarIndirect)
+ 	{
+ 		JP_TRACE("Pack indirect varargs");
+@@ -192,12 +257,31 @@ void JPMethod::packArgs(JPJavaFrame &frame, JPMethodMatch &match,
+ 		// the instance when a static method is called through one.
+ 		len = tlen - 1 + match.m_Offset;
+ 		auto* type = dynamic_cast<JPArrayClass*>( m_ParameterTypes[tlen - 1]);
+-		v[len - match.m_Skip] = type->convertToJavaVector(frame, arg, (jsize) len, (jsize) arg.size());
++		if (items == nullptr)
++			v[len - match.m_Skip] = type->convertToJavaVector(frame, arg, (jsize) len, (jsize) arg.size());
++		else
++		{
++			JPClass* component = type->getComponentType();
++			auto count = (jsize) (arg.size() - len);
++			jarray array = component->newArrayOf(frame, count);
++			for (size_t i = len; i < arg.size(); ++i)
++				component->setArrayItem(frame, array, (jsize) (i - len), PyTuple_GET_ITEM(items, i - skip));
++			v[len - match.m_Skip].l = array;
++		}
+ 	}
+ 
+ 	JP_TRACE("Pack fixed total=", len - match.m_Skip);
+ 	for (size_t i = match.m_Skip; i < len; i++)
+ 	{
++		if (items != nullptr && PyTuple_GET_ITEM(items, i - skip) != arg[i])
++		{
++			JPClass* type = m_ParameterTypes[i - match.m_Offset];
++			JPMatch converted(&frame, PyTuple_GET_ITEM(items, i - skip));
++			if (type->findJavaConversion(converted) < JPMatch::_implicit)
++				JP_RAISE(PyExc_TypeError, "Unable to convert generic argument");
++			v[i - match.m_Skip] = converted.convert();
++			continue;
++		}
+ 		v[i - match.m_Skip] = match.m_Arguments[i].convert();
+ 	}
+ 	JP_TRACE_OUT; // GCOVR_EXCL_LINE
+diff --git a/native/common/jp_methoddispatch.cpp b/native/common/jp_methoddispatch.cpp
+index 106e876..7d566bd 100644
+--- a/native/common/jp_methoddispatch.cpp
++++ b/native/common/jp_methoddispatch.cpp
+@@ -130,6 +130,18 @@ bool JPMethodDispatch::findOverload(JPJavaFrame& frame, JPMethodMatch &bestMatch
+ 				}
+ 			}
+ 
++			// A match that needed the type arguments to convert loses to
++			// one that did not.
++			if (bestMatch.m_IsGeneric != match.m_IsGeneric)
++			{
++				if (bestMatch.m_IsGeneric)
++				{
++					bestMatch = match;
++					ambiguous.clear();
++				}
++				continue;
++			}
++
+ 			// If the best match is worse than current, switch
+ 			if (bestMatch.m_Type < match.m_Type)
+ 			{
+diff --git a/native/common/jp_proxy.cpp b/native/common/jp_proxy.cpp
+index 9efd5f7..3d554b8 100644
+--- a/native/common/jp_proxy.cpp
++++ b/native/common/jp_proxy.cpp
+@@ -21,6 +21,7 @@
+ #include "jp_primitive_accessor.h"
+ #include "jp_boxedtype.h"
+ #include "jp_functional.h"
++#include "jp_generics.h"
+ #include <chrono>
+ #include <cstdio>
+ #include <thread>
+@@ -141,7 +142,8 @@ extern "C" JNIEXPORT jobject JNICALL Java_org_jpype_proxy_JPypeProxy_hostInvoke(
+ 		jlong returnTypePtr,
+ 		jlongArray parameterTypePtrs,
+ 		jobjectArray args,
+-		jobject missing)
++		jobject missing,
++		jobject genericReturn)
+ {
+ 	JPJavaFrame frame = JPJavaFrame::external(env);
+ 
+@@ -208,6 +210,14 @@ extern "C" JNIEXPORT jobject JNICALL Java_org_jpype_proxy_JPypeProxy_hostInvoke(
+ 				JP_RAISE(PyExc_TypeError, "Return value is null when it cannot be");
+ 			}
+ 
++			// Convert the value using the type arguments of the declared return.
++			if (genericReturn != nullptr && !returnClass->isPrimitive()
++					&& JPGenerics::isCandidate(returnValue.get()))
++			{
++				JP_TRACE("Convert generic return");
++				returnValue = JPGenerics::convert(frame, returnValue.get(), genericReturn);
++			}
++
+ 			// We must box here.
+ 			JPMatch returnMatch(&frame, returnValue.get());
+ 			if (returnClass->isPrimitive())
+diff --git a/native/jpype_module/src/main/java/org/jpype/JPypeGenerics.java b/native/jpype_module/src/main/java/org/jpype/JPypeGenerics.java
+new file mode 100644
+index 0000000..c69eef1
+--- /dev/null
++++ b/native/jpype_module/src/main/java/org/jpype/JPypeGenerics.java
+@@ -0,0 +1,364 @@
++/* ****************************************************************************
++  Licensed under the Apache License, Version 2.0 (the "License");
++  you may not use this file except in compliance with the License.
++  You may obtain a copy of the License at
++
++       http://www.apache.org/licenses/LICENSE-2.0
++
++  Unless required by applicable law or agreed to in writing, software
++  distributed under the License is distributed on an "AS IS" BASIS,
++  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++  See the License for the specific language governing permissions and
++  limitations under the License.
++
++  See NOTICE file for details.
++**************************************************************************** */
++package org.jpype;
++
++import java.lang.reflect.Executable;
++import java.lang.reflect.Field;
++import java.lang.reflect.GenericArrayType;
++import java.lang.reflect.Method;
++import java.lang.reflect.Modifier;
++import java.lang.reflect.ParameterizedType;
++import java.lang.reflect.Type;
++import java.lang.reflect.TypeVariable;
++import java.lang.reflect.WildcardType;
++import java.util.HashMap;
++import java.util.Map;
++import java.util.concurrent.ConcurrentHashMap;
++
++/**
++ * Resolution of declared generic types for the Python to Java conversion.
++ *
++ * Python values passed to a Java parameter such as {@code List<Integer>} must
++ * be converted element by element. This class turns the declared type into a
++ * {@link Node} tree in which every type variable has been replaced using the
++ * actual type of the receiver (or the interface implemented by a proxy),
++ * wildcards have been replaced by their bound and anything that cannot be
++ * determined is {@code Object}.
++ */
++public class JPypeGenerics
++{
++
++  /**
++   * A resolved type.
++   */
++  public static final class Node
++  {
++
++    /**
++     * The erased class of this type.
++     */
++    public final Class<?> raw;
++
++    /**
++     * The resolved type arguments or null if there are none.
++     */
++    public final Node[] args;
++
++    /**
++     * The resolved component type if this is a generic array, else null.
++     */
++    public final Node component;
++
++    Node(Class<?> raw, Node[] args, Node component)
++    {
++      this.raw = raw;
++      this.args = args;
++      this.component = component;
++    }
++
++    boolean isPlain()
++    {
++      return args == null && component == null;
++    }
++
++    /**
++     * Get the resolved return type of the single abstract method of this
++     * type.
++     *
++     * @return the node or null if this is not a functional interface or the
++     * return type needs no conversion.
++     */
++    public Node functionalReturn()
++    {
++      if (!raw.isInterface())
++        return null;
++      Method sam = null;
++      for (Method m : raw.getMethods())
++      {
++        if (!Modifier.isAbstract(m.getModifiers()))
++          continue;
++        if (isObjectMethod(m))
++          continue;
++        if (sam != null && !sam.getName().equals(m.getName()))
++          return null;
++        // Prefer the most specific declaration
++        if (sam == null || sam.getDeclaringClass().isAssignableFrom(m.getDeclaringClass()))
++          sam = m;
++      }
++      if (sam == null)
++        return null;
++      Map<TypeVariable<?>, Object> map = new HashMap<>();
++      TypeVariable<?>[] tv = raw.getTypeParameters();
++      if (args != null && tv.length == args.length)
++        for (int i = 0; i < tv.length; ++i)
++          map.put(tv[i], args[i]);
++      collectSupers(raw, map, 0);
++      return trim(resolve(sam.getGenericReturnType(), map, 0), sam.getReturnType());
++    }
++  }
++
++  private static boolean isObjectMethod(Method m)
++  {
++    try
++    {
++      Object.class.getMethod(m.getName(), m.getParameterTypes());
++      return true;
++    } catch (NoSuchMethodException ex)
++    {
++      return false;
++    }
++  }
++
++  private final static Node OBJECT = new Node(Object.class, null, null);
++  private final static Node[] NONE = new Node[0];
++
++  /**
++   * Get the node used when a type cannot be determined.
++   *
++   * @return the node for Object.
++   */
++  public static Node objectNode()
++  {
++    return OBJECT;
++  }
++
++  private final static ClassValue<ConcurrentHashMap<Executable, Node[]>> CACHE
++          = new ClassValue<ConcurrentHashMap<Executable, Node[]>>()
++  {
++    @Override
++    protected ConcurrentHashMap<Executable, Node[]> computeValue(Class<?> type)
++    {
++      return new ConcurrentHashMap<>();
++    }
++  };
++
++  private final static ClassValue<ConcurrentHashMap<Field, Node[]>> FIELD_CACHE
++          = new ClassValue<ConcurrentHashMap<Field, Node[]>>()
++  {
++    @Override
++    protected ConcurrentHashMap<Field, Node[]> computeValue(Class<?> type)
++    {
++      return new ConcurrentHashMap<>();
++    }
++  };
++
++  private final static class NoReceiver
++  {
++  }
++
++  /**
++   * Check if an executable has parameters whose declared type is more than a
++   * plain class.
++   *
++   * @param e
++   * @return true if the parameters need to be resolved.
++   */
++  public static boolean needsResolution(Executable e)
++  {
++    for (Type t : e.getGenericParameterTypes())
++    {
++      if (!(t instanceof Class))
++        return true;
++    }
++    return false;
++  }
++
++  /**
++   * Resolve the types of the parameters of an executable.
++   *
++   * @param e is the method or constructor
++   * @param receiver is the runtime class of the object that receives the call
++   * or null if there is none.
++   * @return an array with the resolved type of each parameter, with null for
++   * those that need no conversion, or null if none need conversion.
++   */
++  public static Node[] resolveParameters(Executable e, Class<?> receiver)
++  {
++    Class<?> key = receiver == null ? NoReceiver.class : receiver;
++    ConcurrentHashMap<Executable, Node[]> cache = CACHE.get(key);
++    Node[] out = cache.get(e);
++    if (out == null)
++    {
++      out = computeParameters(e, receiver);
++      cache.put(e, out);
++    }
++    return out == NONE ? null : out;
++  }
++
++  private static Node[] computeParameters(Executable e, Class<?> receiver)
++  {
++    Type[] generic = e.getGenericParameterTypes();
++    Class<?>[] erased = e.getParameterTypes();
++    // Inner class constructors may report fewer generic types than
++    // parameters.  Align from the end.
++    int shift = erased.length - generic.length;
++    Map<TypeVariable<?>, Object> map = new HashMap<>();
++    if (receiver != null)
++      collectSupers(receiver, map, 0);
++    Node[] out = new Node[generic.length];
++    boolean any = false;
++    for (int i = 0; i < generic.length; ++i)
++    {
++      if (generic[i] instanceof Class)
++        continue;
++      Class<?> er = erased[i + shift];
++      out[i] = trim(resolve(generic[i], map, 0), er);
++      any |= out[i] != null;
++    }
++    return any ? out : NONE;
++  }
++
++  /**
++   * Resolve the declared type of a field.
++   *
++   * @param f is the field.
++   * @param receiver is the runtime class of the object or null.
++   * @return the resolved type or null if no conversion is required.
++   */
++  public static Node resolveField(Field f, Class<?> receiver)
++  {
++    Type t = f.getGenericType();
++    if (t instanceof Class)
++      return null;
++    Class<?> key = receiver == null ? NoReceiver.class : receiver;
++    ConcurrentHashMap<Field, Node[]> cache = FIELD_CACHE.get(key);
++    Node[] out = cache.get(f);
++    if (out == null)
++    {
++      Map<TypeVariable<?>, Object> map = new HashMap<>();
++      if (receiver != null)
++        collectSupers(receiver, map, 0);
++      Node n = trim(resolve(t, map, 0), f.getType());
++      out = n == null ? NONE : new Node[]
++      {
++        n
++      };
++      cache.put(f, out);
++    }
++    return out.length == 0 ? null : out[0];
++  }
++
++  /**
++   * Resolve the return type of a method implemented by a proxy.
++   *
++   * @param m is the interface method.
++   * @param interfaces are the interfaces the proxy implements.
++   * @return the resolved type or null if no conversion is required.
++   */
++  public static Node resolveReturn(Method m, Class<?>[] interfaces)
++  {
++    Type t = m.getGenericReturnType();
++    if (t instanceof Class)
++      return null;
++    Map<TypeVariable<?>, Object> map = new HashMap<>();
++    for (Class<?> c : interfaces)
++      collectSupers(c, map, 0);
++    return trim(resolve(t, map, 0), m.getReturnType());
++  }
++
++  /**
++   * Remove nodes that would not change the conversion.
++   */
++  private static Node trim(Node n, Class<?> erased)
++  {
++    if (erased.isPrimitive() || erased == void.class)
++      return null;
++    return isTrivial(n, erased) ? null : n;
++  }
++
++  private static boolean isTrivial(Node n, Class<?> erased)
++  {
++    if (n.args != null)
++      return false;
++    if (n.component != null)
++      return erased.isArray() && isTrivial(n.component, erased.getComponentType());
++    return n.raw.isAssignableFrom(erased);
++  }
++
++  private static void collectSupers(Type t, Map<TypeVariable<?>, Object> map, int depth)
++  {
++    if (depth > 50)
++      return;
++    Class<?> c;
++    if (t instanceof Class)
++      c = (Class<?>) t;
++    else if (t instanceof ParameterizedType)
++    {
++      ParameterizedType p = (ParameterizedType) t;
++      c = (Class<?>) p.getRawType();
++      TypeVariable<?>[] tv = c.getTypeParameters();
++      Type[] a = p.getActualTypeArguments();
++      for (int i = 0; i < tv.length && i < a.length; ++i)
++        if (!map.containsKey(tv[i]))
++          map.put(tv[i], a[i]);
++    } else
++      return;
++    Type sup = c.getGenericSuperclass();
++    if (sup != null)
++      collectSupers(sup, map, depth + 1);
++    for (Type i : c.getGenericInterfaces())
++      collectSupers(i, map, depth + 1);
++  }
++
++  private static Node plain(Class<?> c)
++  {
++    return c == Object.class ? OBJECT : new Node(c, null, null);
++  }
++
++  private static Node resolve(Type t, Map<TypeVariable<?>, Object> map, int depth)
++  {
++    if (depth > 50)
++      return OBJECT;
++    if (t instanceof Class)
++      return plain((Class<?>) t);
++    if (t instanceof ParameterizedType)
++    {
++      ParameterizedType p = (ParameterizedType) t;
++      Type[] a = p.getActualTypeArguments();
++      Node[] args = new Node[a.length];
++      for (int i = 0; i < a.length; ++i)
++        args[i] = resolve(a[i], map, depth + 1);
++      return new Node((Class<?>) p.getRawType(), args.length == 0 ? null : args, null);
++    }
++    if (t instanceof TypeVariable)
++    {
++      Object b = map.get((TypeVariable<?>) t);
++      if (b instanceof Node)
++        return (Node) b;
++      if (b instanceof Type && b != t)
++        return resolve((Type) b, map, depth + 1);
++      return OBJECT;
++    }
++    if (t instanceof WildcardType)
++    {
++      WildcardType w = (WildcardType) t;
++      Type[] lower = w.getLowerBounds();
++      if (lower.length > 0)
++        return resolve(lower[0], map, depth + 1);
++      Type[] upper = w.getUpperBounds();
++      if (upper.length > 0)
++        return resolve(upper[0], map, depth + 1);
++      return OBJECT;
++    }
++    if (t instanceof GenericArrayType)
++    {
++      Node comp = resolve(((GenericArrayType) t).getGenericComponentType(), map, depth + 1);
++      Class<?> raw = java.lang.reflect.Array.newInstance(comp.raw, 0).getClass();
++      return new Node(raw, null, comp);
++    }
++    return OBJECT;
++  }
++}
+diff --git a/native/jpype_module/src/main/java/org/jpype/proxy/JPypeProxy.java b/native/jpype_module/src/main/java/org/jpype/proxy/JPypeProxy.java
+index 467a225..f9c1497 100644
+--- a/native/jpype_module/src/main/java/org/jpype/proxy/JPypeProxy.java
++++ b/native/jpype_module/src/main/java/org/jpype/proxy/JPypeProxy.java
+@@ -24,7 +24,9 @@ import java.lang.reflect.Method;
+ import java.lang.reflect.Proxy;
+ import java.util.logging.Level;
+ import java.util.logging.Logger;
++import java.util.concurrent.ConcurrentHashMap;
+ import org.jpype.JPypeContext;
++import org.jpype.JPypeGenerics;
+ import org.jpype.manager.TypeManager;
+ import org.jpype.ref.JPypeReferenceQueue;
+ 
+@@ -43,6 +45,8 @@ public class JPypeProxy implements InvocationHandler
+   Class<?>[] interfaces;
+   ClassLoader cl = ClassLoader.getSystemClassLoader();
+   public static Object missing = new Object();
++  private final ConcurrentHashMap<Method, Object> returnTypes = new ConcurrentHashMap<>();
++  private final static Object TRIVIAL = new Object();
+ 
+   // See following link for Java 8 default access implementation
+   //   https://blog.jooq.org/correct-reflective-access-to-interface-default-methods-in-java-8-9-10/
+@@ -117,8 +121,20 @@ public class JPypeProxy implements InvocationHandler
+       }
+     }
+ 
++    // Resolve the declared generic return type against the interfaces so
++    // that Python return values are converted to the right type arguments.
++    Object generic = returnTypes.get(method);
++    if (generic == null)
++    {
++      generic = JPypeGenerics.resolveReturn(method, interfaces);
++      if (generic == null)
++        generic = TRIVIAL;
++      returnTypes.put(method, generic);
++    }
++
+     // Check first to see if Python has implementated it
+-    Object result = hostInvoke(context.getContext(), method.getName(), instance, returnType, parameterTypes, args, missing);
++    Object result = hostInvoke(context.getContext(), method.getName(), instance, returnType, parameterTypes, args, missing,
++            generic == TRIVIAL ? null : generic);
+ 
+     // If we get a good result than return it
+     if (result != missing)
+@@ -161,5 +177,5 @@ public class JPypeProxy implements InvocationHandler
+   }
+ 
+   private static native Object hostInvoke(long context, String name, long pyObject,
+-          long returnType, long[] argsTypes, Object[] args, Object bad);
++          long returnType, long[] argsTypes, Object[] args, Object bad, Object genericReturn);
+ }
+diff --git a/native/python/pyjp_module.cpp b/native/python/pyjp_module.cpp
+index da12615..1665349 100644
+--- a/native/python/pyjp_module.cpp
++++ b/native/python/pyjp_module.cpp
+@@ -499,6 +499,43 @@ PyObject *PyJPModule_newArrayType(PyObject *module, PyObject *args)
+ 	JP_PY_CATCH(nullptr);
+ }
+ 
++/** Convert a Python object to a Java object of a class as if it were passed
++ * to a parameter of that type.
++ *
++ * Arguments are a java.lang.Class and the value.
++ */
++PyObject *PyJPModule_convertTo(PyObject *module, PyObject *args)
++{
++	JP_PY_TRY("PyJPModule_convertTo");
++	JPJavaFrame frame = JPJavaFrame::outer();
++
++	PyObject *type, *value;
++	if (!PyArg_ParseTuple(args, "OO", &type, &value))
++		return nullptr;
++	if (PyJPValue_getJPClass(type) == nullptr)
++	{
++		PyErr_SetString(PyExc_TypeError, "java.lang.Class required");
++		return nullptr;
++	}
++	JPClass* cls = frame.findClass((jclass) PyJPValue_getJValue(frame, type).l);
++	if (cls == nullptr || cls->isPrimitive())
++	{
++		PyErr_SetString(PyExc_TypeError, "Java object class required");
++		return nullptr;
++	}
++	JPMatch match(&frame, value);
++	if (cls->findJavaConversion(match) < JPMatch::_implicit)
++	{
++		std::stringstream ss;
++		ss << "Unable to convert '" << Py_TYPE(value)->tp_name << "' to " << cls->getCanonicalName();
++		PyErr_SetString(PyExc_TypeError, ss.str().c_str());
++		return nullptr;
++	}
++	jvalue v = match.convert();
++	return cls->convertToPythonObject(frame, v, true).keep();
++	JP_PY_CATCH(nullptr);
++}
++
+ PyObject *PyJPModule_getClass(PyObject* module, PyObject *obj)
+ {
+ 	JP_PY_TRY("PyJPModule_getClass");
+@@ -803,6 +840,7 @@ static PyMethodDef moduleMethods[] = {
+ 	{"_getClass", (PyCFunction) PyJPModule_getClass, METH_O, ""},
+ 	{"_hasClass", (PyCFunction) PyJPModule_hasClass, METH_O, ""},
+ 	{"_newArrayType", (PyCFunction) PyJPModule_newArrayType, METH_VARARGS, ""},
++	{"_convertTo", (PyCFunction) PyJPModule_convertTo, METH_VARARGS, ""},
+ 	{"_collect", (PyCFunction) PyJPModule_collect, METH_VARARGS, ""},
+ 	{"gcStats", (PyCFunction) PyJPModule_gcStats, METH_NOARGS, ""},
+ 
+diff --git a/test/harness/jpype/generics/Sink.java b/test/harness/jpype/generics/Sink.java
+new file mode 100644
+index 0000000..0a8f590
+--- /dev/null
++++ b/test/harness/jpype/generics/Sink.java
+@@ -0,0 +1,259 @@
++package jpype.generics;
++
++import java.util.*;
++import java.util.function.*;
++
++public class Sink
++{
++  public interface Repo<T>
++  {
++    String saveAll(List<T> xs);
++    T save(T x);
++  }
++
++  public interface IntRepo extends Repo<Integer>
++  {
++  }
++
++  public static class BaseRepo<T> implements Repo<T>
++  {
++    public List<T> last;
++    public T lastItem;
++    public String saveAll(List<T> xs)
++    {
++      last = xs;
++      StringBuilder sb = new StringBuilder();
++      for (Object o : xs)
++        sb.append(o.getClass().getSimpleName()).append(",");
++      return sb.toString();
++    }
++    public T save(T x)
++    {
++      lastItem = x;
++      return x;
++    }
++    public <U> String generic(List<U> xs)
++    {
++      return describe(xs);
++    }
++  }
++
++  public static class IntBaseRepo extends BaseRepo<Integer>
++  {
++    public IntBaseRepo()
++    {
++    }
++
++    public IntBaseRepo(List<Short> shorts)
++    {
++      last = null;
++      lastItem = (int) shorts.get(0);
++    }
++  }
++
++  public static String describe(Collection<?> xs)
++  {
++    StringBuilder sb = new StringBuilder();
++    for (Object o : xs)
++      sb.append(o.getClass().getSimpleName()).append(",");
++    return sb.toString();
++  }
++
++  public static int sum(List<Integer> xs)
++  {
++    int s = 0;
++    for (int x : xs)
++      s += x;
++    return s;
++  }
++
++  public static int sumCollection(Collection<Integer> xs)
++  {
++    int s = 0;
++    for (int x : xs)
++      s += x;
++    return s;
++  }
++
++  public static int sumSet(Set<Integer> xs)
++  {
++    int s = 0;
++    for (int x : xs)
++      s += x;
++    return s;
++  }
++
++  public static int sumNested(Map<String, List<Short>> m)
++  {
++    int s = 0;
++    for (Map.Entry<String, List<Short>> e : m.entrySet())
++      for (short x : e.getValue())
++        s += x;
++    return s;
++  }
++
++  public static int sumWild(List<? extends Short> xs)
++  {
++    int s = 0;
++    for (short x : xs)
++      s += x;
++    return s;
++  }
++
++  public static int sumSuper(List<? super Integer> xs)
++  {
++    int s = 0;
++    for (Object x : xs)
++      s += (Integer) x;
++    return s;
++  }
++
++  public static String raw(List xs)
++  {
++    return describe(xs);
++  }
++
++  public static String rawNested(List<List> xs)
++  {
++    return describe((Collection<?>) xs.get(0));
++  }
++
++  public static <T> String unbound(List<T> xs)
++  {
++    return describe(xs);
++  }
++
++  public static int apply(Function<Integer, Integer> f)
++  {
++    return f.apply(1);
++  }
++
++  public static int applyBi(BiFunction<Integer, Short, Integer> f)
++  {
++    return f.apply(1, (short) 2);
++  }
++
++  public static int supply(Supplier<List<Short>> s)
++  {
++    int t = 0;
++    for (short x : s.get())
++      t += x;
++    return t;
++  }
++
++  public static int varargs(List<Integer>... xs)
++  {
++    int s = 0;
++    for (List<Integer> l : xs)
++      s += sum(l);
++    return s;
++  }
++
++  @SafeVarargs
++  public static <T> int varargsT(Function<Integer, Integer>... fs)
++  {
++    int s = 0;
++    for (Function<Integer, Integer> f : fs)
++      s += f.apply(1);
++    return s;
++  }
++
++  public static class Holder
++  {
++    public List<Integer> list;
++    public static List<Short> slist;
++    public Function<Integer, Integer> fn;
++  }
++
++  public static class Box<T>
++  {
++    public T value;
++    public List<T> values;
++    public Box()
++    {
++    }
++
++    public Box(T v)
++    {
++      value = v;
++    }
++
++    public T get()
++    {
++      return value;
++    }
++  }
++
++  public static class IntBox extends Box<Integer>
++  {
++  }
++
++  public interface Producer
++  {
++    List<Short> shorts();
++
++    Function<Integer, Integer> fn();
++  }
++
++  public interface IntSupplier2 extends Supplier<Integer>
++  {
++  }
++
++  public static int callShorts(Producer p)
++  {
++    int s = 0;
++    for (short x : p.shorts())
++      s += x;
++    return s;
++  }
++
++  public static int callFn(Producer p)
++  {
++    return p.fn().apply(1);
++  }
++
++  public static int callSupplier(IntSupplier2 s)
++  {
++    return s.get();
++  }
++
++  public static Object supplyObj(Supplier<Object> s)
++  {
++    return s.get();
++  }
++
++  public static String supplyObjType(Supplier<?> s)
++  {
++    return s.get().getClass().getSimpleName();
++  }
++
++  public static String supplyListType(Supplier<List<Object>> s)
++  {
++    return describe(s.get());
++  }
++
++  public static int nestedFn(Function<Integer, List<Short>> f)
++  {
++    int s = 0;
++    for (short x : f.apply(3))
++      s += x;
++    return s;
++  }
++
++  public static int callSave(IntRepo r)
++  {
++    Integer v = r.save(5);
++    return v;
++  }
++
++  public static String callSaveAll(IntRepo r)
++  {
++    return r.saveAll(Arrays.asList(1, 2));
++  }
++
++  public static int callComparable(Supplier<Short> s)
++  {
++    Short v = s.get();
++    return v;
++  }
++}
+diff --git a/test/jpypetest/test_generic_conversion.py b/test/jpypetest/test_generic_conversion.py
+new file mode 100644
+index 0000000..d930b80
+--- /dev/null
++++ b/test/jpypetest/test_generic_conversion.py
+@@ -0,0 +1,122 @@
++# *****************************************************************************
++#
++#   Licensed under the Apache License, Version 2.0 (the "License");
++#   you may not use this file except in compliance with the License.
++#   You may obtain a copy of the License at
++#
++#       http://www.apache.org/licenses/LICENSE-2.0
++#
++#   Unless required by applicable law or agreed to in writing, software
++#   distributed under the License is distributed on an "AS IS" BASIS,
++#   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++#   See the License for the specific language governing permissions and
++#   limitations under the License.
++#
++#   See NOTICE file for details.
++#
++import jpype
++import common
++from jpype import JImplements, JOverride, JClass
++
++
++class GenericConversionTestCase(common.JPypeTestCase):
++
++    def setUp(self):
++        common.JPypeTestCase.setUp(self)
++        self.Sink = JClass("jpype.generics.Sink")
++
++    def testList(self):
++        self.assertEqual(self.Sink.sum([1, 2, 3]), 6)
++        self.assertEqual(self.Sink.sumCollection([1, 2, 3]), 6)
++        self.assertEqual(self.Sink.sumSet({1, 2, 3}), 6)
++
++    def testNested(self):
++        self.assertEqual(self.Sink.sumNested({"a": [1, 2], "b": [3]}), 6)
++
++    def testWildcard(self):
++        self.assertEqual(self.Sink.sumWild([1, 2]), 3)
++        self.assertEqual(self.Sink.sumSuper([1, 2]), 3)
++
++    def testRawAndUnbound(self):
++        self.assertEqual(self.Sink.rawNested([[1]]), "Long,")
++        self.assertEqual(self.Sink.unbound([1]), "Long,")
++
++    def testFunction(self):
++        self.assertEqual(self.Sink.apply(lambda x: x + 1), 2)
++        self.assertEqual(self.Sink.applyBi(lambda x, y: x + y), 3)
++        self.assertEqual(self.Sink.supply(lambda: [1, 2]), 3)
++        self.assertEqual(self.Sink.nestedFn(lambda n: [1, 2]), 3)
++
++    def testVarargs(self):
++        self.assertEqual(self.Sink.varargs([1], [2, 3]), 6)
++        self.assertEqual(self.Sink.varargsT(lambda x: x, lambda x: x + 1), 3)
++
++    def testTypeVariable(self):
++        repo = JClass("jpype.generics.Sink$IntBaseRepo")()
++        self.assertEqual(repo.saveAll([1, 2]), "Integer,Integer,")
++        repo.save(5)
++        self.assertEqual(type(repo.lastItem), JClass("java.lang.Integer"))
++        repo2 = JClass("jpype.generics.Sink$IntBaseRepo")([1, 2])
++        self.assertEqual(repo2.lastItem, 1)
++        generic = JClass("jpype.generics.Sink$BaseRepo")()
++        self.assertEqual(generic.saveAll([1]), "Long,")
++        box = JClass("jpype.generics.Sink$IntBox")()
++        box.value = 3
++        self.assertEqual(type(box.value), JClass("java.lang.Integer"))
++        box.values = [1, 2]
++        self.assertEqual(box.values.get(0), 1)
++
++    def testFields(self):
++        holder = JClass("jpype.generics.Sink$Holder")()
++        holder.list = [1, 2]
++        self.assertEqual(self.Sink.sum(holder.list), 3)
++        JClass("jpype.generics.Sink$Holder").slist = [1, 2]
++        self.assertEqual(self.Sink.supply(lambda: JClass("jpype.generics.Sink$Holder").slist), 3)
++        holder.fn = lambda x: x + 1
++        self.assertEqual(self.Sink.apply(holder.fn), 2)
++
++    def testJavaObjectsUnchanged(self):
++        al = JClass("java.util.ArrayList")()
++        al.add(JClass("java.lang.Integer")(4))
++        self.assertEqual(self.Sink.sum(al), 4)
++
++    def testProxyReturn(self):
++        @JImplements("jpype.generics.Sink$Producer")
++        class P:
++            @JOverride
++            def shorts(self):
++                return [1, 2, 3]
++
++            @JOverride
++            def fn(self):
++                return lambda x: x + 1
++        self.assertEqual(self.Sink.callShorts(P()), 6)
++        self.assertEqual(self.Sink.callFn(P()), 2)
++
++    def testProxyInheritedTypeVariable(self):
++        @JImplements("jpype.generics.Sink$IntSupplier2")
++        class S:
++            @JOverride
++            def get(self):
++                return 7
++        self.assertEqual(self.Sink.callSupplier(S()), 7)
++
++    def testProxyTypeVariableReturn(self):
++        @JImplements("jpype.generics.Sink$IntRepo")
++        class R:
++            @JOverride
++            def saveAll(self, xs):
++                return "ok"
++
++            @JOverride
++            def save(self, x):
++                return x + 1
++        self.assertEqual(self.Sink.callSave(R()), 6)
++        self.assertEqual(self.Sink.callSaveAll(R()), "ok")
++
++    def testSupplierShort(self):
++        self.assertEqual(self.Sink.callComparable(lambda: 3), 3)
++
++    def testStaticViaInstance(self):
++        holder = JClass("jpype.generics.Sink$Holder")()
++        self.assertEqual(holder.fn is None, True)

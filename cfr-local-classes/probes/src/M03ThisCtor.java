@@ -1,0 +1,1 @@
+public class M03ThisCtor { static String f(int p) { class Two { final int a, b; Two(int a) { this(a, p); } Two(int a, int b) { this.a = a; this.b = b; } String s() { return a + ":" + b + ":" + p; } } return new Two(1).s() + new Two(2, 3).s(); } public static void main(String[] a) { System.out.println(f(9)); } }

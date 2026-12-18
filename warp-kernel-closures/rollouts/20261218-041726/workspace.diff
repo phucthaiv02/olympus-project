@@ -1,0 +1,1055 @@
+ changelog/+nested-functions.added.md               |   4 +
+ docs/user_guide/faq.rst                            |   2 +-
+ docs/user_guide/limitations.rst                    |   5 +-
+ .../programming_model/code_generation.rst          |  36 ++
+ warp/_src/codegen.py                               | 445 ++++++++++++++++++++-
+ warp/tests/test_nested_func.py                     | 357 +++++++++++++++++
+ warp/tests/unittest_suites.py                      |   2 +
+ 7 files changed, 843 insertions(+), 8 deletions(-)
+diff --git a/changelog/+nested-functions.added.md b/changelog/+nested-functions.added.md
+new file mode 100644
+index 0000000..1b46944
+--- /dev/null
++++ b/changelog/+nested-functions.added.md
+@@ -0,0 +1,4 @@
++Support `lambda` expressions and nested `def` functions inside `@wp.kernel` and `@wp.func` bodies. Nested functions
++are closures that read the variables of the enclosing function at the time of the call, take their parameter types from
++the call arguments, can be passed to `@wp.func` functions with function parameters and to `wp.tile_map()`, and are
++differentiated through both their arguments and the variables they capture.
+diff --git a/docs/user_guide/faq.rst b/docs/user_guide/faq.rst
+index 7b43804..8477808 100644
+--- a/docs/user_guide/faq.rst
++++ b/docs/user_guide/faq.rst
+@@ -266,7 +266,7 @@ without a Python interpreter and is limited to Warp's documented language
+ subset, which includes typed scalar and aggregate values, control flow,
+ fixed-size local values, and Warp's device-callable built-ins.
+ 
+-Compiled code cannot use dynamic containers, list comprehensions, lambdas,
++Compiled code cannot use dynamic containers, list comprehensions,
+ exceptions, recursion, ``eval()``, or arbitrary Python and standard-library
+ calls. Check :doc:`limitations` and the
+ :doc:`../language_reference/builtins` reference for a specific feature.
+diff --git a/docs/user_guide/limitations.rst b/docs/user_guide/limitations.rst
+index bf09034..2ef2524 100644
+--- a/docs/user_guide/limitations.rst
++++ b/docs/user_guide/limitations.rst
+@@ -11,7 +11,6 @@ Unsupported Features
+ 
+ To achieve good performance on GPUs some dynamic language features are not supported:
+ 
+-* Lambda functions
+ * List comprehensions
+ * Exceptions
+ * Recursion
+@@ -32,6 +31,10 @@ Kernels and User Functions
+ * Using ``wp.atomic_add()`` or related functions on the same memory address from
+   overlapping CPU and GPU kernels is currently unsupported.
+ * :func:`wp.tid() <warp._src.lang.tid>` cannot be called from user functions.
++* Nested functions and lambdas cannot be recursive, cannot have default parameter values or variadic parameters,
++  and can only be passed to :func:`wp.tile_map() <tile_map>` or to a :func:`@wp.func <warp.func>` with a
++  function parameter. Passed to :func:`wp.tile_map() <tile_map>`, they can only capture scalars, vectors,
++  matrices, and structs.
+ * Modifying the value of a :func:`wp.constant() <warp.constant>` during runtime will not trigger
+   recompilation of the affected kernels if the modules have already been loaded
+   (e.g. through a :func:`wp.launch() <warp.launch>` or a :func:`wp.load_module() <warp.load_module>`).
+diff --git a/docs/user_guide/programming_model/code_generation.rst b/docs/user_guide/programming_model/code_generation.rst
+index d6b7c82..d917456 100644
+--- a/docs/user_guide/programming_model/code_generation.rst
++++ b/docs/user_guide/programming_model/code_generation.rst
+@@ -846,6 +846,42 @@ Output:
+     [ 6. 12. 18. 24. 30.]
+ 
+ 
++Nested Functions and Lambdas
++~~~~~~~~~~~~~~~~~~~~~~~~~~~~
++
++Kernels and functions can contain ``lambda`` expressions and nested ``def`` functions.
++A nested function is a closure, as in Python: it reads the parameters and local variables
++of the enclosing function when it is called, not when it is defined. Its own parameters,
++local variables, and ``return`` statements are separate from those of the enclosing function.
++
++.. code:: python
++
++    @wp.kernel
++    def affine(p: wp.array[float], x: wp.array[float], out: wp.array[float]):
++        i = wp.tid()
++        s = p[0]
++        b = p[1]
++        f = lambda v: v * s + b
++
++        def clamp(v):
++            if v > 1.0:
++                return 1.0
++            return v
++
++        out[i] = clamp(f(x[i])) + f(x[i])
++
++Parameters of nested functions do not need type annotations. Their types are taken from the
++arguments of each call, so the same nested function can be called with scalars, vectors,
++matrices, or structs. Gradients flow through calls to nested functions to both their arguments and
++the variables they capture.
++
++A nested function can also be passed to a :func:`@wp.func <warp.func>` that has a function
++parameter, and to :func:`wp.tile_map() <tile_map>`. Nested functions passed to
++:func:`wp.tile_map() <tile_map>` can only capture scalars, vectors, matrices, and structs,
++which are passed on as additional broadcast arguments (``tile_map()`` accepts at most eight operands
++including the captured values).
++
++
+ Dynamic Structs
+ ~~~~~~~~~~~~~~~
+ 
+diff --git a/warp/_src/codegen.py b/warp/_src/codegen.py
+index 9bc716b..84e2958 100644
+--- a/warp/_src/codegen.py
++++ b/warp/_src/codegen.py
+@@ -1371,7 +1371,7 @@ def _match_bound_arg_types(func, bound_arg_types, allow_erasure):
+         # Function parameters are type-erased during overload matching. User
+         # functions spell those slots with `wp.Function`; some existing
+         # builtins spell them with `Callable` for operator arguments.
+-        if isinstance(bound_arg_type, warp._src.context.Function) and (
++        if isinstance(bound_arg_type, (warp._src.context.Function, BoundClosure)) and (
+             warp._src.types.is_warp_function_annotation(func_arg_type)
+             or (func.is_builtin() and warp._src.types.is_builtin_callable_annotation(func_arg_type))
+         ):
+@@ -1471,7 +1471,7 @@ def get_callable_arg_values(func, bound_args):
+         if not warp._src.types.is_warp_function_annotation(func.input_types.get(name)):
+             continue
+ 
+-        if not isinstance(value, warp._src.context.Function):
++        if not isinstance(value, (warp._src.context.Function, BoundClosure)):
+             continue
+ 
+         if value.is_builtin() and not is_regular_builtin_callable_target(value):
+@@ -1844,9 +1844,18 @@ def specialize_callable_func(func, callable_arg_values):
+     specialized_func.__dict__.pop("_callable_specializations", None)
+     specialized_func.native_func = f"{func.native_func}_callable_{suffix_hash.hexdigest()[:12]}"
+     specialized_func.value_func = None
++    # A closure target brings the variables it captured, which the clone receives as extra arguments.
++    hidden_types = {}
++    for name, callable_func in specialization_key:
++        if isinstance(callable_func, BoundClosure):
++            for hidden_name, var in callable_func.hidden_args(f"{name}__").items():
++                hidden_types[hidden_name] = strip_reference(var.type)
++    if hidden_types:
++        specialized_func.input_types = {**func.input_types, **hidden_types}
++
+     specialized_func.adj = Adjoint(
+         func.func,
+-        overload_annotations=func.adj.arg_types,
++        overload_annotations={**func.adj.arg_types, **hidden_types},
+         is_user_function=func.adj.is_user_function,
+         skip_forward_codegen=func.adj.skip_forward_codegen,
+         skip_reverse_codegen=func.adj.skip_reverse_codegen,
+@@ -1863,6 +1872,156 @@ def specialize_callable_func(func, callable_arg_values):
+     return specialized_func
+ 
+ 
++def _scope_names(node) -> tuple[set[str], list[str]]:
++    """Return the names bound in a nested function's scope and the names it loads, in source order.
++
++    Loads of inner nested functions or lambdas that are not bound by them are included, since
++    the enclosing nested function has to provide them.
++    """
++    args = node.args
++    bound = {a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs)}
++    loads: list[str] = []
++
++    def visit(n):
++        if isinstance(n, ast.Name):
++            if isinstance(n.ctx, ast.Load):
++                loads.append(n.id)
++            else:
++                bound.add(n.id)
++        elif isinstance(n, (ast.FunctionDef, ast.Lambda)):
++            if isinstance(n, ast.FunctionDef):
++                bound.add(n.name)
++            inner_bound, inner_loads = _scope_names(n)
++            loads.extend(name for name in inner_loads if name not in inner_bound)
++        else:
++            for child in ast.iter_child_nodes(n):
++                visit(child)
++
++    for stmt in node.body if isinstance(node.body, list) else [node.body]:
++        visit(stmt)
++
++    return bound, loads
++
++
++class NestedFunction:
++    """A ``lambda`` or nested ``def`` written in the body of a kernel or function.
++
++    A nested function is a closure: it reads the variables of the enclosing function when it
++    is called. Code generation lowers each call, or each use as a function argument, to a
++    regular Warp function created for the argument types at hand, which receives the captured
++    variables as extra arguments (see :class:`BoundClosure`).
++    """
++
++    _uids = itertools.count()
++
++    def __init__(self, adj, node):
++        self.adj = adj
++        self.node = node
++        self.is_lambda = isinstance(node, ast.Lambda)
++        self.name = "lambda" if self.is_lambda else node.name
++        self.uid = next(NestedFunction._uids)
++
++        args = node.args
++        if args.vararg is not None or args.kwarg is not None or args.kwonlyargs or args.posonlyargs:
++            raise WarpCodegenError(
++                f"Nested function '{self.name}' may only have plain positional parameters, "
++                "variadic and keyword-only parameters are not supported"
++            )
++        if args.defaults:
++            raise WarpCodegenError(f"Nested function '{self.name}' cannot have default parameter values")
++        if not self.is_lambda and node.decorator_list:
++            raise WarpCodegenError(f"Nested function '{self.name}' cannot have decorators")
++
++        self.params = tuple(a.arg for a in args.args)
++        bound, loads = _scope_names(node)
++        self.free_names = tuple(name for name in dict.fromkeys(loads) if name not in bound)
++
++        # lifted functions by call signature, and numbering of the captured-value signatures seen
++        self.lifted: dict[Any, warp._src.context.Function] = {}
++        self.signature_ids: dict[Any, int] = {}
++
++    def __repr__(self):
++        return f"<nested function {self.name}({', '.join(self.params)})>"
++
++
++class BoundClosure:
++    """A :class:`NestedFunction` together with the values of the variables it captures.
++
++    Captures are the values of the enclosing function's variables at the moment the closure is
++    called or handed to another function. A captured variable is passed on as an extra argument
++    of the function that the closure is lowered to, so that gradients reach it. Captured
++    functions are carried along by name.
++    """
++
++    def __init__(self, nested: NestedFunction, captures: dict[str, Any]):
++        self.nested = nested
++        self.captures = captures
++
++    @property
++    def key(self):
++        return self.nested.name
++
++    @property
++    def native_func(self):
++        sig = self.cache_key()
++        index = self.nested.signature_ids.setdefault(sig, len(self.nested.signature_ids))
++        return f"closure{self.nested.uid}_{index}"
++
++    @property
++    def namespace(self):
++        return ""
++
++    def is_builtin(self):
++        return False
++
++    def cache_key(self):
++        items = []
++        for name, value in self.captures.items():
++            if isinstance(value, Var):
++                items.append((name, strip_reference(value.type)))
++            elif isinstance(value, BoundClosure):
++                items.append((name, value.cache_key()))
++            else:
++                items.append((name, value))
++        return (self.nested.uid, tuple(items))
++
++    def __eq__(self, other):
++        return isinstance(other, BoundClosure) and self.cache_key() == other.cache_key()
++
++    def __hash__(self):
++        return hash(self.cache_key())
++
++    def hidden_args(self, prefix: str = "") -> dict[str, Var]:
++        """Return the captured variables, keyed by the name of the extra argument that carries each."""
++        out = {}
++        for name, value in self.captures.items():
++            if isinstance(value, Var):
++                out[prefix + name] = value
++            elif isinstance(value, BoundClosure):
++                out.update(value.hidden_args(f"{prefix}{name}__"))
++        return out
++
++    def function_captures(self) -> dict[str, Any]:
++        """Return the captured functions and closures."""
++        return {name: v for name, v in self.captures.items() if not isinstance(v, Var)}
++
++    def remap(self, params: Mapping[str, Var], prefix: str = "") -> BoundClosure:
++        """Return a copy that reads its captured variables from the arguments ``params``."""
++        captures = {}
++        for name, value in self.captures.items():
++            if isinstance(value, Var):
++                captures[name] = params[prefix + name]
++            elif isinstance(value, BoundClosure):
++                captures[name] = value.remap(params, f"{prefix}{name}__")
++            else:
++                captures[name] = value
++        return BoundClosure(self.nested, captures)
++
++
++def is_closure(value) -> bool:
++    return isinstance(value, (NestedFunction, BoundClosure))
++
++
+ def get_arg_type(arg: Var | Any) -> type:
+     arg = strip_reference(arg)
+ 
+@@ -1886,6 +2045,7 @@ def get_arg_type(arg: Var | Any) -> type:
+             warp._src.types._ArrayAnnotationBase,
+             warp._src.codegen.Struct,
+             warp._src.context.Function,
++            BoundClosure,
+             tuple_t,
+             slice_t,
+             tile,
+@@ -1906,7 +2066,7 @@ def get_arg_type(arg: Var | Any) -> type:
+ def get_arg_value(arg: Any) -> Any:
+     arg = strip_reference(arg)
+ 
+-    if isinstance(arg, (type, str, warp._src.context.Function)):
++    if isinstance(arg, (type, str, warp._src.context.Function, BoundClosure)):
+         return arg
+ 
+     if isinstance(arg, Sequence):
+@@ -2552,14 +2712,26 @@ class Adjoint:
+         # only become known after a shared helper has already been built.
+         adj.slot_augassign_error: str | None = None
+ 
++        adj.nested_functions = {}  # nested functions by defining AST node
++        arg_vars = {a.label: a for a in adj.args}
++
+         # Function-specialized functions replace selected argument Vars with
+         # Function objects so calls like `op(x)` resolve statically.
+         for a in adj.args:
+             if callable_arg_values is not None and a.label in callable_arg_values:
+-                adj.symbols[a.label] = callable_arg_values[a.label]
++                target = callable_arg_values[a.label]
++                if isinstance(target, BoundClosure):
++                    target = target.remap(arg_vars, f"{a.label}__")
++                adj.symbols[a.label] = target
+             else:
+                 adj.symbols[a.label] = a
+ 
++        # Functions captured by a function that a closure was lowered to.
++        for name, target in getattr(adj, "closure_captures", {}).items():
++            if isinstance(target, BoundClosure):
++                target = target.remap(arg_vars, f"{name}__")
++            adj.symbols[name] = target
++
+         # recursively evaluate function body
+         try:
+             adj.eval(adj.tree.body[0])
+@@ -3069,6 +3241,10 @@ class Adjoint:
+         return ref_var
+ 
+     def resolve_call(adj, func, args, kwargs, type_args=None, min_outputs=None, arg_nodes=None, kwarg_nodes=None):
++        # Closures are handed over together with the values they capture right now.
++        args = [adj.bind_closure(x) if isinstance(x, NestedFunction) else x for x in args]
++        kwargs = {k: adj.bind_closure(v) if isinstance(v, NestedFunction) else v for k, v in kwargs.items()}
++
+         # Extract the types and values passed as arguments to the function call.
+         arg_types = tuple(get_arg_type(x) for x in args)
+         kwarg_types = {k: get_arg_type(v) for k, v in kwargs.items()}
+@@ -3126,6 +3302,10 @@ class Adjoint:
+         callable_arg_values = get_callable_arg_values(func, bound_args)
+         if callable_arg_values is not None:
+             func = specialize_callable_func(func, callable_arg_values)
++            # pass the variables captured by closure targets as extra arguments
++            for name, target in callable_arg_values.items():
++                if isinstance(target, BoundClosure):
++                    bound_args.update(target.hidden_args(f"{name}__"))
+ 
+         return func, bound_args, bound_arg_nodes
+ 
+@@ -4003,7 +4183,235 @@ class Adjoint:
+         adj.blocks[-1].reverse_calls.update(body_block.replay_calls | body_block.reverse_calls)
+         adj.blocks[-1].reverse_calls.update(cond_block.replay_calls)
+ 
++    # ------------------------------------------------------------------
++    # nested functions (lambda expressions and nested defs)
++
++    def get_nested_function(adj, node) -> NestedFunction:
++        nested = adj.nested_functions.get(node)
++        if nested is None:
++            nested = adj.nested_functions[node] = NestedFunction(adj, node)
++        return nested
++
++    def emit_nested_def(adj, node):
++        nested = adj.get_nested_function(node)
++        previous = adj.symbols.get(node.name)
++        if previous is not None and previous is not nested and not is_closure(previous):
++            raise WarpCodegenError(f"Nested function '{node.name}' would replace the existing variable of that name")
++        adj.symbols[node.name] = nested
++        return nested
++
++    def emit_Lambda(adj, node):
++        return adj.get_nested_function(node)
++
++    def bind_closure(adj, closure) -> BoundClosure:
++        """Capture the current values of the variables that a nested function reads from this function."""
++        if isinstance(closure, BoundClosure):
++            return closure
++
++        captures = {}
++        for name in closure.free_names:
++            value = adj.symbols.get(name)
++            if value is None:
++                # not a local of the enclosing function: resolved as a global or Python-scope value
++                continue
++            if value is closure:
++                raise WarpCodegenError(f"Recursive nested function '{closure.name}' is not supported")
++            if isinstance(value, NestedFunction):
++                value = adj.bind_closure(value)
++            captures[name] = value
++
++        return BoundClosure(closure, captures)
++
++    def lift_closure(adj, closure: BoundClosure, param_types: Mapping[str, Any]):
++        """Return the Warp function that a closure is lowered to for the given argument types.
++
++        The function takes the parameters of the nested function followed by one argument for
++        each captured variable. Its body is the body of the nested function, resolved in the scope
++        of the function that contains the nested function.
++        """
++        nested = closure.nested
++        hidden = closure.hidden_args()
++        hidden_types = {name: strip_reference(var.type) for name, var in hidden.items()}
++
++        cache_key = (tuple(param_types.items()), closure.cache_key())
++        lifted = nested.lifted.get(cache_key)
++        if lifted is not None:
++            return lifted
++
++        owner = nested.adj
++        owner_func = owner.func
++
++        arg_names = [*param_types, *hidden_types]
++        if len(set(arg_names)) != len(arg_names):
++            raise WarpCodegenError(f"Nested function '{nested.name}' has parameters clashing with captured variables")
++
++        key = make_full_qualified_name(f"{owner.fun_name}__{nested.name}_{nested.uid}_{len(nested.lifted)}")
++
++        # source of the function the closure is lowered to
++        body = [ast.fix_missing_locations(ast.copy_location(ast.Return(value=nested.node.body), nested.node))]
++        if not nested.is_lambda:
++            body = nested.node.body
++        definition = ast.FunctionDef(
++            name=key,
++            args=ast.arguments(
++                posonlyargs=[],
++                args=[ast.arg(arg=name) for name in arg_names],
++                vararg=None,
++                kwonlyargs=[],
++                kw_defaults=[],
++                kwarg=None,
++                defaults=[],
++            ),
++            body=body,
++            decorator_list=[],
++            returns=None,
++            type_params=[],
++        )
++        source = ast.unparse(ast.fix_missing_locations(ast.Module(body=[definition], type_ignores=[])))
++
++        # A stand-in Python function that shares the globals and closure variables of the
++        # function that contains the nested function, so that names resolve as they do there.
++        free_values = get_closure_vars(owner_func)
++        factory_source = (
++            f"def _factory({', '.join(free_values)}):\n"
++            f"    def {key}({', '.join(arg_names)}):\n"
++            f"        {'; '.join(n for n in free_values if n not in arg_names) or 'pass'}\n"
++            f"    return {key}\n"
++        )
++        namespace: dict[str, Any] = {}
++        exec(compile(factory_source, owner.filename, "exec"), namespace)  # noqa: S102
++        stand_in = namespace["_factory"](*free_values.values())
++        stand_in = types.FunctionType(
++            stand_in.__code__, owner_func.__globals__, key, None, stand_in.__closure__
++        )
++
++        annotations = {**param_types, **hidden_types}
++        lifted = warp._src.context.Function(
++            func=stand_in,
++            key=key,
++            namespace="",
++            module=None,
++            value_func=None,
++            source=source,
++            overloaded_annotations=annotations,
++            scope_locals={},
++        )
++        lifted.adj.fun_lineno = owner.fun_lineno + nested.node.lineno - 1
++        lifted.adj.closure_captures = closure.function_captures()
++        lifted.adj.used_by_backward_kernel = owner.used_by_backward_kernel
++        lifted.adj.force_adjoint_codegen = owner.force_adjoint_codegen
++
++        nested.lifted[cache_key] = lifted
++        return lifted
++
++    def bind_closure_arguments(adj, closure: BoundClosure, args, kwargs) -> dict[str, Any]:
++        """Match call arguments to the parameters of a nested function, in parameter order."""
++        name = closure.nested.name
++        params = closure.nested.params
++        if len(args) > len(params):
++            raise WarpCodegenError(f"Nested function '{name}' takes {len(params)} arguments but {len(args)} were given")
++
++        values = dict(zip(params, args, strict=False))
++        for key, value in kwargs.items():
++            if key not in params or key in values:
++                raise WarpCodegenError(f"Nested function '{name}' got an unexpected argument '{key}'")
++            values[key] = value
++
++        missing = [key for key in params if key not in values]
++        if missing:
++            raise WarpCodegenError(f"Nested function '{name}' is missing arguments: {', '.join(missing)}")
++
++        return {key: values[key] for key in params}
++
++    def emit_closure_call(adj, closure, node, return_value_used=True):
++        args = []
++        for x in node.args:
++            if isinstance(x, ast.Starred):
++                args.extend(adj.unpack_starred(x))
++            else:
++                args.append(adj.resolve_arg(x))
++        kwargs = {x.arg: adj.resolve_arg(x.value) for x in node.keywords}
++
++        return adj.call_closure(
++            closure,
++            args,
++            kwargs,
++            min_outputs=getattr(node, "expects", None),
++            return_value_used=return_value_used,
++        )
++
++    def call_closure(adj, closure, args, kwargs, min_outputs=None, return_value_used=True):
++        closure = adj.bind_closure(closure)
++        args = [adj.bind_closure(x) if isinstance(x, NestedFunction) else x for x in args]
++        kwargs = {k: adj.bind_closure(v) if isinstance(v, NestedFunction) else v for k, v in kwargs.items()}
++
++        values = adj.bind_closure_arguments(closure, args, kwargs)
++        param_types = {
++            name: warp._src.context.Function
++            if isinstance(value, (warp._src.context.Function, BoundClosure))
++            else strip_reference(get_arg_type(value))
++            for name, value in values.items()
++        }
++        lifted = adj.lift_closure(closure, param_types)
++
++        return adj.add_call(
++            lifted,
++            list(values.values()),
++            closure.hidden_args(),
++            {},
++            min_outputs=min_outputs,
++            return_value_used=return_value_used,
++        )
++
++    def lower_closure_args(adj, func, args, kwargs):
++        """Replace a closure passed to a built-in function by a function and the values it captured."""
++        if func.key != "tile_map":
++            raise WarpCodegenError(
++                f"A nested function or lambda cannot be passed to wp.{func.key}(); it can be called directly, "
++                "passed to wp.tile_map(), or passed to a @wp.func that takes a function parameter"
++            )
++
++        if kwargs or not args or not is_closure(args[0]) or any(is_closure(x) for x in args[1:]):
++            raise WarpCodegenError("wp.tile_map() takes a nested function or lambda as its first positional argument")
++
++        closure = adj.bind_closure(args[0])
++        operands = list(args[1:])
++        nested = closure.nested
++        if len(operands) != len(nested.params):
++            raise WarpCodegenError(
++                f"Nested function '{nested.name}' takes {len(nested.params)} arguments "
++                f"but wp.tile_map() passes {len(operands)} tile or value operands"
++            )
++
++        from warp._src.builtins import _is_tile_map_element_type_supported  # noqa: PLC0415
++
++        param_types = {}
++        for name, operand in zip(nested.params, operands, strict=True):
++            operand_type = strip_reference(get_arg_type(operand))
++            param_types[name] = operand_type.dtype if is_tile(operand_type) else operand_type
++
++        hidden = closure.hidden_args()
++        for name, var in hidden.items():
++            if not _is_tile_map_element_type_supported(strip_reference(var.type)):
++                raise WarpCodegenError(
++                    f"Nested function '{nested.name}' captures '{name}' of type "
++                    f"{type_repr(strip_reference(var.type))}, "
++                    "which wp.tile_map() cannot pass on; only scalars, vectors, matrices and structs can be captured"
++                )
++
++        if len(operands) + len(hidden) > 8:
++            raise WarpCodegenError(
++                f"Nested function '{nested.name}' needs {len(operands) + len(hidden)} arguments including captured "
++                "variables, wp.tile_map() supports at most 8"
++            )
++
++        lifted = adj.lift_closure(closure, param_types)
++        return [lifted, *operands, *hidden.values()], kwargs
++
+     def emit_FunctionDef(adj, node):
++        if node is not adj.tree.body[0]:
++            return adj.emit_nested_def(node)
++
+         adj.fun_def_lineno = node.lineno
+ 
+         for f in node.body:
+@@ -4112,6 +4520,11 @@ class Adjoint:
+                 # only assigned on the 'if' path
+                 merged[sym] = if_var
+             else:
++                if not isinstance(if_var, Var) or not isinstance(else_var, Var):
++                    raise WarpCodegenError(
++                        f"The function-valued local '{sym}' is bound differently in the branches of a conditional, "
++                        "which is not supported"
++                    )
+                 # insert a phi function that selects the 'if'/'else' version based on cond
+                 merged[sym] = adj.add_builtin_call("where", [cond, if_var, else_var])
+ 
+@@ -5061,6 +5474,9 @@ class Adjoint:
+         if func is None:
+             func = adj.eval(node.func)
+ 
++        if is_closure(func):
++            return adj.emit_closure_call(func, node, return_value_used=return_value_used)
++
+         if warp._src.types.is_native_type(func):
+             return adj.emit_native_type_constructor(func, node)
+ 
+@@ -5192,6 +5608,12 @@ class Adjoint:
+         kwargs = {x.arg: adj.resolve_arg(x.value) for x in node.keywords}
+         kwarg_nodes = {x.arg: x.value for x in node.keywords}
+ 
++        if isinstance(func, warp._src.context.Function) and func.is_builtin():
++            if any(is_closure(x) for x in (*args, *kwargs.values())):
++                args, kwargs = adj.lower_closure_args(func, args, kwargs)
++                arg_nodes = [None] * len(args)
++                kwarg_nodes = {}
++
+         if adj.builder_options.get("verify_autograd_array_access", False):
+             out, resolved_func, resolved_bound_args = adj.add_call(
+                 func,
+@@ -6157,6 +6579,16 @@ class Adjoint:
+             # so later calls through the local resolve to it. This covers `f = my_func`,
+             # `f = mod.func`, and `f = wp.static(...)` returning a function. Without this the
+             # function would be routed through Var-shaped logic and miscompiled.
++            if is_closure(rhs):
++                if name in adj.symbols and not is_closure(adj.symbols[name]) and not isinstance(
++                    adj.symbols[name], warp._src.context.Function
++                ):
++                    raise WarpCodegenError(
++                        f"Error, rebinding the value local '{name}' to a nested function is not supported."
++                    )
++                adj.symbols[name] = rhs
++                return
++
+             if isinstance(rhs, warp._src.context.Function):
+                 if name in adj.symbols and isinstance(adj.symbols[name], warp._src.context.Function):
+                     if adj.symbols[name] is not rhs:
+@@ -6174,7 +6606,7 @@ class Adjoint:
+                 # not have function pointers, so a mixed function/value local has no codegen-able
+                 # meaning. Guard here before the generic type check below, which would otherwise read
+                 # `adj.symbols[name].type` and fail with an opaque AttributeError on the Function.
+-                if isinstance(adj.symbols[name], warp._src.context.Function):
++                if isinstance(adj.symbols[name], (warp._src.context.Function, NestedFunction, BoundClosure)):
+                     raise WarpCodegenError(
+                         f"Error, rebinding function-valued local '{name}' to a non-function value is not "
+                         "supported. Warp does not have function pointers, so a local bound to a function "
+@@ -7065,6 +7497,7 @@ class Adjoint:
+ 
+     node_visitors: ClassVar[dict[type[ast.AST], Callable]] = {
+         ast.FunctionDef: emit_FunctionDef,
++        ast.Lambda: emit_Lambda,
+         ast.If: emit_If,
+         ast.IfExp: emit_IfExp,
+         ast.Compare: emit_Compare,
+diff --git a/warp/tests/test_nested_func.py b/warp/tests/test_nested_func.py
+new file mode 100644
+index 0000000..d0e0e2e
+--- /dev/null
++++ b/warp/tests/test_nested_func.py
+@@ -0,0 +1,357 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# SPDX-License-Identifier: Apache-2.0
++
++"""Tests for ``lambda`` expressions and nested ``def`` functions inside kernels and functions."""
++
++import unittest
++
++import numpy as np
++
++import warp as wp
++from warp.tests.unittest_utils import *
++
++
++@wp.struct
++class NestedPair:
++    a: float
++    v: wp.vec2
++
++
++@wp.func
++def nested_apply_twice(f: wp.Function, x: float):
++    return f(f(x))
++
++
++@wp.func
++def nested_apply_vec(f: wp.Function, x: wp.vec3):
++    return f(x) + f(2.0 * x)
++
++
++@wp.func
++def nested_in_func(a: float, b: float):
++    f = lambda u, w: u * w + a
++
++    def g(u):
++        r = float(0.0)
++        for k in range(3):
++            r += f(u, float(k))
++        return r
++
++    return g(b) + f(a, b)
++
++
++@wp.kernel
++def nested_lambda_kernel(p: wp.array[float], x: wp.array[float], out: wp.array[float]):
++    i = wp.tid()
++    s = p[0]
++    b = p[1]
++    f = lambda v: v * s + b
++    out[i] = f(x[i]) + f(2.0 * x[i]) - f(1.0)
++
++
++@wp.kernel
++def nested_clamp_kernel(x: wp.array[float], lo: float, hi: float, out: wp.array[float]):
++    i = wp.tid()
++
++    def clamp_it(v):
++        if v < lo:
++            return lo
++        if v > hi:
++            return hi
++        return v
++
++    out[i] = clamp_it(x[i]) + clamp_it(x[i] * 2.0)
++
++
++@wp.kernel
++def nested_late_binding_kernel(x: wp.array[float], out: wp.array[float]):
++    i = wp.tid()
++    acc = float(0.0)
++    scale = float(1.0)
++    g = lambda v: v * scale + acc
++    for j in range(4):
++        scale = float(j) + 1.0
++        acc = acc + g(x[i])
++    out[i] = acc
++
++
++@wp.kernel
++def nested_generic_kernel(out: wp.array[float]):
++    f = lambda a, b: a * 2.0 + b
++    v = f(wp.vec3(1.0, 2.0, 3.0), wp.vec3(1.0, 2.0, 3.0))
++    out[0] = v[0] + v[1] + v[2]
++    out[1] = f(3.0, 1.0)
++    m = f(wp.mat22(1.0, 2.0, 3.0, 4.0), wp.mat22(1.0, 2.0, 3.0, 4.0))
++    out[2] = m[1, 1]
++
++
++@wp.kernel
++def nested_struct_kernel(x: wp.array[float], out: wp.array[float]):
++    i = wp.tid()
++    st = NestedPair()
++    st.a = x[i]
++    st.v = wp.vec2(x[i], 2.0)
++
++    def g(q):
++        r = NestedPair()
++        r.a = q.a * x[i]
++        r.v = q.v * q.a
++        return r
++
++    r = g(st)
++    out[i] = r.a + r.v[0] + r.v[1]
++
++
++@wp.kernel
++def nested_grad_kernel(p: wp.array[float], x: wp.array[float], out: wp.array[float]):
++    i = wp.tid()
++    s = p[0]
++    b = p[1]
++    f = lambda v: v * s + b * v * v
++
++    def h(v):
++        if v > 0.0:
++            return wp.sin(v) * s
++        return f(v) + b
++
++    out[i] = f(x[i]) + h(x[i]) + h(-x[i]) + nested_apply_twice(f, x[i]) + nested_apply_twice(h, x[i])
++
++
++@wp.kernel
++def nested_vec_arg_kernel(p: wp.array[float], x: wp.array[wp.vec3], out: wp.array[wp.vec3]):
++    i = wp.tid()
++    s = p[0]
++    f = lambda v: v * s
++    out[i] = nested_apply_vec(f, x[i])
++
++
++@wp.kernel
++def nested_func_kernel(arr: wp.array[float], n: int, out: wp.array[float]):
++    i = wp.tid()
++
++    def pick(j):
++        return arr[j] * 2.0
++
++    def two(u):
++        return u, u * 3.0
++
++    total = float(0.0)
++    for j in range(n):
++        total += pick(j)
++    a, b = two(total)
++    out[i] = a + b + nested_in_func(arr[0], arr[1])
++
++
++TILE_SIZE = 8
++
++
++@wp.kernel
++def nested_tile_map_kernel(x: wp.array[float], p: wp.array[float], out: wp.array[float]):
++    t = wp.tile_load(x, shape=TILE_SIZE)
++    s = p[0]
++    sq = lambda v: v * v
++    f = lambda v: sq(v) * s + 1.0
++    wp.tile_store(out, wp.tile_map(f, t) + wp.tile_map(lambda v: v * s, t))
++
++
++def make_nested_kernel(scale, variant):
++    if variant == 0:
++
++        @wp.kernel
++        def kernel(x: wp.array[float], out: wp.array[float]):
++            i = wp.tid()
++            f = lambda v: v * scale
++            out[i] = f(x[i])
++
++    elif variant == 1:
++
++        @wp.kernel
++        def kernel(x: wp.array[float], out: wp.array[float]):
++            i = wp.tid()
++            f = lambda v: v * scale + 1.0
++            out[i] = f(x[i])
++
++    else:
++
++        @wp.kernel
++        def kernel(x: wp.array[float], out: wp.array[float]):
++            i = wp.tid()
++
++            def f(v):
++                t = v * scale
++                return t - 1.0
++
++            out[i] = f(x[i])
++
++    return kernel
++
++
++def test_lambda_closure(test, device):
++    x = np.linspace(-2.0, 3.0, 8).astype(np.float32)
++    out = wp.zeros(8, dtype=float, device=device)
++    params = wp.array([2.0, 0.5], dtype=float, device=device)
++    wp.launch(nested_lambda_kernel, 8, inputs=[params, wp.array(x, device=device)], outputs=[out], device=device)
++
++    def f(v):
++        return v * 2.0 + 0.5
++
++    np.testing.assert_allclose(out.numpy(), f(x) + f(2 * x) - f(1.0), rtol=1e-5)
++
++
++def test_nested_def_early_return(test, device):
++    x = np.linspace(-2.0, 3.0, 8).astype(np.float32)
++    out = wp.zeros(8, dtype=float, device=device)
++    wp.launch(nested_clamp_kernel, 8, inputs=[wp.array(x, device=device), -1.0, 1.5], outputs=[out], device=device)
++    clamp = lambda v: np.clip(v, -1.0, 1.5)
++    np.testing.assert_allclose(out.numpy(), clamp(x) + clamp(2 * x), rtol=1e-5)
++
++
++def test_late_binding(test, device):
++    x = np.linspace(-2.0, 3.0, 8).astype(np.float32)
++    out = wp.zeros(8, dtype=float, device=device)
++    wp.launch(nested_late_binding_kernel, 8, inputs=[wp.array(x, device=device)], outputs=[out], device=device)
++
++    acc = 0.0
++    scale = 1.0
++    g = lambda v: v * scale + acc
++    for j in range(4):
++        scale = j + 1.0
++        acc = acc + g(x)
++    np.testing.assert_allclose(out.numpy(), acc, rtol=1e-5)
++
++
++def test_parameter_types_follow_arguments(test, device):
++    out = wp.zeros(3, dtype=float, device=device)
++    wp.launch(nested_generic_kernel, 1, outputs=[out], device=device)
++    np.testing.assert_allclose(out.numpy(), [18.0, 7.0, 12.0])
++
++
++def test_struct_arguments_and_returns(test, device):
++    x = np.linspace(-2.0, 3.0, 8).astype(np.float32)
++    out = wp.zeros(8, dtype=float, device=device)
++    wp.launch(nested_struct_kernel, 8, inputs=[wp.array(x, device=device)], outputs=[out], device=device)
++    np.testing.assert_allclose(out.numpy(), 2.0 * x * x + 2.0 * x, rtol=1e-5)
++
++
++def test_inside_func_and_multiple_returns(test, device):
++    arr = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
++    out = wp.zeros(1, dtype=float, device=device)
++    wp.launch(nested_func_kernel, 1, inputs=[wp.array(arr, device=device), 4], outputs=[out], device=device)
++
++    total = (arr * 2).sum()
++    f = lambda u, w: u * w + arr[0]
++    g = lambda u: sum(f(u, float(k)) for k in range(3))
++    np.testing.assert_allclose(out.numpy()[0], total * 4 + g(arr[1]) + f(arr[0], arr[1]), rtol=1e-5)
++
++
++def test_function_parameter_gradients(test, device):
++    x = np.array([-1.5, -0.8, -0.3, 0.2, 0.6, 1.1, 1.6, 2.0], dtype=np.float64)
++    p = np.array([1.3, 0.4], dtype=np.float64)
++
++    def reference(x, p):
++        s, b = p
++        f = lambda v: v * s + b * v * v
++        h = lambda v: np.where(v > 0, np.sin(v) * s, f(v) + b)
++        return f(x) + h(x) + h(-x) + f(f(x)) + h(h(x))
++
++    x_wp = wp.array(x, dtype=float, requires_grad=True, device=device)
++    p_wp = wp.array(p, dtype=float, requires_grad=True, device=device)
++    out = wp.zeros(8, dtype=float, requires_grad=True, device=device)
++    tape = wp.Tape()
++    with tape:
++        wp.launch(nested_grad_kernel, 8, inputs=[p_wp, x_wp], outputs=[out], device=device)
++    out.grad = wp.array(np.ones(8), dtype=float, device=device)
++    tape.backward()
++
++    np.testing.assert_allclose(out.numpy(), reference(x, p), rtol=1e-4)
++
++    eps = 1e-6
++    np.testing.assert_allclose(
++        x_wp.grad.numpy(), (reference(x + eps, p) - reference(x - eps, p)) / (2 * eps), rtol=2e-3, atol=1e-3
++    )
++    expected = np.zeros(2)
++    for k in range(2):
++        hi, lo = p.copy(), p.copy()
++        hi[k] += eps
++        lo[k] -= eps
++        expected[k] = ((reference(x, hi) - reference(x, lo)) / (2 * eps)).sum()
++    np.testing.assert_allclose(p_wp.grad.numpy(), expected, rtol=2e-3, atol=1e-3)
++
++
++def test_vector_function_argument(test, device):
++    x = np.random.default_rng(0).random((4, 3)).astype(np.float32)
++    x_wp = wp.array(x, dtype=wp.vec3, requires_grad=True, device=device)
++    p_wp = wp.array([0.7], dtype=float, requires_grad=True, device=device)
++    out = wp.zeros(4, dtype=wp.vec3, requires_grad=True, device=device)
++    tape = wp.Tape()
++    with tape:
++        wp.launch(nested_vec_arg_kernel, 4, inputs=[p_wp, x_wp], outputs=[out], device=device)
++    out.grad = wp.array(np.ones((4, 3), dtype=np.float32), dtype=wp.vec3, device=device)
++    tape.backward()
++
++    np.testing.assert_allclose(out.numpy(), 3.0 * 0.7 * x, rtol=1e-5)
++    np.testing.assert_allclose(p_wp.grad.numpy(), [3.0 * x.sum()], rtol=1e-4)
++
++
++def test_tile_map(test, device):
++    x = np.linspace(-1.5, 2.0, TILE_SIZE).astype(np.float32)
++    x_wp = wp.array(x, dtype=float, requires_grad=True, device=device)
++    p_wp = wp.array([1.7], dtype=float, requires_grad=True, device=device)
++    out = wp.zeros(TILE_SIZE, dtype=float, requires_grad=True, device=device)
++    tape = wp.Tape()
++    with tape:
++        wp.launch_tiled(
++            nested_tile_map_kernel, dim=1, inputs=[x_wp, p_wp], outputs=[out], block_dim=TILE_SIZE, device=device
++        )
++    out.grad = wp.array(np.ones(TILE_SIZE, dtype=np.float32), device=device)
++    tape.backward()
++
++    np.testing.assert_allclose(out.numpy(), (x * x * 1.7 + 1.0) + x * 1.7, rtol=1e-5)
++    np.testing.assert_allclose(p_wp.grad.numpy(), [(x * x).sum() + x.sum()], rtol=1e-4)
++    np.testing.assert_allclose(x_wp.grad.numpy(), 2.0 * x * 1.7 + 1.7, rtol=1e-4, atol=1e-5)
++
++
++def test_kernels_differ_by_nested_body_and_scope(test, device):
++    x = np.arange(4, dtype=np.float32)
++    for scale in (2.0, 3.0):
++        expected = (x * scale, x * scale + 1.0, x * scale - 1.0)
++        for variant in range(3):
++            out = wp.zeros(4, dtype=float, device=device)
++            kernel = make_nested_kernel(scale, variant)
++            wp.launch(kernel, 4, inputs=[wp.array(x, device=device)], outputs=[out], device=device)
++            np.testing.assert_allclose(out.numpy(), expected[variant])
++
++
++class TestNestedFunc(unittest.TestCase):
++    pass
++
++
++devices = get_test_devices()
++
++add_function_test(TestNestedFunc, "test_lambda_closure", test_lambda_closure, devices=devices)
++add_function_test(TestNestedFunc, "test_nested_def_early_return", test_nested_def_early_return, devices=devices)
++add_function_test(TestNestedFunc, "test_late_binding", test_late_binding, devices=devices)
++add_function_test(
++    TestNestedFunc, "test_parameter_types_follow_arguments", test_parameter_types_follow_arguments, devices=devices
++)
++add_function_test(
++    TestNestedFunc, "test_struct_arguments_and_returns", test_struct_arguments_and_returns, devices=devices
++)
++add_function_test(
++    TestNestedFunc, "test_inside_func_and_multiple_returns", test_inside_func_and_multiple_returns, devices=devices
++)
++add_function_test(
++    TestNestedFunc, "test_function_parameter_gradients", test_function_parameter_gradients, devices=devices
++)
++add_function_test(TestNestedFunc, "test_vector_function_argument", test_vector_function_argument, devices=devices)
++add_function_test(TestNestedFunc, "test_tile_map", test_tile_map, devices=devices)
++add_function_test(
++    TestNestedFunc,
++    "test_kernels_differ_by_nested_body_and_scope",
++    test_kernels_differ_by_nested_body_and_scope,
++    devices=devices,
++)
++
++
++if __name__ == "__main__":
++    unittest.main(verbosity=2)
+diff --git a/warp/tests/unittest_suites.py b/warp/tests/unittest_suites.py
+index 867d570..52f3590 100644
+--- a/warp/tests/unittest_suites.py
++++ b/warp/tests/unittest_suites.py
+@@ -267,6 +267,7 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
+     )
+     from warp.tests.test_module_variants import TestModuleVariants
+     from warp.tests.test_modules_lite import TestModuleLite
++    from warp.tests.test_nested_func import TestNestedFunc
+     from warp.tests.test_noise import TestNoise
+     from warp.tests.test_operators import TestOperators
+     from warp.tests.test_options import TestCpuKernelCacheKey, TestOptions
+@@ -496,6 +497,7 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
+         TestModuleParallelLoad,
+         TestModuleVariants,
+         TestMultiGPU,
++        TestNestedFunc,
+         TestNoise,
+         TestOccupancy,
+         TestOperators,
