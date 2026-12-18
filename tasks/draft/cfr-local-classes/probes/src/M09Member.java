@@ -1,0 +1,1 @@
+public class M09Member { static String f(int p) { class Out { int a = p; class In { int b = a + 1; String s() { return "" + a + b + p; } } static int st() { return 42; } } Out o = new Out(); Out.In i = o.new In(); return i.s() + Out.st(); } public static void main(String[] a) { System.out.println(f(5)); } }

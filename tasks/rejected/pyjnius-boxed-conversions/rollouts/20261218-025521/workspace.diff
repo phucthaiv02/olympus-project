@@ -1,0 +1,1255 @@
+ jnius/jnius.pyx                          |   1 +
+ jnius/jnius_conversion.pxi               | 312 +++++++++++++++--------
+ jnius/jnius_export_class.pxi             |  16 ++
+ jnius/jnius_proxy.pxi                    |  11 +-
+ jnius/jnius_utils.pxi                    |  71 +++++-
+ tests/java-src/org/jnius/BoxedTypes.java | 195 +++++++++++++++
+ tests/test_arraylist.py                  |   2 +-
+ tests/test_boxed_types.py                | 415 +++++++++++++++++++++++++++++++
+ 8 files changed, 897 insertions(+), 126 deletions(-)
+diff --git a/jnius/jnius.pyx b/jnius/jnius.pyx
+index 33750f4..212cb1a 100644
+--- a/jnius/jnius.pyx
++++ b/jnius/jnius.pyx
+@@ -90,6 +90,7 @@ __all__ = ('JavaObject', 'JavaClass', 'JavaMethod', 'JavaField',
+ from libc.stdlib cimport malloc, free
+ from functools import partial
+ import sys
++import math
+ import traceback
+ 
+ include "jnius_compat.pxi"
+diff --git a/jnius/jnius_conversion.pxi b/jnius/jnius_conversion.pxi
+index b6947fe..919ab43 100644
+--- a/jnius/jnius_conversion.pxi
++++ b/jnius/jnius_conversion.pxi
+@@ -5,6 +5,12 @@ cdef jstringy_arg(argtype):
+                        'Ljava/lang/CharSequence;',
+                        'Ljava/lang/Object;')
+ 
++cdef bint is_boxable_arg(py_arg, argtype):
++    # python values that are converted to a newly created boxed java object
++    if isinstance(py_arg, (bool, int, float)):
++        return True
++    return isinstance(py_arg, str) and argtype == 'Ljava/lang/Character;'
++
+ cdef void release_args(JNIEnv *j_env, tuple definition_args, pass_by_reference, jvalue *j_args, args) except *:
+     # do the conversion from a Python object to Java from a Java definition
+     cdef JavaObject jo
+@@ -19,9 +25,11 @@ cdef void release_args(JNIEnv *j_env, tuple definition_args, pass_by_reference,
+         if argtype[0] == 'L':
+             if py_arg is None:
+                 j_args[index].l = NULL
+-            if isinstance(py_arg, basestring) and \
++            elif isinstance(py_arg, basestring) and \
+                     jstringy_arg(argtype):
+                 j_env[0].DeleteLocalRef(j_env, j_args[index].l)
++            elif is_boxable_arg(py_arg, argtype):
++                j_env[0].DeleteLocalRef(j_env, j_args[index].l)
+         elif argtype[0] == '[':
+             if pass_by_reference[min(index, last_pass_by_ref_index)] and hasattr(args[index], '__setitem__'):
+                 ret = convert_jarray_to_python(j_env, argtype[1:], j_args[index].l)
+@@ -61,17 +69,11 @@ cdef void populate_args(JNIEnv *j_env, tuple definition_args, jvalue *j_args, ar
+             if py_arg is None:
+                 j_args[index].l = NULL
+ 
+-            # numeric types
+-            elif isinstance(py_arg, int):
+-                j_args[index].l = convert_python_to_jobject(
+-                    j_env, 'Ljava/lang/Integer;', py_arg
+-                )
+-                check_assignable_from_str(j_env, 'java/lang/Integer', argtype[1:-1])
+-            elif isinstance(py_arg, float):
+-                j_args[index].l = convert_python_to_jobject(
+-                    j_env, 'Ljava/lang/Float;', py_arg
++            # numeric types, characters
++            elif is_boxable_arg(py_arg, argtype):
++                j_args[index].l = convert_python_to_boxed(
++                    j_env, argtype[1:-1], py_arg
+                 )
+-                check_assignable_from_str(j_env, 'java/lang/Float', argtype[1:-1])
+             # string types
+             elif isinstance(py_arg, base_string) and jstringy_arg(argtype):
+                 j_args[index].l = convert_pystr_to_java(
+@@ -108,7 +110,7 @@ cdef void populate_args(JNIEnv *j_env, tuple definition_args, jvalue *j_args, ar
+ 
+             # array
+             elif isinstance(py_arg, (tuple, list)):
+-                j_args[index].l = convert_pyarray_to_java(j_env, argtype, py_arg)
++                j_args[index].l = convert_pyarray_to_java(j_env, argtype, py_arg, True)
+ 
+             # lambda or function
+             elif callable(py_arg):
+@@ -149,7 +151,7 @@ cdef void populate_args(JNIEnv *j_env, tuple definition_args, jvalue *j_args, ar
+                 raise JavaException('Expecting a python list/tuple, got '
+                         '{0!r}'.format(py_arg))
+             j_args[index].l = convert_pyarray_to_java(
+-                    j_env, argtype[1:], py_arg)
++                    j_env, argtype[1:], py_arg, False)
+ 
+ 
+ cdef convert_jobject_to_python(JNIEnv *j_env, definition, jobject j_object):
+@@ -162,8 +164,11 @@ cdef convert_jobject_to_python(JNIEnv *j_env, definition, jobject j_object):
+     cdef jclass retclass
+     cdef jmethodID retmeth
+ 
++    if j_object == NULL:
++        return None
++
+     # we got a generic object -> lookup for the real name instead.
+-    if r == 'java/lang/Object':
++    if r in ('java/lang/Object', 'java/lang/Number'):
+         r = definition = lookup_java_object_name(j_env, j_object)
+         # print('cjtp:r {0} definition {1}'.format(r, definition))
+ 
+@@ -211,7 +216,7 @@ cdef convert_jobject_to_python(JNIEnv *j_env, definition, jobject j_object):
+     if r == 'java/lang/Boolean':
+         retclass = j_env[0].GetObjectClass(j_env, j_object)
+         retmeth = j_env[0].GetMethodID(j_env, retclass, 'booleanValue', '()Z')
+-        return j_env[0].CallBooleanMethod(j_env, j_object, retmeth)
++        return True if j_env[0].CallBooleanMethod(j_env, j_object, retmeth) else False
+     if r == 'java/lang/Byte':
+         retclass = j_env[0].GetObjectClass(j_env, j_object)
+         retmeth = j_env[0].GetMethodID(j_env, retclass, 'byteValue', '()B')
+@@ -219,7 +224,7 @@ cdef convert_jobject_to_python(JNIEnv *j_env, definition, jobject j_object):
+     if r == 'java/lang/Character':
+         retclass = j_env[0].GetObjectClass(j_env, j_object)
+         retmeth = j_env[0].GetMethodID(j_env, retclass, 'charValue', '()C')
+-        return ord(j_env[0].CallCharMethod(j_env, j_object, retmeth))
++        return chr(j_env[0].CallCharMethod(j_env, j_object, retmeth))
+ 
+     if r not in jclass_register:
+         if r.startswith('$Proxy'):
+@@ -478,28 +483,9 @@ cdef jobject convert_python_to_jobject(JNIEnv *j_env, definition, obj) except *:
+         elif isinstance(obj, base_string) and jstringy_arg(definition):
+             return convert_pystr_to_java(j_env, to_unicode(obj))
+ 
+-        # numeric types
+-        elif isinstance(obj, int) and \
+-                definition in (
+-                    'Ljava/lang/Integer;',
+-                    'Ljava/lang/Number;',
+-                    'Ljava/lang/Long;',
+-                    'Ljava/lang/Object;'):
+-            j_ret[0].i = int(obj)
+-            retclass = j_env[0].FindClass(j_env, 'java/lang/Integer')
+-            retmidinit = j_env[0].GetMethodID(j_env, retclass, '<init>', '(I)V')
+-            retobject = j_env[0].NewObjectA(j_env, retclass, retmidinit, j_ret)
+-            return retobject
+-        elif isinstance(obj, float) and \
+-                definition in (
+-                    'Ljava/lang/Float;',
+-                    'Ljava/lang/Number;',
+-                    'Ljava/lang/Object;'):
+-            j_ret[0].f = obj
+-            retclass = j_env[0].FindClass(j_env, 'java/lang/Float')
+-            retmidinit = j_env[0].GetMethodID(j_env, retclass, '<init>', '(F)V')
+-            retobject = j_env[0].NewObjectA(j_env, retclass, retmidinit, j_ret)
+-            return retobject
++        # numeric types, characters
++        elif is_boxable_arg(obj, definition):
++            return convert_python_to_boxed(j_env, definition[1:-1], obj)
+ 
+         # implementation of Java class in Python (needs j_cls)
+         elif isinstance(obj, type):
+@@ -530,7 +516,7 @@ cdef jobject convert_python_to_jobject(JNIEnv *j_env, definition, obj) except *:
+ 
+         # array
+         elif isinstance(obj, (tuple, list)):
+-            return convert_pyarray_to_java(j_env, definition, obj)
++            return convert_pyarray_to_java(j_env, definition, obj, True)
+ 
+         else:
+             raise JavaException('Invalid python object for this '
+@@ -538,63 +524,146 @@ cdef jobject convert_python_to_jobject(JNIEnv *j_env, definition, obj) except *:
+                         definition[1:-1], obj))
+ 
+     elif definition[0] == '[':
+-        conversions = {
+-            int: 'I',
+-            bool: 'Z',
+-            float: 'F',
+-            unicode: 'Ljava/lang/String;',
+-            bytes: 'B'
+-        }
+-        retclass = j_env[0].FindClass(j_env, 'java/lang/Object')
+-        retobject = j_env[0].NewObjectArray(j_env, len(obj), retclass, NULL)
+-        for index, item in enumerate(obj):
+-            item_definition = conversions.get(type(item), definition[1:])
+-            retsubobject = convert_python_to_jobject(
+-                    j_env, item_definition, item)
+-            j_env[0].SetObjectArrayElement(j_env, retobject, index,
+-                    retsubobject)
+-            j_env[0].DeleteLocalRef(j_env, retsubobject)
+-        return retobject
+-
+-    elif definition == 'B':
+-        retclass = j_env[0].FindClass(j_env, 'java/lang/Byte')
+-        retmidinit = j_env[0].GetMethodID(j_env, retclass, '<init>', '(B)V')
+-        j_ret[0].b = obj
+-    elif definition == 'S':
+-        retclass = j_env[0].FindClass(j_env, 'java/lang/Short')
+-        retmidinit = j_env[0].GetMethodID(j_env, retclass, '<init>', '(S)V')
+-        j_ret[0].s = obj
+-    elif definition == 'I':
+-        retclass = j_env[0].FindClass(j_env, 'java/lang/Integer')
+-        retmidinit = j_env[0].GetMethodID(j_env, retclass, '<init>', '(I)V')
+-        j_ret[0].i = int(obj)
+-    elif definition == 'J':
+-        retclass = j_env[0].FindClass(j_env, 'java/lang/Long')
+-        retmidinit = j_env[0].GetMethodID(j_env, retclass, '<init>', '(J)V')
+-        j_ret[0].j = obj
+-    elif definition == 'F':
+-        retclass = j_env[0].FindClass(j_env, 'java/lang/Float')
+-        retmidinit = j_env[0].GetMethodID(j_env, retclass, '<init>', '(F)V')
+-        j_ret[0].f = obj
+-    elif definition == 'D':
+-        retclass = j_env[0].FindClass(j_env, 'java/lang/Double')
+-        retmidinit = j_env[0].GetMethodID(j_env, retclass, '<init>', '(D)V')
+-        j_ret[0].d = obj
+-    elif definition == 'C':
+-        retclass = j_env[0].FindClass(j_env, 'java/lang/Char')
+-        retmidinit = j_env[0].GetMethodID(j_env, retclass, '<init>', '(C)V')
+-        j_ret[0].c = ord(obj)
+-    elif definition == 'Z':
+-        retclass = j_env[0].FindClass(j_env, 'java/lang/Boolean')
+-        retmidinit = j_env[0].GetMethodID(j_env, retclass, '<init>', '(Z)V')
+-        j_ret[0].z = 1 if obj else 0
++        if obj is None:
++            return NULL
++        if isinstance(obj, str) and definition == '[C':
++            obj = list(obj)
++        if not isinstance(obj, (list, tuple, ByteArray, bytes, bytearray)):
++            raise JavaTypeError(
++                'Expecting a python list/tuple, got {0!r}'.format(obj))
++        return convert_pyarray_to_java(j_env, definition[1:], obj, False)
++
++    elif definition in BOX_INFO:
++        # primitive type: the proxy machinery wants the exact boxed value
++        return convert_python_to_boxed(
++            j_env, BOX_INFO[definition][0].decode('ascii'), obj)
+     else:
+         assert(0)
+ 
+-    assert(retclass != NULL)
+-    # XXX do we need a globalref or something ?
+-    retobject = j_env[0].NewObjectA(j_env, retclass, retmidinit, j_ret)
+-    return retobject
++
++cdef object _I32_MIN = -2 ** 31
++cdef object _I32_MAX = 2 ** 31 - 1
++cdef object _I64_MIN = -2 ** 63
++cdef object _I64_MAX = 2 ** 63 - 1
++
++cdef dict BOX_INFO = {
++    'Z': (b'java/lang/Boolean', b'(Z)Ljava/lang/Boolean;'),
++    'B': (b'java/lang/Byte', b'(B)Ljava/lang/Byte;'),
++    'C': (b'java/lang/Character', b'(C)Ljava/lang/Character;'),
++    'S': (b'java/lang/Short', b'(S)Ljava/lang/Short;'),
++    'I': (b'java/lang/Integer', b'(I)Ljava/lang/Integer;'),
++    'J': (b'java/lang/Long', b'(J)Ljava/lang/Long;'),
++    'F': (b'java/lang/Float', b'(F)Ljava/lang/Float;'),
++    'D': (b'java/lang/Double', b'(D)Ljava/lang/Double;'),
++}
++
++cdef jobject box_primitive(JNIEnv *j_env, kind, jvalue *value) except NULL:
++    # Equivalent of java's autoboxing: Xxx.valueOf(x)
++    cdef jclass cls
++    cdef jmethodID mid
++    cdef jobject ret
++    clsname, sig = BOX_INFO[kind]
++    cls = j_env[0].FindClass(j_env, clsname)
++    if cls == NULL:
++        check_exception(j_env)
++        raise JavaException('Unable to find the class {!r}'.format(clsname))
++    mid = j_env[0].GetStaticMethodID(j_env, cls, 'valueOf', sig)
++    if mid == NULL:
++        check_exception(j_env)
++        raise JavaException('Unable to find valueOf in {!r}'.format(clsname))
++    ret = j_env[0].CallStaticObjectMethodA(j_env, cls, mid, value)
++    j_env[0].DeleteLocalRef(j_env, cls)
++    if ret == NULL:
++        check_exception(j_env)
++        raise JavaException('Unable to box a value as {!r}'.format(clsname))
++    return ret
++
++cdef jobject convert_python_to_boxed(JNIEnv *j_env, classname, obj) except NULL:
++    # Convert a python bool / int / float / one-character str to the boxed
++    # java object that the declared class (without L and ;) wants.
++    cdef jvalue value
++    cdef double d
++    cdef float f
++    generic = classname in (
++        'java/lang/Object', 'java/lang/Number',
++        'java/lang/Comparable', 'java/io/Serializable')
++
++    if isinstance(obj, bool):
++        # a bool is a Boolean, nothing else (Boolean is not a Number)
++        if classname == 'java/lang/Boolean' or (
++                generic and classname != 'java/lang/Number'):
++            value.z = 1 if obj else 0
++            return box_primitive(j_env, 'Z', &value)
++        raise _mismatch(classname, obj)
++
++    if isinstance(obj, int):
++        if classname == 'java/lang/Byte':
++            if not -128 <= obj <= 127:
++                raise _overflow(classname, obj)
++            value.b = obj
++            return box_primitive(j_env, 'B', &value)
++        if classname == 'java/lang/Short':
++            if not -32768 <= obj <= 32767:
++                raise _overflow(classname, obj)
++            value.s = obj
++            return box_primitive(j_env, 'S', &value)
++        if classname == 'java/lang/Integer' or (
++                generic and _I32_MIN <= obj <= _I32_MAX):
++            if not _I32_MIN <= obj <= _I32_MAX:
++                raise _overflow(classname, obj)
++            value.i = obj
++            return box_primitive(j_env, 'I', &value)
++        if classname == 'java/lang/Long' or generic:
++            if not _I64_MIN <= obj <= _I64_MAX:
++                raise _overflow(classname, obj)
++            value.j = obj
++            return box_primitive(j_env, 'J', &value)
++        if classname in ('java/lang/Float', 'java/lang/Double'):
++            obj = _int_to_float(classname, obj)
++            # fall through to the float conversion below
++        else:
++            raise _mismatch(classname, obj)
++
++    if isinstance(obj, float):
++        d = obj
++        if classname == 'java/lang/Float':
++            f = <float>d
++            if math.isinf(f) and not math.isinf(d):
++                raise _overflow(classname, obj)
++            value.f = f
++            return box_primitive(j_env, 'F', &value)
++        if classname == 'java/lang/Double' or generic:
++            value.d = d
++            return box_primitive(j_env, 'D', &value)
++        raise _mismatch(classname, obj)
++
++    if isinstance(obj, str):
++        if classname == 'java/lang/Character' and len(obj) == 1:
++            if ord(obj) > 0xFFFF:
++                raise _overflow(classname, obj)
++            value.c = ord(obj)
++            return box_primitive(j_env, 'C', &value)
++        raise _mismatch(classname, obj)
++
++    raise _mismatch(classname, obj)
++
++def _mismatch(classname, obj):
++    source = {bool: 'java/lang/Boolean', int: 'java/lang/Integer',
++              float: 'java/lang/Float'}.get(type(obj), 'java/lang/String')
++    return JavaTypeError(
++        'Invalid instance of {0!r} passed for a {1!r} '
++        '(python {2} {3!r})'.format(
++            source, classname, type(obj).__name__, obj))
++
++def _overflow(classname, obj):
++    return JavaOverflowError(
++        '{0!r} does not fit in {1}'.format(obj, classname.replace('/', '.')))
++
++def _int_to_float(classname, obj):
++    try:
++        return float(obj)
++    except OverflowError:
++        raise _overflow(classname, obj)
+ 
+ cdef jstring convert_pystr_to_java(JNIEnv *j_env, unicode py_uni) except NULL:
+     cdef bytes py_bytes
+@@ -612,7 +681,7 @@ cdef jstring convert_pystr_to_java(JNIEnv *j_env, unicode py_uni) except NULL:
+         check_exception(j_env) # raise error as JavaException
+     return j_str
+ 
+-cdef jobject convert_pyarray_to_java(JNIEnv *j_env, definition, pyarray) except *:
++cdef jobject convert_pyarray_to_java(JNIEnv *j_env, definition, pyarray, bint guess) except *:
+     cdef jobject ret = NULL
+     cdef jobject nested = NULL
+     cdef int array_size = len(pyarray)
+@@ -628,18 +697,19 @@ cdef jobject convert_pyarray_to_java(JNIEnv *j_env, definition, pyarray) except
+     cdef jfloat j_float
+     cdef jdouble j_double
+     cdef jstring j_string
++    cdef jobject j_object
+     cdef jclass j_class
+     cdef JavaObject jo
+     cdef JavaClass jc
+ 
+     cdef ByteArray a_bytes
+ 
+-    if definition == 'Ljava/lang/Object;' and len(pyarray) > 0:
++    if guess and definition == 'Ljava/lang/Object;' and len(pyarray) > 0:
+         # then the method will accept any array type as param
+         # let's be as precise as we can
+         conversions = {
+-            int: 'I',
+             bool: 'Z',
++            int: 'I',
+             float: 'F',
+             bytes: 'B',
+             str: 'Ljava/lang/String;',
+@@ -739,7 +809,21 @@ cdef jobject convert_pyarray_to_java(JNIEnv *j_env, definition, pyarray) except
+                     j_env, <jobjectArray>ret, i, NULL
+                 )
+ 
++            elif isinstance(arg, (bool, int, float)) or (
++                    isinstance(arg, str) and
++                    definition == 'Ljava/lang/Character;'):
++                # boxed exactly as the element type of the array wants
++                j_object = convert_python_to_boxed(
++                    j_env, definition[1:-1], arg)
++                j_env[0].SetObjectArrayElement(
++                    j_env, <jobjectArray>ret, i, j_object
++                )
++                j_env[0].DeleteLocalRef(j_env, j_object)
++
+             elif isinstance(arg, basestring):
++                if definition[1:-1] != 'java/lang/String':
++                    check_assignable_from_str(
++                        j_env, 'java/lang/String', definition[1:-1])
+                 j_string = convert_pystr_to_java(j_env, to_unicode(arg))
+                 j_env[0].SetObjectArrayElement(
+                     j_env, <jobjectArray>ret, i, j_string
+@@ -749,8 +833,12 @@ cdef jobject convert_pyarray_to_java(JNIEnv *j_env, definition, pyarray) except
+             # isinstance(arg, type) will return False
+             # ...and it's really weird
+             elif isinstance(arg, (tuple, list)):
++                if definition != 'Ljava/lang/Object;':
++                    raise JavaTypeError(
++                        'Cannot store a list in an array of {0!r}'.format(
++                            definition))
+                 nested = convert_pyarray_to_java(
+-                    j_env, definition, arg
++                    j_env, definition, arg, True
+                 )
+                 j_env[0].SetObjectArrayElement(
+                     j_env, <jobjectArray>ret, i, nested
+@@ -786,16 +874,26 @@ cdef jobject convert_pyarray_to_java(JNIEnv *j_env, definition, pyarray) except
+ 
+     elif definition[0] == '[':
+         subdef = definition[1:]
+-        eproto = convert_pyarray_to_java(j_env, subdef, pyarray[0])
+-        ret = j_env[0].NewObjectArray(
+-                j_env, array_size, j_env[0].GetObjectClass(j_env, eproto), NULL)
+-        j_env[0].SetObjectArrayElement(
+-                    j_env, <jobjectArray>ret, 0, eproto)
+-        j_env[0].DeleteLocalRef(j_env, eproto)
+-        for i in range(1, array_size):
+-            j_elem = convert_pyarray_to_java(j_env, subdef, pyarray[i])
+-            j_env[0].SetObjectArrayElement(j_env, <jobjectArray>ret, i, j_elem)
+-            j_env[0].DeleteLocalRef(j_env, j_elem)
++        defstr = str_for_c(definition)
++        j_class = j_env[0].FindClass(j_env, <bytes>defstr)
++        if j_class == NULL:
++            check_exception(j_env)
++            raise JavaException(
++                'Cannot create array of {0!r}'.format(definition))
++        ret = j_env[0].NewObjectArray(j_env, array_size, j_class, NULL)
++        j_env[0].DeleteLocalRef(j_env, j_class)
++        for i in range(array_size):
++            item = pyarray[i]
++            if item is None:
++                continue
++            if isinstance(item, str) and subdef == 'C':
++                item = list(item)
++            if not isinstance(item, (list, tuple, ByteArray, bytes, bytearray)):
++                raise JavaTypeError(
++                    'Expecting a python list/tuple, got {0!r}'.format(item))
++            nested = convert_pyarray_to_java(j_env, subdef, item, False)
++            j_env[0].SetObjectArrayElement(j_env, <jobjectArray>ret, i, nested)
++            j_env[0].DeleteLocalRef(j_env, nested)
+ 
+     else:
+         raise JavaException(
+diff --git a/jnius/jnius_export_class.pxi b/jnius/jnius_export_class.pxi
+index 5e3b6bc..f64cdbd 100644
+--- a/jnius/jnius_export_class.pxi
++++ b/jnius/jnius_export_class.pxi
+@@ -14,6 +14,14 @@ class JavaException(Exception):
+         self.stacktrace = stacktrace
+         Exception.__init__(self, message)
+ 
++
++class JavaTypeError(JavaException, TypeError):
++    '''A Python value cannot be converted to the Java type that is declared.'''
++
++
++class JavaOverflowError(JavaException, OverflowError):
++    '''A Python number does not fit in the Java type that is declared.'''
++
+     def __str__(self):
+         '''
+         Override __str__ so that we can see the Java stacktrace
+@@ -565,6 +573,10 @@ cdef class JavaField:
+             j_object = <jobject>convert_python_to_jobject(j_env, self.definition, value)
+             j_env[0].SetObjectField(j_env, j_self, self.j_field, j_object)
+             j_env[0].DeleteLocalRef(j_env, j_object)
++        elif r == '[':
++            j_object = <jobject>convert_python_to_jobject(j_env, self.definition, value)
++            j_env[0].SetObjectField(j_env, j_self, self.j_field, j_object)
++            j_env[0].DeleteLocalRef(j_env, j_object)
+         else:
+             raise Exception(
+                 "Invalid field definition '{}'".format(r)
+@@ -693,6 +705,10 @@ cdef class JavaField:
+             j_object = <jobject>convert_python_to_jobject(j_env, self.definition, value)
+             j_env[0].SetStaticObjectField(j_env, self.j_cls, self.j_field, j_object)
+             j_env[0].DeleteLocalRef(j_env, j_object)
++        elif r == '[':
++            j_object = <jobject>convert_python_to_jobject(j_env, self.definition, value)
++            j_env[0].SetStaticObjectField(j_env, self.j_cls, self.j_field, j_object)
++            j_env[0].DeleteLocalRef(j_env, j_object)
+         else:
+             raise Exception(
+                 "Invalid field definition '{}'".format(r)
+diff --git a/jnius/jnius_proxy.pxi b/jnius/jnius_proxy.pxi
+index 0081357..d92f591 100644
+--- a/jnius/jnius_proxy.pxi
++++ b/jnius/jnius_proxy.pxi
+@@ -130,16 +130,7 @@ cdef jobject py_invoke0(JNIEnv *j_env, jobject j_this, jobject j_proxy, jobject
+     # did python returned a "native" type ?
+     jtype = None
+ 
+-    if ret_signature == 'Ljava/lang/Object;':
+-        # generic object, try to manually convert it
+-        tp = type(ret)
+-        if tp == int:
+-            jtype = 'J'
+-        elif tp == float:
+-            jtype = 'D'
+-        elif tp == bool:
+-            jtype = 'Z'
+-    elif len(ret_signature) == 1:
++    if len(ret_signature) == 1:
+         jtype = ret_signature
+ 
+     try:
+diff --git a/jnius/jnius_utils.pxi b/jnius/jnius_utils.pxi
+index 7dea031..31c9aa3 100644
+--- a/jnius/jnius_utils.pxi
++++ b/jnius/jnius_utils.pxi
+@@ -371,8 +371,69 @@ cdef int calculate_score(sign_args, args, is_varargs=False) except *:
+                 score += 10
+                 continue
+ 
+-            # Python ints are boxed as java.lang.Integer by populate_args.
+-            if r == 'java/lang/Integer' and isinstance(arg, int):
++            # python bool / int / float / one-char str are boxed to the
++            # exact type that is declared (see convert_python_to_boxed)
++            if isinstance(arg, bool):
++                if r == 'java/lang/Boolean':
++                    score += 10
++                    continue
++                if r in ('java/lang/Object', 'java/lang/Comparable',
++                         'java/io/Serializable'):
++                    score += 5
++                    continue
++                return -1
++
++            if isinstance(arg, int):
++                if r == 'java/lang/Integer' and _I32_MIN <= arg <= _I32_MAX:
++                    score += 10
++                    continue
++                if r == 'java/lang/Long' and _I64_MIN <= arg <= _I64_MAX:
++                    score += 9
++                    continue
++                if r == 'java/lang/Short' and -32768 <= arg <= 32767:
++                    score += 8
++                    continue
++                if r == 'java/lang/Byte' and -128 <= arg <= 127:
++                    score += 7
++                    continue
++                if r == 'java/lang/Double' and abs(arg) < 2 ** 1000:
++                    score += 5
++                    continue
++                if r == 'java/lang/Float' and abs(arg) < 2 ** 127:
++                    score += 4
++                    continue
++                if r in ('java/lang/Object', 'java/lang/Number',
++                         'java/lang/Comparable', 'java/io/Serializable'):
++                    if _I64_MIN <= arg <= _I64_MAX:
++                        score += 5
++                        continue
++                return -1
++
++            if isinstance(arg, float):
++                if r == 'java/lang/Double':
++                    score += 10
++                    continue
++                if r == 'java/lang/Float':
++                    if math.isinf(arg) or math.isnan(arg) or \
++                            abs(arg) < 3.4028235677973366e38:
++                        score += 9
++                        continue
++                    return -1
++                if r in ('java/lang/Object', 'java/lang/Number',
++                         'java/lang/Comparable', 'java/io/Serializable'):
++                    score += 5
++                    continue
++                return -1
++
++            # a one character string is a String or a Character
++            if r == 'java/lang/Character' and isinstance(arg, str):
++                if len(arg) == 1 and ord(arg) <= 0xFFFF:
++                    score += 9
++                    continue
++                return -1
++
++            # if it's a string, accept any python string
++            if r == 'java/lang/String' and isinstance(arg, str):
+                 score += 10
+                 continue
+ 
+@@ -388,12 +449,6 @@ cdef int calculate_score(sign_args, args, is_varargs=False) except *:
+                 elif isinstance(arg, (list, tuple)):
+                     score += 5
+                     continue
+-                elif isinstance(arg, int):
+-                    score += 5
+-                    continue
+-                elif isinstance(arg, float):
+-                    score += 5
+-                    continue
+                 return -1
+ 
+             # accept an autoclass class for java/lang/Class.
+diff --git a/tests/java-src/org/jnius/BoxedTypes.java b/tests/java-src/org/jnius/BoxedTypes.java
+new file mode 100644
+index 0000000..c8d32b9
+--- /dev/null
++++ b/tests/java-src/org/jnius/BoxedTypes.java
+@@ -0,0 +1,195 @@
++package org.jnius;
++
++public class BoxedTypes {
++    public interface Supplier {
++        Boolean getBoolean();
++        Byte getByte();
++        Short getShort();
++        Character getCharacter();
++        Integer getInteger();
++        Long getLong();
++        Float getFloat();
++        Double getDouble();
++        Object getObject();
++        Number getNumber();
++        boolean getPrimBoolean();
++        byte getPrimByte();
++        short getPrimShort();
++        char getPrimChar();
++        int getPrimInt();
++        long getPrimLong();
++        float getPrimFloat();
++        double getPrimDouble();
++    }
++
++    public interface Echo {
++        Object apply(Object value);
++    }
++
++    public Boolean fBoolean;
++    public Byte fByte;
++    public Short fShort;
++    public Character fCharacter;
++    public Integer fInteger;
++    public Long fLong;
++    public Float fFloat;
++    public Double fDouble;
++    public Object fObject;
++    public Number fNumber;
++    public Long[] fLongArray;
++    public static Boolean sBoolean;
++    public static Byte sByte;
++    public static Short sShort;
++    public static Character sCharacter;
++    public static Integer sInteger;
++    public static Long sLong;
++    public static Float sFloat;
++    public static Double sDouble;
++    public static Object sObject;
++    public static Number sNumber;
++
++    public final Long ctorLong;
++    public final String ctorKind;
++
++    public BoxedTypes() { ctorLong = null; ctorKind = "none"; }
++    public BoxedTypes(Long v) { ctorLong = v; ctorKind = "Long"; }
++    public BoxedTypes(Character c, Boolean b) { ctorLong = null; ctorKind = c.getClass().getName() + b.getClass().getName(); }
++
++    private static String k(Object o) { return o == null ? "null" : o.getClass().getName(); }
++
++    public static String kind(Boolean v) { return k(v); }
++    public static String kind(Byte v) { return k(v); }
++    public static String kind(Short v) { return k(v); }
++    public static String kind(Character v) { return k(v); }
++    public static String kind(Integer v) { return k(v); }
++    public static String kind(Long v) { return k(v); }
++    public static String kind(Float v) { return k(v); }
++    public static String kind(Double v) { return k(v); }
++    public static String kindBoolean(Boolean v) { return k(v); }
++    public static String kindByte(Byte v) { return k(v); }
++    public static String kindShort(Short v) { return k(v); }
++    public static String kindCharacter(Character v) { return k(v); }
++    public static String kindInteger(Integer v) { return k(v); }
++    public static String kindLong(Long v) { return k(v); }
++    public static String kindFloat(Float v) { return k(v); }
++    public static String kindDouble(Double v) { return k(v); }
++    public String fieldKinds() {
++        return k(fBoolean) + "," + k(fByte) + "," + k(fShort) + "," + k(fCharacter) + ","
++            + k(fInteger) + "," + k(fLong) + "," + k(fFloat) + "," + k(fDouble) + ","
++            + k(fObject) + "," + k(fNumber);
++    }
++    public static String staticFieldKinds() {
++        return k(sBoolean) + "," + k(sByte) + "," + k(sShort) + "," + k(sCharacter) + ","
++            + k(sInteger) + "," + k(sLong) + "," + k(sFloat) + "," + k(sDouble) + ","
++            + k(sObject) + "," + k(sNumber);
++    }
++    public static boolean sameBoolean(Boolean v, String s) { return v.equals(Boolean.valueOf(s)); }
++    public static boolean sameByte(Byte v, String s) { return v.equals(Byte.valueOf(s)); }
++    public static boolean sameShort(Short v, String s) { return v.equals(Short.valueOf(s)); }
++    public static boolean sameInteger(Integer v, String s) { return v.equals(Integer.valueOf(s)); }
++    public static boolean sameLong(Long v, String s) { return v.equals(Long.valueOf(s)); }
++    public static boolean sameFloat(Float v, String s) { return v.equals(Float.valueOf(s)); }
++    public static boolean sameDouble(Double v, String s) { return v.equals(Double.valueOf(s)); }
++    public static boolean sameCharacter(Character v, String s) { return v.equals(Character.valueOf(s.charAt(0))); }
++    public static String kindObject(Object v) { return k(v); }
++    public static String kindNumber(Number v) { return k(v); }
++    public static long longValue(Long v) { return v; }
++    public static double doubleValue(Double v) { return v; }
++    public static float floatValue(Float v) { return v; }
++    public static char charValue(Character v) { return v; }
++
++    // overloads
++    public static String over(Long v) { return "Long"; }
++    public static String over(Boolean v) { return "Boolean"; }
++    public static String over(Character v) { return "Character"; }
++    public static String over(Double v) { return "Double"; }
++    public String inst(Short v) { return "Short:" + k(v); }
++    public String inst(String v) { return "String"; }
++
++    // varargs
++    public static String varLong(Long... v) {
++        StringBuilder sb = new StringBuilder();
++        for (Long l : v) sb.append(k(l)).append(',');
++        return sb.toString();
++    }
++    public static String varObject(Object... v) {
++        StringBuilder sb = new StringBuilder();
++        for (Object l : v) sb.append(k(l)).append(',');
++        return sb.toString();
++    }
++    public static String mixed(String s, Short... v) {
++        StringBuilder sb = new StringBuilder(s);
++        for (Short l : v) sb.append(k(l)).append(',');
++        return sb.toString();
++    }
++
++    // arrays
++    public static String arrays(Long[] v) { return k(v) + ":" + java.util.Arrays.toString(v); }
++    public static String arrays(Character[] v) { return k(v) + ":" + java.util.Arrays.toString(v); }
++    public static String arraysB(Boolean[] v) { return k(v) + ":" + java.util.Arrays.toString(v); }
++    public static String arraysD(Double[] v) { return k(v) + ":" + java.util.Arrays.toString(v); }
++    public static String arraysF(Float[] v) { return k(v) + ":" + java.util.Arrays.toString(v); }
++    public static String arraysS(Short[] v) { return k(v) + ":" + java.util.Arrays.toString(v); }
++    public static String arraysO(Object[] v) {
++        StringBuilder sb = new StringBuilder(k(v)).append(':');
++        for (Object o : v) sb.append(k(o)).append(',');
++        return sb.toString();
++    }
++    public static String arraysN(Number[] v) {
++        StringBuilder sb = new StringBuilder(k(v)).append(':');
++        for (Object o : v) sb.append(k(o)).append(',');
++        return sb.toString();
++    }
++    public static String arrays2(Long[][] v) { return k(v) + ":" + java.util.Arrays.deepToString(v); }
++    public static String arrays2O(Object[][] v) {
++        StringBuilder sb = new StringBuilder(k(v)).append(':');
++        for (Object[] r : v) { sb.append('['); for (Object o : r) sb.append(k(o)).append(','); sb.append(']'); }
++        return sb.toString();
++    }
++    public static String arrays3(Integer[][][] v) { return k(v) + ":" + java.util.Arrays.deepToString(v); }
++
++    // java -> python
++    public static Boolean retBoolean() { return Boolean.TRUE; }
++    public static Byte retByte() { return (byte) -5; }
++    public static Short retShort() { return (short) 300; }
++    public static Character retCharacter() { return 'x'; }
++    public static Integer retInteger() { return 7; }
++    public static Long retLong() { return 1L << 40; }
++    public static Float retFloat() { return 1.5f; }
++    public static Double retDouble() { return 2.25; }
++    public static Long retNull() { return null; }
++    public static Object retObject() { return 3; }
++    public static Object[] retArray() { return new Object[] {true, 'c', (byte) 1, (short) 2, 3, 4L, 5.5f, 6.5, null, "s"}; }
++    public static Long[] retLongArray() { return new Long[] {1L, null, 3L}; }
++    public static Character[] retCharArray() { return new Character[] {'a', 'b'}; }
++    public static Object call(Echo e, Object v) { return e.apply(v); }
++
++    // callbacks
++    public static String callObject(Supplier s) { return k(s.getObject()); }
++    public static String callNumber(Supplier s) { return k(s.getNumber()); }
++    public static boolean eq(Object a, Object b) { return a.equals(b); }
++    public static Object make(String type, String v) {
++        switch (type) {
++            case "Long": return Long.valueOf(v);
++            case "Integer": return Integer.valueOf(v);
++            case "Short": return Short.valueOf(v);
++            case "Byte": return Byte.valueOf(v);
++            case "Float": return Float.valueOf(v);
++            case "Double": return Double.valueOf(v);
++            case "Character": return Character.valueOf(v.charAt(0));
++            default: return Boolean.valueOf(v);
++        }
++    }
++    public static String callAll(Supplier s) {
++        StringBuilder sb = new StringBuilder();
++        sb.append(k(s.getBoolean())).append(',').append(k(s.getByte())).append(',')
++          .append(k(s.getShort())).append(',').append(k(s.getCharacter())).append(',')
++          .append(k(s.getInteger())).append(',').append(k(s.getLong())).append(',')
++          .append(k(s.getFloat())).append(',').append(k(s.getDouble())).append(';');
++        sb.append(s.getPrimBoolean()).append(',').append(s.getPrimByte()).append(',')
++          .append(s.getPrimShort()).append(',').append((int) s.getPrimChar()).append(',')
++          .append(s.getPrimInt()).append(',').append(s.getPrimLong()).append(',')
++          .append(s.getPrimFloat()).append(',').append(s.getPrimDouble());
++        return sb.toString();
++    }
++}
+diff --git a/tests/test_arraylist.py b/tests/test_arraylist.py
+index f688d93..6a202a8 100644
+--- a/tests/test_arraylist.py
++++ b/tests/test_arraylist.py
+@@ -24,7 +24,7 @@ class ArrayListTest(unittest.TestCase):
+             alist.add(arg)
+         for idx, arg in enumerate(args):
+             if isinstance(arg, bool):
+-                self.assertEqual(str(alist[idx]), str(int(arg)))
++                self.assertIs(alist[idx], arg)
+             else:
+                 self.assertEqual(str(alist[idx]), str(arg))
+         self.assertEqual(len(args), len(alist))
+diff --git a/tests/test_boxed_types.py b/tests/test_boxed_types.py
+new file mode 100644
+index 0000000..bb71e9d
+--- /dev/null
++++ b/tests/test_boxed_types.py
+@@ -0,0 +1,415 @@
++import unittest
++
++from jnius import (
++    autoclass, JavaException, PythonJavaClass, java_method
++)
++
++B = autoclass('org.jnius.BoxedTypes')
++J = 'java.lang.'
++
++
++class SupplierImpl(PythonJavaClass):
++    __javainterfaces__ = ['org/jnius/BoxedTypes$Supplier']
++
++    def __init__(self, values):
++        super().__init__()
++        self.values = values
++
++    def _get(self, name):
++        return self.values[name]
++
++    @java_method('()Ljava/lang/Boolean;')
++    def getBoolean(self): return self._get('Boolean')
++
++    @java_method('()Ljava/lang/Byte;')
++    def getByte(self): return self._get('Byte')
++
++    @java_method('()Ljava/lang/Short;')
++    def getShort(self): return self._get('Short')
++
++    @java_method('()Ljava/lang/Character;')
++    def getCharacter(self): return self._get('Character')
++
++    @java_method('()Ljava/lang/Integer;')
++    def getInteger(self): return self._get('Integer')
++
++    @java_method('()Ljava/lang/Long;')
++    def getLong(self): return self._get('Long')
++
++    @java_method('()Ljava/lang/Float;')
++    def getFloat(self): return self._get('Float')
++
++    @java_method('()Ljava/lang/Double;')
++    def getDouble(self): return self._get('Double')
++
++    @java_method('()Ljava/lang/Object;')
++    def getObject(self): return self._get('Object')
++
++    @java_method('()Ljava/lang/Number;')
++    def getNumber(self): return self._get('Number')
++
++    @java_method('()Z')
++    def getPrimBoolean(self): return self._get('pBoolean')
++
++    @java_method('()B')
++    def getPrimByte(self): return self._get('pByte')
++
++    @java_method('()S')
++    def getPrimShort(self): return self._get('pShort')
++
++    @java_method('()C')
++    def getPrimChar(self): return self._get('pChar')
++
++    @java_method('()I')
++    def getPrimInt(self): return self._get('pInt')
++
++    @java_method('()J')
++    def getPrimLong(self): return self._get('pLong')
++
++    @java_method('()F')
++    def getPrimFloat(self): return self._get('pFloat')
++
++    @java_method('()D')
++    def getPrimDouble(self): return self._get('pDouble')
++
++
++class BoxedTypesTest(unittest.TestCase):
++
++    def test_arguments(self):
++        for name, value, expected in (
++                ('Boolean', True, 'Boolean'), ('Boolean', False, 'Boolean'),
++                ('Byte', 5, 'Byte'), ('Byte', -128, 'Byte'),
++                ('Short', 5, 'Short'), ('Short', 32767, 'Short'),
++                ('Character', 'x', 'Character'),
++                ('Integer', 5, 'Integer'), ('Integer', -2 ** 31, 'Integer'),
++                ('Long', 5, 'Long'), ('Long', 2 ** 63 - 1, 'Long'),
++                ('Float', 5, 'Float'), ('Float', 1.5, 'Float'),
++                ('Double', 5, 'Double'), ('Double', 1.5, 'Double')):
++            self.assertEqual(getattr(B, 'kind' + name)(value), J + expected)
++            self.assertEqual(getattr(B, 'kind' + name)(None), 'null')
++        # same as the value java creates
++        for name, value, text in (
++                ('Long', 5, '5'), ('Integer', 5, '5'), ('Short', 5, '5'),
++                ('Byte', -5, '-5'), ('Float', 2.5, '2.5'),
++                ('Double', 2.5, '2.5'), ('Character', 'k', 'k'),
++                ('Boolean', True, 'true')):
++            self.assertTrue(getattr(B, 'same' + name)(value, text), name)
++
++    def test_equals_java_value(self):
++        # the objects java receives are equal to the ones java would create
++        B.sLong = 5
++        B.sByte = -5
++        B.sShort = 5
++        B.sInteger = 5
++        B.sFloat = 2.5
++        B.sDouble = 2.5
++        B.sCharacter = 'k'
++        B.sBoolean = True
++        self.assertEqual(
++            B.staticFieldKinds(),
++            'java.lang.Boolean,java.lang.Byte,java.lang.Short,'
++            'java.lang.Character,java.lang.Integer,java.lang.Long,'
++            'java.lang.Float,java.lang.Double,null,null')
++
++    def test_declared_types_single(self):
++        self.assertEqual(B.longValue(5), 5)
++        self.assertEqual(B.longValue(-2 ** 63), -2 ** 63)
++        self.assertEqual(B.longValue(2 ** 63 - 1), 2 ** 63 - 1)
++        self.assertEqual(B.doubleValue(5), 5.0)
++        self.assertEqual(B.doubleValue(2.5), 2.5)
++        self.assertEqual(B.floatValue(5), 5.0)
++        self.assertEqual(B.floatValue(0.5), 0.5)
++        self.assertEqual(B.charValue('\u00e9'), '\u00e9')
++
++    def test_overflow(self):
++        with self.assertRaises(JavaException):
++            B.longValue(2 ** 63)
++        with self.assertRaises(OverflowError):
++            B.longValue(-2 ** 63 - 1)
++        with self.assertRaises(JavaException):
++            B.floatValue(1e300)
++        with self.assertRaises(JavaException):
++            B.longValue(1.5)
++        with self.assertRaises(JavaException):
++            B.longValue(True)
++        with self.assertRaises(JavaException):
++            B.longValue('a')
++        with self.assertRaises(JavaException):
++            B.charValue('ab')
++        with self.assertRaises(JavaException):
++            B.charValue(65)
++        b = B()
++        for field, bad in (('fByte', 128), ('fByte', -129), ('fShort', 32768),
++                           ('fInteger', 2 ** 31), ('fLong', 2 ** 63),
++                           ('fFloat', 1e300), ('fBoolean', 1),
++                           ('fCharacter', 'ab'), ('fCharacter', 1),
++                           ('fLong', 1.5), ('fDouble', 'a')):
++            with self.assertRaises(JavaException, msg=(field, bad)):
++                setattr(b, field, bad)
++            self.assertIsNone(getattr(b, field))
++
++    def test_instance_fields(self):
++        b = B()
++        values = {
++            'fBoolean': (True, 'java.lang.Boolean', 'Boolean'),
++            'fByte': (-128, 'java.lang.Byte', 'Byte'),
++            'fShort': (32767, 'java.lang.Short', 'Short'),
++            'fCharacter': ('z', 'java.lang.Character', 'Character'),
++            'fInteger': (2 ** 31 - 1, 'java.lang.Integer', 'Integer'),
++            'fLong': (5, 'java.lang.Long', 'Long'),
++            'fFloat': (2, 'java.lang.Float', 'Float'),
++            'fDouble': (3, 'java.lang.Double', 'Double'),
++        }
++        for name, (value, cls, short) in values.items():
++            setattr(b, name, value)
++            self.assertEqual(getattr(b, name), value)
++        self.assertEqual(
++            b.fieldKinds(),
++            'java.lang.Boolean,java.lang.Byte,java.lang.Short,'
++            'java.lang.Character,java.lang.Integer,java.lang.Long,'
++            'java.lang.Float,java.lang.Double,null,null')
++        b.fFloat = 1.5
++        b.fDouble = 1.5
++        self.assertEqual(b.fFloat, 1.5)
++        self.assertEqual(b.fDouble, 1.5)
++        b.fLong = None
++        self.assertIsNone(b.fLong)
++        b.fObject = 5
++        self.assertEqual(b.fObject, 5)
++        b.fObject = 2 ** 40
++        self.assertEqual(b.fObject, 2 ** 40)
++        b.fObject = True
++        self.assertIs(b.fObject, True)
++        b.fObject = 2.5
++        self.assertEqual(b.fObject, 2.5)
++        b.fNumber = 7
++        self.assertEqual(b.fNumber, 7)
++        b.fNumber = 7.5
++        self.assertEqual(b.fNumber, 7.5)
++        b.fLongArray = [1, None, 3]
++        self.assertEqual(b.fLongArray, [1, None, 3])
++
++    def test_static_fields(self):
++        B.sByte = 7
++        self.assertEqual(B.sByte, 7)
++        B.sShort = -7
++        self.assertEqual(B.sShort, -7)
++        B.sCharacter = 'q'
++        self.assertEqual(B.sCharacter, 'q')
++        B.sLong = 2 ** 62
++        self.assertEqual(B.sLong, 2 ** 62)
++        B.sFloat = 4
++        self.assertEqual(B.sFloat, 4.0)
++        B.sDouble = 4
++        self.assertEqual(B.sDouble, 4.0)
++        B.sBoolean = False
++        self.assertIs(B.sBoolean, False)
++        B.sInteger = 9
++        self.assertEqual(B.sInteger, 9)
++        B.sObject = 2 ** 33
++        self.assertEqual(B.sObject, 2 ** 33)
++        B.sNumber = 3
++        self.assertEqual(B.sNumber, 3)
++        with self.assertRaises(JavaException):
++            B.sByte = 300
++        B.sLong = None
++        self.assertIsNone(B.sLong)
++
++    def test_object_and_number(self):
++        self.assertEqual(B.kindObject(True), J + 'Boolean')
++        self.assertEqual(B.kindObject(1), J + 'Integer')
++        self.assertEqual(B.kindObject(2 ** 31 - 1), J + 'Integer')
++        self.assertEqual(B.kindObject(-2 ** 31), J + 'Integer')
++        self.assertEqual(B.kindObject(2 ** 31), J + 'Long')
++        self.assertEqual(B.kindObject(-2 ** 31 - 1), J + 'Long')
++        self.assertEqual(B.kindObject(1.0), J + 'Double')
++        self.assertEqual(B.kindObject('abc'), J + 'String')
++        self.assertEqual(B.kindObject('a'), J + 'String')
++        self.assertEqual(B.kindObject(None), 'null')
++        self.assertEqual(B.kindNumber(1), J + 'Integer')
++        self.assertEqual(B.kindNumber(2 ** 40), J + 'Long')
++        self.assertEqual(B.kindNumber(1.5), J + 'Double')
++        with self.assertRaises(JavaException):
++            B.kindObject(2 ** 63)
++        with self.assertRaises(JavaException):
++            B.kindNumber(True)
++
++    def test_constructors(self):
++        self.assertEqual(B(5).ctorLong, 5)
++        self.assertEqual(B(5).ctorKind, 'Long')
++        self.assertEqual(B('a', True).ctorKind, J + 'Character' + J + 'Boolean')
++        with self.assertRaises(JavaException):
++            B(2 ** 64)
++
++    def test_overloads(self):
++        self.assertEqual(B.over(5), 'Long')
++        self.assertEqual(B.over(2 ** 40), 'Long')
++        self.assertEqual(B.over(True), 'Boolean')
++        self.assertEqual(B.over('a'), 'Character')
++        self.assertEqual(B.over(1.5), 'Double')
++        with self.assertRaises(JavaException):
++            B.over('ab')
++        b = B()
++        self.assertEqual(b.inst(5), 'Short:' + J + 'Short')
++        self.assertEqual(b.inst('abc'), 'String')
++        with self.assertRaises(JavaException):
++            b.inst(40000)
++
++    def test_varargs(self):
++        L = J + 'Long,'
++        self.assertEqual(B.varLong(1, 2, 3), L * 3)
++        self.assertEqual(B.varLong(), '')
++        self.assertEqual(B.varLong(1, None), L + 'null,')
++        self.assertEqual(B.varObject(True, 1, 2 ** 40, 1.5, 'a', None),
++                         'java.lang.Boolean,java.lang.Integer,java.lang.Long,'
++                         'java.lang.Double,java.lang.String,null,')
++        self.assertEqual(B.mixed('s', 1, 2), 's' + (J + 'Short,') * 2)
++        with self.assertRaises(JavaException):
++            B.varLong(1, 2 ** 64)
++
++    def test_arrays(self):
++        self.assertEqual(B.arrays([1, 2]), '[Ljava.lang.Long;:[1, 2]')
++        self.assertEqual(B.arrays(('a', 'b')),
++                         '[Ljava.lang.Character;:[a, b]')
++        self.assertEqual(B.arraysB([True, False]),
++                         '[Ljava.lang.Boolean;:[true, false]')
++        self.assertEqual(B.arraysD([1, 2.5]),
++                         '[Ljava.lang.Double;:[1.0, 2.5]')
++        self.assertEqual(B.arraysF([1, 2.5]),
++                         '[Ljava.lang.Float;:[1.0, 2.5]')
++        self.assertEqual(B.arraysS([1, -2]), '[Ljava.lang.Short;:[1, -2]')
++        self.assertEqual(B.arraysO([True, 1, 2 ** 40, 1.5, 'a', 'bc', None]),
++                         '[Ljava.lang.Object;:java.lang.Boolean,'
++                         'java.lang.Integer,java.lang.Long,java.lang.Double,'
++                         'java.lang.String,java.lang.String,null,')
++        self.assertEqual(B.arraysO([1, 'a', 2.5]),
++                         '[Ljava.lang.Object;:java.lang.Integer,'
++                         'java.lang.String,java.lang.Double,')
++        self.assertEqual(B.arraysO([2.5, 1]),
++                         '[Ljava.lang.Object;:java.lang.Double,'
++                         'java.lang.Integer,')
++        self.assertEqual(B.arraysO([True]),
++                         '[Ljava.lang.Object;:java.lang.Boolean,')
++        self.assertEqual(B.arraysO(['a']),
++                         '[Ljava.lang.Object;:java.lang.String,')
++        self.assertEqual(B.arraysN([1, 2 ** 40, 1.5]),
++                         '[Ljava.lang.Number;:java.lang.Integer,'
++                         'java.lang.Long,java.lang.Double,')
++        with self.assertRaises(JavaException):
++            B.arraysN([True])
++        with self.assertRaises(JavaException):
++            B.arraysS([1, 70000])
++        with self.assertRaises(JavaException):
++            B.arrays([1, True])
++        with self.assertRaises(JavaException):
++            B.arrays([1, 1.5])
++        with self.assertRaises(JavaException):
++            B.arrays(['ab'])
++        with self.assertRaises(JavaException):
++            B.arrays([2 ** 64])
++
++    def test_multidimensional(self):
++        self.assertEqual(B.arrays2([[1, 2], [3]]),
++                         '[[Ljava.lang.Long;:[[1, 2], [3]]')
++        self.assertEqual(B.arrays2([[1], None, []]),
++                         '[[Ljava.lang.Long;:[[1], null, []]')
++        self.assertEqual(B.arrays2([]), '[[Ljava.lang.Long;:[]')
++        self.assertEqual(B.arrays2O([[True, 1], [2 ** 40, 'x']]),
++                         '[[Ljava.lang.Object;:[java.lang.Boolean,'
++                         'java.lang.Integer,][java.lang.Long,'
++                         'java.lang.String,]')
++        self.assertEqual(B.arrays3([[[1, 2], [3]], [[4]]]),
++                         '[[[Ljava.lang.Integer;:[[[1, 2], [3]], [[4]]]')
++        with self.assertRaises(JavaException):
++            B.arrays2([[1], [2 ** 70]])
++
++    def test_from_java(self):
++        for value, expected in ((B.retBoolean(), True), (B.retByte(), -5),
++                                (B.retShort(), 300), (B.retCharacter(), 'x'),
++                                (B.retInteger(), 7), (B.retLong(), 2 ** 40),
++                                (B.retFloat(), 1.5), (B.retDouble(), 2.25),
++                                (B.retObject(), 3)):
++            self.assertEqual(value, expected)
++            self.assertIs(type(value), type(expected))
++        self.assertIsNone(B.retNull())
++        self.assertEqual(B.retArray(),
++                         [True, 'c', 1, 2, 3, 4, 5.5, 6.5, None, 's'])
++        self.assertEqual(B.retLongArray(), [1, None, 3])
++        self.assertEqual(B.retCharArray(), ['a', 'b'])
++
++    def test_callback_arguments_from_java(self):
++        seen = []
++
++        class Echo(PythonJavaClass):
++            __javainterfaces__ = ['org/jnius/BoxedTypes$Echo']
++
++            @java_method('(Ljava/lang/Object;)Ljava/lang/Object;')
++            def apply(self, value):
++                seen.append(value)
++                return value
++
++        e = Echo()
++        for v in (True, 5, 2 ** 40, 2.5, 'abc', None):
++            self.assertEqual(B.call(e, v), v)
++        self.assertEqual(seen, [True, 5, 2 ** 40, 2.5, 'abc', None])
++        for kind, text, expected in (('Character', 'k', 'k'),
++                                     ('Byte', '3', 3), ('Short', '4', 4),
++                                     ('Float', '2.5', 2.5)):
++            seen[:] = []
++            e.apply(B.make(kind, text))
++            B.call(e, B.make(kind, text))
++            self.assertEqual(seen[-1], expected)
++            self.assertIs(type(seen[-1]), type(expected))
++
++    def test_callback_returns(self):
++        s = SupplierImpl(dict(
++            Boolean=True, Byte=-3, Short=4, Character='c',
++            Integer=5, Long=6, Float=7, Double=8,
++            pBoolean=True, pByte=1, pShort=2, pChar='d',
++            pInt=3, pLong=2 ** 40, pFloat=1, pDouble=2))
++        self.assertEqual(
++            B.callAll(s),
++            'java.lang.Boolean,java.lang.Byte,java.lang.Short,'
++            'java.lang.Character,java.lang.Integer,java.lang.Long,'
++            'java.lang.Float,java.lang.Double;'
++            'true,1,2,100,3,1099511627776,1.0,2.0')
++
++    def test_callback_object_number(self):
++        for value, kind in ((True, 'Boolean'), (5, 'Integer'),
++                            (2 ** 40, 'Long'), (1.5, 'Double'),
++                            ('s', 'String'), (None, 'null')):
++            s = SupplierImpl(dict(Object=value, Number=value))
++            expected = kind if kind == 'null' else J + kind
++            self.assertEqual(B.callObject(s), expected)
++        for value, kind in ((5, 'Integer'), (2 ** 40, 'Long'),
++                            (1.5, 'Double')):
++            s = SupplierImpl(dict(Number=value))
++            self.assertEqual(B.callNumber(s), J + kind)
++
++    def test_lambda(self):
++        Optional = autoclass('java.util.Optional')
++        self.assertEqual(Optional.of(5).get(), 5)
++        self.assertEqual(Optional.of(2 ** 40).get(), 2 ** 40)
++        self.assertIs(Optional.of(True).get(), True)
++        self.assertEqual(Optional.of(1).map(lambda x: x + 1).get(), 2)
++        self.assertEqual(
++            Optional.of(2 ** 40).map(lambda x: x + 1).get(), 2 ** 40 + 1)
++        self.assertEqual(Optional.of(1).map(lambda x: 1.5).get(), 1.5)
++        self.assertIs(Optional.of(1).map(lambda x: x == 1).get(), True)
++        self.assertEqual(
++            Optional.of(1).map(lambda x: 'c').map(lambda c: c).get(), 'c')
++        LongStream = autoclass('java.util.stream.LongStream')
++        self.assertEqual(LongStream.of(1, 2, 3).map(lambda x: x * 2).sum(), 12)
++        IntStream = autoclass('java.util.stream.IntStream')
++        self.assertEqual(IntStream.of(1, 2, 3).map(lambda x: x * 2).sum(), 12)
++        DoubleStream = autoclass('java.util.stream.DoubleStream')
++        self.assertEqual(
++            DoubleStream.of(1, 2, 3).map(lambda x: x * 2).sum(), 12.0)
++        CF = autoclass('java.util.concurrent.CompletableFuture')
++        self.assertEqual(CF.supplyAsync(lambda: 5).get(), 5)
++        ArrayList = autoclass('java.util.ArrayList')
++        lst = ArrayList()
++        for v in (1, 2 ** 40, True, 2.5, 'a'):
++            lst.add(v)
++        self.assertEqual([lst.get(i) for i in range(5)],
++                         [1, 2 ** 40, True, 2.5, 'a'])

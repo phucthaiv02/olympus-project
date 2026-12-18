@@ -1,0 +1,1 @@
+public class M02Extends { static String f(int p) { String t = "t"; class Base { String who() { return "base" + p; } } class Derived extends Base { String who() { return "derived" + t + super.who(); } } Base b = new Derived(); return b.who() + new Base().who(); } public static void main(String[] a) { System.out.println(f(1)); } }

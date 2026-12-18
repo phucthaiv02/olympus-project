@@ -1,0 +1,1360 @@
+ src/org/benf/cfr/reader/bytecode/CodeAnalyser.java |   4 +
+ .../reader/bytecode/CodeAnalyserWholeClass.java    |   8 +-
+ .../opgraph/Op02WithProcessedDataAndRefs.java      |  84 +++++++-
+ .../analysis/opgraph/Op04StructuredStatement.java  |   7 +
+ .../op2rewriters/GetClassTestOuterThisStore.java   |  38 ++++
+ .../opgraph/op2rewriters/Op02GetClassRewriter.java |  72 +++++++
+ .../AnonymousClassConstructorRewriter.java         |  11 +
+ .../InnerClassConstructorRewriter.java             |   1 +
+ .../op4rewriters/LocalClassCaptureRewriter.java    | 229 +++++++++++++++++++++
+ .../op4rewriters/ScopeHidingVariableRewriter.java  |  12 +-
+ .../ConstructorInvokationAnonymousInner.java       |   4 +
+ .../expression/ConstructorInvokationSimple.java    |  13 +-
+ .../parse/expression/MemberFunctionInvokation.java |  24 ++-
+ .../utils/scope/AbstractLValueScopeDiscoverer.java |  41 ++++
+ .../utils/scope/LocalClassScopeDiscoverImpl.java   | 130 ++++++++++--
+ .../analysis/types/InnerClassInfoUtils.java        |  12 ++
+ .../bytecode/analysis/types/MethodPrototype.java   |  61 +++++-
+ src/org/benf/cfr/reader/entities/ClassFile.java    |  73 ++++---
+ src/org/benf/cfr/reader/entities/Method.java       |  10 +
+ .../classfilehelpers/ClassFileDumperEnum.java      |   6 +-
+ .../classfilehelpers/ClassFileDumperInterface.java |   7 +-
+ .../state/InnerClassTypeUsageInformation.java      |   8 +
+ src/org/benf/cfr/reader/state/TypeUsageUtils.java  |  19 +-
+ 23 files changed, 825 insertions(+), 49 deletions(-)
+diff --git a/src/org/benf/cfr/reader/bytecode/CodeAnalyser.java b/src/org/benf/cfr/reader/bytecode/CodeAnalyser.java
+index ec7c652..b373461 100644
+--- a/src/org/benf/cfr/reader/bytecode/CodeAnalyser.java
++++ b/src/org/benf/cfr/reader/bytecode/CodeAnalyser.java
+@@ -10,6 +10,7 @@ import org.benf.cfr.reader.bytecode.analysis.opgraph.Op03SimpleStatement;
+ import org.benf.cfr.reader.bytecode.analysis.opgraph.Op04StructuredStatement;
+ import org.benf.cfr.reader.bytecode.analysis.opgraph.op02obf.Op02Obf;
+ import org.benf.cfr.reader.bytecode.analysis.opgraph.op2rewriters.GetClassTestInnerConstructor;
++import org.benf.cfr.reader.bytecode.analysis.opgraph.op2rewriters.GetClassTestOuterThisStore;
+ import org.benf.cfr.reader.bytecode.analysis.opgraph.op2rewriters.GetClassTestLambda;
+ import org.benf.cfr.reader.bytecode.analysis.opgraph.op2rewriters.Op02GetClassRewriter;
+ import org.benf.cfr.reader.bytecode.analysis.opgraph.op2rewriters.Op02RedundantStoreRewriter;
+@@ -406,6 +407,9 @@ public class CodeAnalyser {
+             Op02GetClassRewriter.removeInvokeGetClass(classFile, op2list, GetClassTestLambda.INSTANCE);
+         }
+         Op02GetClassRewriter.removeInvokeGetClass(classFile, op2list, GetClassTestInnerConstructor.INSTANCE);
++        Op02GetClassRewriter.removeUnusedOuterCheck(classFile, op2list);
++        Op02GetClassRewriter.removeInvokeGetClassForwards(classFile, op2list, GetClassTestInnerConstructor.INSTANCE);
++        Op02GetClassRewriter.removeInvokeGetClass(classFile, op2list, GetClassTestOuterThisStore.INSTANCE);
+ 
+         long codeLength = originalCodeAttribute.getCodeLength();
+         if (options.getOption(OptionsImpl.CONTROL_FLOW_OBF)) {
+diff --git a/src/org/benf/cfr/reader/bytecode/CodeAnalyserWholeClass.java b/src/org/benf/cfr/reader/bytecode/CodeAnalyserWholeClass.java
+index 319e009..37971d7 100644
+--- a/src/org/benf/cfr/reader/bytecode/CodeAnalyserWholeClass.java
++++ b/src/org/benf/cfr/reader/bytecode/CodeAnalyserWholeClass.java
+@@ -333,9 +333,15 @@ public class CodeAnalyserWholeClass {
+         }
+         JavaRefTypeInstance fieldRefType = (JavaRefTypeInstance) fieldType.getDeGenerifiedType();
+         String name = fieldRefType.getRawShortName();
++        if (fieldRefType.getInnerClassHereInfo().isMethodScopedClass()) {
++            // Local classes are numbered by the compiler, which isn't part of their name.
++            int idx = 0;
++            while (idx < name.length() && Character.isDigit(name.charAt(idx))) ++idx;
++            name = name.substring(idx);
++        }
+         // This hack causes problems when renaming classes......
+         String explicitName = name + MiscConstants.DOT_THIS;
+-        if (fieldRefType.getInnerClassHereInfo().isMethodScopedClass()) {
++        if (fieldRefType.getInnerClassHereInfo().isAnonymousClass()) {
+             // We're referring to a value captured from the anonymous class.
+             // What we *Should* do is drop the field reference completely.
+             explicitName = MiscConstants.THIS;
+diff --git a/src/org/benf/cfr/reader/bytecode/analysis/opgraph/Op02WithProcessedDataAndRefs.java b/src/org/benf/cfr/reader/bytecode/analysis/opgraph/Op02WithProcessedDataAndRefs.java
+index a14480a..a6dcd10 100644
+--- a/src/org/benf/cfr/reader/bytecode/analysis/opgraph/Op02WithProcessedDataAndRefs.java
++++ b/src/org/benf/cfr/reader/bytecode/analysis/opgraph/Op02WithProcessedDataAndRefs.java
+@@ -422,6 +422,9 @@ public class Op02WithProcessedDataAndRefs implements Dumpable, Graph<Op02WithPro
+                 callargs.add(0, new Literal(TypedLiteral.getString(QuotingUtils.enquoteString(name))));
+                 callargs.addAll(dynamicArgs);
+                 Expression funcCall = new StaticFunctionInvokation(loc, methodRef, callargs);
++                // The result of the call site is the type of the dynamic prototype, not the bootstrap's CallSite.
++                if (methodRef.getClassEntry().getTypeInstance().getRawName().equals(TypeConstants.stringConcatFactoryName))
++                    funcCall.getInferredJavaType().forceDelegate(new InferredJavaType(dynamicPrototype.getReturnType(), InferredJavaType.Source.FUNCTION, true));
+                 if (stackProduced.size() == 0) {
+                     return new ExpressionStatement(funcCall);
+                 } else {
+@@ -1654,7 +1657,7 @@ public class Op02WithProcessedDataAndRefs implements Dumpable, Graph<Op02WithPro
+          * args.
+          */
+         JavaTypeInstance classType = method.getClassFile().getClassType();
+-        if (classType.getInnerClassHereInfo().isMethodScopedClass()) {
++        if (InnerClassInfoUtils.isWithinMethodScopedClass(classType)) {
+             missing = assignIdentsAndGetMissingMap(ssaIdentifierFactory, method, statements, bytecodeMeta, false);
+             method.getMethodPrototype().setMethodScopedSyntheticConstructorParameters(missing);
+             assignIdentsAndGetMissingMap(ssaIdentifierFactory, method, statements, bytecodeMeta, true);
+@@ -1877,6 +1880,83 @@ public class Op02WithProcessedDataAndRefs implements Dumpable, Graph<Op02WithPro
+         op2list.get(0).ssaIdentifiers.mergeWith(initial);
+     }
+ 
++    /*
++     * Variables captured by lambdas, local classes and anonymous classes are effectively final.  This means that
++     * if we see a (later) store to the same slot, it can't be to the same variable - so it must not be merged.
++     */
++    private static int getCapturedArgCount(Method method, Op02WithProcessedDataAndRefs op) {
++        switch (op.instr) {
++            case INVOKEDYNAMIC: {
++                // String concatenation etc. does not capture anything.
++                if (op.cpEntries == null || op.cpEntries.length == 0 || !(op.cpEntries[0] instanceof ConstantPoolEntryInvokeDynamic)) return 0;
++                int idx = ((ConstantPoolEntryInvokeDynamic) op.cpEntries[0]).getBootstrapMethodAttrIndex();
++                String bootstrapName = method.getClassFile().getBootstrapMethods().getBootStrapMethodInfo(idx).getConstantPoolEntryMethodRef().getName();
++                DynamicInvokeType type = DynamicInvokeType.lookup(bootstrapName);
++                switch (type) {
++                    case METAFACTORY_1:
++                    case METAFACTORY_2:
++                    case ALTMETAFACTORY_1:
++                    case ALTMETAFACTORY_2:
++                        return op.stackConsumed.size();
++                    default:
++                        return 0;
++                }
++            }
++            case INVOKESPECIAL: {
++                ConstantPoolEntry[] entries = op.cpEntries;
++                if (entries == null || entries.length == 0 || !(entries[0] instanceof ConstantPoolEntryMethodRef)) return 0;
++                ConstantPoolEntryMethodRef function = (ConstantPoolEntryMethodRef) entries[0];
++                if (!function.isInitMethod()) return 0;
++                JavaTypeInstance type = function.getClassEntry().getTypeInstance();
++                if (!type.getInnerClassHereInfo().isMethodScopedClass()) return 0;
++                if (!(type instanceof JavaRefTypeInstance)) return 0;
++                ClassFile classFile;
++                try {
++                    classFile = ((JavaRefTypeInstance) type).getClassFile();
++                } catch (CannotLoadClassException e) {
++                    return 0;
++                }
++                if (classFile == null) return 0;
++                int count = 0;
++                for (ClassFileField field : classFile.getFields()) {
++                    if (field.getRawFieldName().startsWith("val$")) count++;
++                }
++                return count;
++            }
++            default:
++                return 0;
++        }
++    }
++
++    private static void poisonCapturedVariables(Method method, List<Op02WithProcessedDataAndRefs> op2list, Map<Slot, Set<SSAIdent>> poisoned) {
++        Map<StackEntry, Op02WithProcessedDataAndRefs> producers = null;
++        for (Op02WithProcessedDataAndRefs op : op2list) {
++            int captured = getCapturedArgCount(method, op);
++            if (captured == 0) continue;
++            if (producers == null) {
++                producers = MapFactory.newIdentityMap();
++                for (Op02WithProcessedDataAndRefs producer : op2list) {
++                    for (StackEntryHolder holder : producer.stackProduced) {
++                        producers.put(holder.getStackEntry(), producer);
++                    }
++                }
++            }
++            // Stack is consumed top first, so the last arguments (the captured ones) come first.
++            int consumed = op.stackConsumed.size();
++            for (int x = 0; x < Math.min(consumed, captured); ++x) {
++                Op02WithProcessedDataAndRefs producer = producers.get(op.stackConsumed.get(x).getStackEntry());
++                if (producer == null) continue;
++                Pair<JavaTypeInstance, Integer> load = producer.getRetrieveType();
++                if (load == null) continue;
++                // Ignore increments, they're not simple loads.
++                if (producer.instr == JVMInstr.IINC || producer.instr == JVMInstr.IINC_WIDE) continue;
++                Slot slot = new Slot(load.getFirst(), load.getSecond());
++                SSAIdent ident = producer.ssaIdentifiers.getSSAIdentOnExit(slot);
++                if (ident != null) poisoned.get(slot).add(ident);
++            }
++        }
++    }
++
+     public static void discoverStorageLiveness(Method method, DecompilerComments comments, List<Op02WithProcessedDataAndRefs> op2list, BytecodeMeta bytecodeMeta) {
+         SSAIdentifierFactory<Slot, StackType> ssaIdentifierFactory = new SSAIdentifierFactory<Slot, StackType>(new UnaryFunction<Slot, StackType>() {
+             @Override
+@@ -1919,6 +1999,8 @@ public class Op02WithProcessedDataAndRefs implements Dumpable, Graph<Op02WithPro
+ 
+         final Set<Integer> livenessClashes = bytecodeMeta.getLivenessClashes();
+ 
++        poisonCapturedVariables(method, op2list, poisoned);
++
+         for (Op02WithProcessedDataAndRefs op : op2list) {
+             SSAIdentifiers<Slot> identifiers = op.ssaIdentifiers;
+ 
+diff --git a/src/org/benf/cfr/reader/bytecode/analysis/opgraph/Op04StructuredStatement.java b/src/org/benf/cfr/reader/bytecode/analysis/opgraph/Op04StructuredStatement.java
+index 6a7c54c..f9d5e3e 100644
+--- a/src/org/benf/cfr/reader/bytecode/analysis/opgraph/Op04StructuredStatement.java
++++ b/src/org/benf/cfr/reader/bytecode/analysis/opgraph/Op04StructuredStatement.java
+@@ -26,6 +26,7 @@ import org.benf.cfr.reader.bytecode.analysis.structured.statement.placeholder.Be
+ import org.benf.cfr.reader.bytecode.analysis.structured.statement.placeholder.EndBlock;
+ import org.benf.cfr.reader.bytecode.analysis.types.JavaTypeInstance;
+ import org.benf.cfr.reader.bytecode.analysis.types.MethodPrototype;
++import org.benf.cfr.reader.bytecode.analysis.types.InnerClassInfoUtils;
+ import org.benf.cfr.reader.bytecode.analysis.variables.VariableFactory;
+ import org.benf.cfr.reader.entities.*;
+ import org.benf.cfr.reader.entities.attributes.AttributeCode;
+@@ -1116,6 +1117,12 @@ public class Op04StructuredStatement implements MutableGraph<Op04StructuredState
+      */
+     public static void fixInnerClassConstructorSyntheticOuterArgs(ClassFile classFile, Method method, Op04StructuredStatement root, Set<MethodPrototype> processed) {
+         if (classFile.isInnerClass()) {
++            if (InnerClassInfoUtils.isWithinMethodScopedClass(classFile.getClassType())) {
++                if (processed.add(method.getMethodPrototype())) {
++                    LocalClassCaptureRewriter.rewrite(classFile);
++                }
++                return;
++            }
+             boolean instance = !classFile.testAccessFlag(AccessFlag.ACC_STATIC);
+             removeAnonymousSyntheticConstructorOuterArgs(method, root, instance);
+             removeMethodScopedSyntheticConstructorOuterArgs(method, root, processed);
+diff --git a/src/org/benf/cfr/reader/bytecode/analysis/opgraph/op2rewriters/GetClassTestOuterThisStore.java b/src/org/benf/cfr/reader/bytecode/analysis/opgraph/op2rewriters/GetClassTestOuterThisStore.java
+new file mode 100644
+index 0000000..ea74940
+--- /dev/null
++++ b/src/org/benf/cfr/reader/bytecode/analysis/opgraph/op2rewriters/GetClassTestOuterThisStore.java
+@@ -0,0 +1,38 @@
++package org.benf.cfr.reader.bytecode.analysis.opgraph.op2rewriters;
++
++import org.benf.cfr.reader.bytecode.analysis.opgraph.Op02WithProcessedDataAndRefs;
++import org.benf.cfr.reader.bytecode.opcode.JVMInstr;
++import org.benf.cfr.reader.entities.ClassFile;
++import org.benf.cfr.reader.entities.constantpool.ConstantPoolEntry;
++import org.benf.cfr.reader.entities.constantpool.ConstantPoolEntryFieldRef;
++
++/*
++ * Recent javac versions null check the outer instance when storing it in an inner class constructor, i.e.
++ *
++ * this.this$0 = Objects.requireNonNull(this$0);
++ *
++ * This isn't expressible (or necessary) in source.
++ */
++public class GetClassTestOuterThisStore implements GetClassTest {
++
++    public static GetClassTest INSTANCE = new GetClassTestOuterThisStore();
++
++    private GetClassTestOuterThisStore() {
++    }
++
++    @Override
++    public JVMInstr getInstr() {
++        return JVMInstr.PUTFIELD;
++    }
++
++    @Override
++    public boolean test(ClassFile classFile, Op02WithProcessedDataAndRefs item) {
++        ConstantPoolEntry[] entries = item.getCpEntries();
++        if (entries == null || entries.length == 0 || !(entries[0] instanceof ConstantPoolEntryFieldRef)) return false;
++        ConstantPoolEntryFieldRef field = (ConstantPoolEntryFieldRef) entries[0];
++        if (!classFile.getClassType().getInnerClassHereInfo().isInnerClass()) return false;
++        if (!field.getClassEntry().getTypeInstance().equals(classFile.getClassType())) return false;
++        String name = field.getLocalName();
++        return name.startsWith("this$");
++    }
++}
+diff --git a/src/org/benf/cfr/reader/bytecode/analysis/opgraph/op2rewriters/Op02GetClassRewriter.java b/src/org/benf/cfr/reader/bytecode/analysis/opgraph/op2rewriters/Op02GetClassRewriter.java
+index 6b49459..07b9eec 100644
+--- a/src/org/benf/cfr/reader/bytecode/analysis/opgraph/op2rewriters/Op02GetClassRewriter.java
++++ b/src/org/benf/cfr/reader/bytecode/analysis/opgraph/op2rewriters/Op02GetClassRewriter.java
+@@ -84,6 +84,78 @@ public class Op02GetClassRewriter {
+         return true;
+     }
+ 
++    private Op02WithProcessedDataAndRefs getSingleNext(Op02WithProcessedDataAndRefs item) {
++        if (item.getTargets().size() != 1) return null;
++        Op02WithProcessedDataAndRefs next = item.getTargets().get(0);
++        if (next.getSources().size() != 1) return null;
++        return next;
++    }
++
++    /*
++     * The null check of the outer instance in outer.new Inner(args) comes before the arguments are evaluated,
++     * i.e. dup, requireNonNull, pop, ..args.., invokespecial.
++     * Scan forward from the null check to the constructor call.
++     */
++    private void tryRemoveForwards(ClassFile classFile, Op02WithProcessedDataAndRefs dup, GetClassTest classTest) {
++        Op02WithProcessedDataAndRefs getClass = getSingleNext(dup);
++        if (getClass == null) return;
++        if (!(isGetClass(getClass) || isRequireNonNull(getClass))) return;
++        Op02WithProcessedDataAndRefs pop = getSingleNext(getClass);
++        if (pop == null || pop.getInstr() != JVMInstr.POP) return;
++
++        Op02WithProcessedDataAndRefs current = getSingleNext(pop);
++        // Adjacent case is handled elsewhere, we're only interested in intervening arguments.
++        if (current == null || current.getInstr() == classTest.getInstr()) return;
++        for (int x = 0; x < 64 && current != null; ++x) {
++            if (current.getInstr() == classTest.getInstr()) {
++                if (classTest.test(classFile, current)) {
++                    dup.nop();
++                    getClass.nop();
++                    pop.nop();
++                }
++                return;
++            }
++            current = getSingleNext(current);
++        }
++    }
++
++    /*
++     * Inner classes which don't use their outer instance still check it, but don't store it:
++     * aload_1, dup, requireNonNull, pop, pop
++     */
++    private void tryRemoveUnusedOuterCheck(ClassFile classFile, Op02WithProcessedDataAndRefs pop2) {
++        Op02WithProcessedDataAndRefs pop1 = getSinglePrev(pop2);
++        if (pop1 == null || pop1.getInstr() != JVMInstr.POP) return;
++        Op02WithProcessedDataAndRefs getClass = getSinglePrev(pop1);
++        if (getClass == null || !(isGetClass(getClass) || isRequireNonNull(getClass))) return;
++        Op02WithProcessedDataAndRefs dup = getSinglePrev(getClass);
++        if (dup == null || dup.getInstr() != JVMInstr.DUP) return;
++        Op02WithProcessedDataAndRefs load = getSinglePrev(dup);
++        if (load == null || load.getInstr() != JVMInstr.ALOAD_1) return;
++        if (!classFile.getClassType().getInnerClassHereInfo().isInnerClass()) return;
++        load.nop();
++        dup.nop();
++        getClass.nop();
++        pop1.nop();
++        pop2.nop();
++    }
++
++    public static void removeUnusedOuterCheck(ClassFile classFile, List<Op02WithProcessedDataAndRefs> op02list) {
++        for (Op02WithProcessedDataAndRefs item : op02list) {
++            if (item.getInstr() == JVMInstr.POP) {
++                INSTANCE.tryRemoveUnusedOuterCheck(classFile, item);
++            }
++        }
++    }
++
++    public static void removeInvokeGetClassForwards(ClassFile classFile, List<Op02WithProcessedDataAndRefs> op02list, GetClassTest classTest) {
++        for (Op02WithProcessedDataAndRefs item : op02list) {
++            if (item.getInstr() == JVMInstr.DUP) {
++                INSTANCE.tryRemoveForwards(classFile, item, classTest);
++            }
++        }
++    }
++
+     public static void removeInvokeGetClass(ClassFile classFile, List<Op02WithProcessedDataAndRefs> op02list, GetClassTest classTest) {
+         JVMInstr testInstr = classTest.getInstr();
+         for (Op02WithProcessedDataAndRefs item : op02list) {
+diff --git a/src/org/benf/cfr/reader/bytecode/analysis/opgraph/op4rewriters/AnonymousClassConstructorRewriter.java b/src/org/benf/cfr/reader/bytecode/analysis/opgraph/op4rewriters/AnonymousClassConstructorRewriter.java
+index b110063..f6b64e6 100644
+--- a/src/org/benf/cfr/reader/bytecode/analysis/opgraph/op4rewriters/AnonymousClassConstructorRewriter.java
++++ b/src/org/benf/cfr/reader/bytecode/analysis/opgraph/op4rewriters/AnonymousClassConstructorRewriter.java
+@@ -2,6 +2,9 @@ package org.benf.cfr.reader.bytecode.analysis.opgraph.op4rewriters;
+ 
+ import org.benf.cfr.reader.bytecode.analysis.opgraph.Op04StructuredStatement;
+ import org.benf.cfr.reader.bytecode.analysis.parse.Expression;
++import org.benf.cfr.reader.bytecode.analysis.parse.LValue;
++import org.benf.cfr.reader.bytecode.analysis.parse.lvalue.FieldVariable;
++import org.benf.cfr.reader.bytecode.analysis.structured.statement.StructuredAssignment;
+ import org.benf.cfr.reader.bytecode.analysis.parse.StatementContainer;
+ import org.benf.cfr.reader.bytecode.analysis.parse.expression.ConstructorInvokationAnonymousInner;
+ import org.benf.cfr.reader.bytecode.analysis.parse.expression.SuperFunctionInvokation;
+@@ -35,6 +38,14 @@ public class AnonymousClassConstructorRewriter extends AbstractExpressionRewrite
+                     for (Op04StructuredStatement stmCont : statements) {
+                         StructuredStatement stm = stmCont.getStatement();
+                         if (stm instanceof StructuredComment) continue;
++                        // Captured variables / outer this are stored before the super call.
++                        if (stm instanceof StructuredAssignment) {
++                            LValue lv = ((StructuredAssignment) stm).getLvalue();
++                            if (lv instanceof FieldVariable) {
++                                String rawName = ((FieldVariable) lv).getRawFieldName();
++                                if (rawName.startsWith("val$") || rawName.startsWith("this$")) continue;
++                            }
++                        }
+                         if (stm instanceof StructuredExpressionStatement) {
+                             Expression e = ((StructuredExpressionStatement) stm).getExpression();
+                             if (e instanceof SuperFunctionInvokation) {
+diff --git a/src/org/benf/cfr/reader/bytecode/analysis/opgraph/op4rewriters/InnerClassConstructorRewriter.java b/src/org/benf/cfr/reader/bytecode/analysis/opgraph/op4rewriters/InnerClassConstructorRewriter.java
+index 8b18257..1bd4324 100644
+--- a/src/org/benf/cfr/reader/bytecode/analysis/opgraph/op4rewriters/InnerClassConstructorRewriter.java
++++ b/src/org/benf/cfr/reader/bytecode/analysis/opgraph/op4rewriters/InnerClassConstructorRewriter.java
+@@ -43,6 +43,7 @@ public class InnerClassConstructorRewriter implements Op04Rewriter {
+         ConstructResultCollector collector = new ConstructResultCollector();
+         while (mi.hasNext()) {
+             mi.advance();
++            wcm1.reset();
+             if (m.match(mi, collector)) {
+                 LValue lValue = wcm1.getLValueWildCard("outercopy").getMatch();
+                 if (lValue instanceof FieldVariable) {
+diff --git a/src/org/benf/cfr/reader/bytecode/analysis/opgraph/op4rewriters/LocalClassCaptureRewriter.java b/src/org/benf/cfr/reader/bytecode/analysis/opgraph/op4rewriters/LocalClassCaptureRewriter.java
+new file mode 100644
+index 0000000..2a8b918
+--- /dev/null
++++ b/src/org/benf/cfr/reader/bytecode/analysis/opgraph/op4rewriters/LocalClassCaptureRewriter.java
+@@ -0,0 +1,229 @@
++package org.benf.cfr.reader.bytecode.analysis.opgraph.op4rewriters;
++
++import org.benf.cfr.reader.bytecode.analysis.opgraph.Op04StructuredStatement;
++import org.benf.cfr.reader.bytecode.analysis.opgraph.op4rewriters.util.MiscStatementTools;
++import org.benf.cfr.reader.bytecode.analysis.parse.Expression;
++import org.benf.cfr.reader.bytecode.analysis.parse.LValue;
++import org.benf.cfr.reader.bytecode.analysis.parse.expression.*;
++import org.benf.cfr.reader.bytecode.analysis.parse.lvalue.FieldVariable;
++import org.benf.cfr.reader.bytecode.analysis.parse.lvalue.LocalVariable;
++import org.benf.cfr.reader.bytecode.analysis.structured.StructuredStatement;
++import org.benf.cfr.reader.bytecode.analysis.structured.statement.StructuredExpressionStatement;
++import org.benf.cfr.reader.bytecode.analysis.types.InnerClassInfo;
++import org.benf.cfr.reader.bytecode.analysis.types.InnerClassInfoUtils;
++import org.benf.cfr.reader.bytecode.analysis.types.JavaTypeInstance;
++import org.benf.cfr.reader.bytecode.analysis.types.MethodPrototype;
++import org.benf.cfr.reader.entities.AccessFlag;
++import org.benf.cfr.reader.entities.ClassFile;
++import org.benf.cfr.reader.entities.ClassFileField;
++import org.benf.cfr.reader.entities.Method;
++import org.benf.cfr.reader.util.ClassFileVersion;
++import org.benf.cfr.reader.util.MiscConstants;
++import org.benf.cfr.reader.util.collections.ListFactory;
++
++import java.util.List;
++
++/**
++ * Local and anonymous classes capture the (effectively final) local variables they use. javac implements this by
++ * adding trailing constructor arguments, which are stored in synthetic 'val$name' fields.
++ * <p>
++ * In source form, neither the arguments nor the fields exist. We hide them, and name every use of the captured
++ * variable as 'name', which (as that's what javac derived the field name from) is what the variable must be
++ * called wherever it is declared.
++ */
++public class LocalClassCaptureRewriter {
++    private static final String CAPTURE_PREFIX = "val$";
++
++    public static void rewrite(ClassFile classFile) {
++        for (Method constructor : classFile.getConstructors()) {
++            analyseConstructor(constructor);
++        }
++        nameCapturedVariables(classFile);
++    }
++
++    private static void analyseConstructor(Method constructor) {
++        if (!constructor.hasCodeAttribute()) return;
++        MethodPrototype prototype = constructor.getMethodPrototype();
++        if (!prototype.markCapturesAnalysed()) return;
++        Op04StructuredStatement code = constructor.getAnalysis();
++        if (code == null) return;
++
++        ClassFile classFile = constructor.getClassFile();
++        List<MethodPrototype.ParameterLValue> params = prototype.getParameterLValues();
++
++        /*
++         * Case 1 - arguments which are stored in synthetic capture fields.
++         */
++        for (int x = 0; x < params.size(); ++x) {
++            MethodPrototype.ParameterLValue param = params.get(x);
++            if (param.hidden == MethodPrototype.HiddenReason.HiddenOuterReference) continue;
++            if (prototype.getCaptureName(x) != null) continue;
++            LocalVariable local = param.localVariable;
++
++            InnerClassConstructorRewriter rewriter = new InnerClassConstructorRewriter(classFile, local);
++            rewriter.rewrite(code);
++            FieldVariable matched = rewriter.getMatchedField();
++            String name = null;
++            if (matched != null) {
++                String rawName = matched.getRawFieldName();
++                if (rawName.startsWith(CAPTURE_PREFIX) && rawName.length() > CAPTURE_PREFIX.length()) {
++                    name = rawName.substring(CAPTURE_PREFIX.length());
++                }
++            }
++            if (name == null) {
++                if (param.hidden == MethodPrototype.HiddenReason.HiddenCapture) {
++                    // We know it's captured, but not what it's called.
++                    name = local.getName().getStringName();
++                } else {
++                    continue;
++                }
++            }
++            if (matched != null) {
++                rewriter.getAssignmentStatement().getContainer().nopOut();
++                ClassFileField field = matched.getClassFileField();
++                field.overrideName(name);
++                field.markSyntheticOuterRef();
++                field.markHidden();
++            }
++            local.getName().forceName(name);
++            prototype.hide(x);
++            prototype.setCaptureName(x, name);
++        }
++
++        /*
++         * Case 0 - recent javac doesn't store the outer instance if it's unused, so there will be an argument
++         * which is not used for anything.
++         */
++        hideUnusedOuterThis(classFile, prototype, params);
++
++        /*
++         * Case 2 - arguments which are simply passed to a super / this constructor which wants them captured.
++         * (i.e. the class doesn't use the variable itself, but its superclass does).
++         */
++        List<StructuredStatement> statements = MiscStatementTools.linearise(code);
++        if (statements == null) return;
++        for (StructuredStatement statement : statements) {
++            if (!(statement instanceof StructuredExpressionStatement)) continue;
++            Expression e = ((StructuredExpressionStatement) statement).getExpression();
++            MethodPrototype target;
++            List<Expression> args;
++            if (e instanceof SuperFunctionInvokation) {
++                SuperFunctionInvokation sfi = (SuperFunctionInvokation) e;
++                if (!sfi.isInit()) continue;
++                target = sfi.getMethodPrototype();
++                args = sfi.getArgs();
++            } else if (e instanceof MemberFunctionInvokation && ((MemberFunctionInvokation) e).isInitMethod()) {
++                MemberFunctionInvokation mfi = (MemberFunctionInvokation) e;
++                target = mfi.getMethodPrototype();
++                args = mfi.getArgs();
++            } else {
++                continue;
++            }
++            ClassFile targetClass = target.getConstructedClassFile();
++            if (targetClass == null) continue;
++            if (!InnerClassInfoUtils.isWithinMethodScopedClass(targetClass.getClassType())) continue;
++            Method targetMethod = getConstructor(targetClass, target);
++            if (targetMethod == null) continue;
++            if (targetMethod != constructor) analyseConstructor(targetMethod);
++            MethodPrototype realTarget = targetMethod.getMethodPrototype();
++
++            for (int i = 0; i < args.size(); ++i) {
++                if (!target.isHiddenArg(i)) continue;
++                Expression arg = args.get(i);
++                if (!(arg instanceof LValueExpression)) continue;
++                LValue lValue = ((LValueExpression) arg).getLValue();
++                for (int x = 0; x < params.size(); ++x) {
++                    MethodPrototype.ParameterLValue param = params.get(x);
++                    if (param.localVariable != lValue && !param.localVariable.equals(lValue)) continue;
++                    if (param.hidden == MethodPrototype.HiddenReason.HiddenOuterReference) continue;
++                    if (prototype.getCaptureName(x) != null) continue;
++                    // Not only is it hidden in the target, this has to be a captured argument and not (say) the outer 'this'.
++                    String name = realTarget.getCaptureName(i);
++                    if (name == null) continue;
++                    param.localVariable.getName().forceName(name);
++                    prototype.hide(x);
++                    prototype.setCaptureName(x, name);
++                }
++            }
++        }
++    }
++
++    private static void hideUnusedOuterThis(ClassFile classFile, MethodPrototype prototype, List<MethodPrototype.ParameterLValue> params) {
++        if (params.isEmpty() || prototype.isHiddenArg(0) || prototype.isInnerOuterThis()) return;
++        if (classFile.testAccessFlag(AccessFlag.ACC_STATIC)) return;
++        InnerClassInfo info = classFile.getClassType().getInnerClassHereInfo();
++        if (!info.isMethodScopedClass()) return;
++        JavaTypeInstance outer = info.getOuterClass();
++        MethodPrototype.ParameterLValue first = params.get(0);
++        if (!outer.equals(first.localVariable.getInferredJavaType().getJavaTypeInstance().getDeGenerifiedType())) return;
++
++        // Every construction has to be handing in 'this'.
++        boolean found = false;
++        List<List<Expression>> allArgs = ListFactory.newList();
++        for (ConstructorInvokationSimple usage : classFile.getMethodUsages()) {
++            if (!sameConstructor(prototype, usage.getConstructorPrototype())) continue;
++            allArgs.add(usage.getArgs());
++        }
++        for (ConstructorInvokationAnonymousInner usage : classFile.getAnonymousUsages()) {
++            if (!sameConstructor(prototype, usage.getConstructorPrototype())) continue;
++            allArgs.add(usage.getArgs());
++        }
++        for (List<Expression> args : allArgs) {
++            if (args.isEmpty()) return;
++            Expression arg = args.get(0);
++            if (!MiscConstants.THIS.equals(arg.toString())) return;
++            found = true;
++        }
++        if (!found) return;
++        prototype.setInnerOuterThis();
++        prototype.hide(0);
++    }
++
++    private static boolean sameConstructor(MethodPrototype real, MethodPrototype callSite) {
++        String descriptor = callSite.getOriginalDescriptor();
++        return descriptor != null && descriptor.equals(real.getOriginalDescriptor());
++    }
++
++    /*
++     * Wherever we construct a captured class, the variables we pass in have to be called what the class thinks
++     * they're called.
++     */
++    private static void nameCapturedVariables(ClassFile classFile) {
++        boolean markFinal = !classFile.getClassFileVersion().equalOrLater(ClassFileVersion.JAVA_8);
++        for (ConstructorInvokationSimple usage : classFile.getMethodUsages()) {
++            nameCapturedArgs(classFile, usage.getConstructorPrototype(), usage.getArgs(), markFinal);
++        }
++        for (ConstructorInvokationAnonymousInner usage : classFile.getAnonymousUsages()) {
++            nameCapturedArgs(classFile, usage.getConstructorPrototype(), usage.getArgs(), markFinal);
++        }
++    }
++
++    private static Method getConstructor(ClassFile classFile, MethodPrototype callProto) {
++        String descriptor = callProto.getOriginalDescriptor();
++        if (descriptor != null) {
++            for (Method method : classFile.getConstructors()) {
++                if (descriptor.equals(method.getMethodPrototype().getOriginalDescriptor())) return method;
++            }
++        }
++        return classFile.getMethodByPrototypeOrNull(callProto);
++    }
++
++    private static void nameCapturedArgs(ClassFile classFile, MethodPrototype callProto, List<Expression> args, boolean markFinal) {
++        Method real = getConstructor(classFile, callProto);
++        if (real == null) return;
++        MethodPrototype realProto = real.getMethodPrototype();
++        for (int x = 0; x < args.size(); ++x) {
++            String name = realProto.getCaptureName(x);
++            if (name == null) continue;
++            Expression arg = args.get(x);
++            // Generics may leave us with a cast around the variable, which won't be visible when the argument is hidden.
++            while (arg instanceof CastExpression) arg = ((CastExpression) arg).getChild();
++            if (!(arg instanceof LValueExpression)) continue;
++            LValue lValue = ((LValueExpression) arg).getLValue();
++            if (lValue instanceof LocalVariable) {
++                ((LocalVariable) lValue).getName().forceName(name);
++                if (markFinal) lValue.markFinal();
++            }
++        }
++    }
++}
+diff --git a/src/org/benf/cfr/reader/bytecode/analysis/opgraph/op4rewriters/ScopeHidingVariableRewriter.java b/src/org/benf/cfr/reader/bytecode/analysis/opgraph/op4rewriters/ScopeHidingVariableRewriter.java
+index 0b9c5e5..d7deca6 100644
+--- a/src/org/benf/cfr/reader/bytecode/analysis/opgraph/op4rewriters/ScopeHidingVariableRewriter.java
++++ b/src/org/benf/cfr/reader/bytecode/analysis/opgraph/op4rewriters/ScopeHidingVariableRewriter.java
+@@ -49,13 +49,23 @@ public class ScopeHidingVariableRewriter implements Op04Rewriter {
+             usedNames.add(fieldName);
+         }
+         if (prototype.parametersComputed()) {
+-            for (LocalVariable localVariable : prototype.getComputedParameters()) {
++            List<LocalVariable> parameters = prototype.getComputedParameters();
++            for (int x = 0; x < parameters.size(); ++x) {
++                LocalVariable localVariable = parameters.get(x);
++                if (prototype.getCaptureName(x) != null) {
++                    // This *is* the captured variable - it's not hiding it.
++                    capturedParameters.add(localVariable);
++                    continue;
++                }
+                 checkCollision(localVariable);
+             }
+         }
+     }
+ 
++    private final Set<LocalVariable> capturedParameters = SetFactory.newIdentitySet();
++
+     private void checkCollision(LocalVariable localVariable) {
++        if (capturedParameters.contains(localVariable)) return;
+         String name = localVariable.getName().getStringName();
+         if (outerNames.contains(name)) collisions.add(localVariable);
+         usedNames.add(name);
+diff --git a/src/org/benf/cfr/reader/bytecode/analysis/parse/expression/ConstructorInvokationAnonymousInner.java b/src/org/benf/cfr/reader/bytecode/analysis/parse/expression/ConstructorInvokationAnonymousInner.java
+index a3eeec2..90a1b0a 100644
+--- a/src/org/benf/cfr/reader/bytecode/analysis/parse/expression/ConstructorInvokationAnonymousInner.java
++++ b/src/org/benf/cfr/reader/bytecode/analysis/parse/expression/ConstructorInvokationAnonymousInner.java
+@@ -56,6 +56,10 @@ public class ConstructorInvokationAnonymousInner extends AbstractConstructorInvo
+         this.anonymousTypeInstance = other.anonymousTypeInstance;
+     }
+ 
++    public MethodPrototype getConstructorPrototype() {
++        return constructorInvokation.getMethodPrototype();
++    }
++
+     public ClassFile getClassFile() {
+         return classFile;
+     }
+diff --git a/src/org/benf/cfr/reader/bytecode/analysis/parse/expression/ConstructorInvokationSimple.java b/src/org/benf/cfr/reader/bytecode/analysis/parse/expression/ConstructorInvokationSimple.java
+index f3dd85f..1463d74 100644
+--- a/src/org/benf/cfr/reader/bytecode/analysis/parse/expression/ConstructorInvokationSimple.java
++++ b/src/org/benf/cfr/reader/bytecode/analysis/parse/expression/ConstructorInvokationSimple.java
+@@ -17,6 +17,7 @@ import org.benf.cfr.reader.entities.classfilehelpers.OverloadMethodSet;
+ import org.benf.cfr.reader.entities.exceptions.ExceptionCheck;
+ import org.benf.cfr.reader.util.MiscConstants;
+ import org.benf.cfr.reader.util.output.Dumper;
++import org.benf.cfr.reader.util.output.TypeContext;
+ 
+ import java.util.List;
+ 
+@@ -63,6 +64,7 @@ public class ConstructorInvokationSimple extends AbstractConstructorInvokation i
+         List<Expression> args = getArgs();
+         MethodPrototype prototype = constructorInvokation.getMethodPrototype();
+ 
++        boolean qualified = false;
+         if (prototype.isInnerOuterThis() && prototype.isHiddenArg(0) && args.size() > 0) {
+             Expression a1 = args.get(0);
+ 
+@@ -75,10 +77,19 @@ public class ConstructorInvokationSimple extends AbstractConstructorInvokation i
+                     }
+                 }
+                 d.dump(a1).print('.');
++                qualified = true;
+             }
+         }
+ 
+-        d.keyword("new ").dump(clazz).separator("(");
++        d.keyword("new ");
++        if (qualified && clazz instanceof JavaRefTypeInstance) {
++            // outer.new Inner() - the type is relative to the outer instance.
++            String name = d.getTypeUsageInformation().getName(clazz, TypeContext.None);
++            d.print(name.substring(name.lastIndexOf('.') + 1));
++        } else {
++            d.dump(clazz);
++        }
++        d.separator("(");
+         boolean first = true;
+         for (int i = 0; i < args.size(); ++i) {
+             if (prototype.isHiddenArg(i)) continue;
+diff --git a/src/org/benf/cfr/reader/bytecode/analysis/parse/expression/MemberFunctionInvokation.java b/src/org/benf/cfr/reader/bytecode/analysis/parse/expression/MemberFunctionInvokation.java
+index 3e22346..03f4b7d 100644
+--- a/src/org/benf/cfr/reader/bytecode/analysis/parse/expression/MemberFunctionInvokation.java
++++ b/src/org/benf/cfr/reader/bytecode/analysis/parse/expression/MemberFunctionInvokation.java
+@@ -9,6 +9,9 @@ import org.benf.cfr.reader.bytecode.analysis.types.JavaTypeInstance;
+ import org.benf.cfr.reader.bytecode.analysis.types.MethodPrototype;
+ import org.benf.cfr.reader.entities.constantpool.ConstantPool;
+ import org.benf.cfr.reader.entities.constantpool.ConstantPoolEntryMethodRef;
++import org.benf.cfr.reader.bytecode.analysis.parse.LValue;
++import org.benf.cfr.reader.bytecode.analysis.parse.lvalue.FieldVariable;
++import org.benf.cfr.reader.util.MiscConstants;
+ import org.benf.cfr.reader.util.StringUtils;
+ import org.benf.cfr.reader.util.Troolean;
+ import org.benf.cfr.reader.util.output.Dumper;
+@@ -49,10 +52,27 @@ public class MemberFunctionInvokation extends AbstractMemberFunctionInvokation {
+ 
+     @Override
+     public Dumper dumpInner(Dumper d) {
+-        getObject().dumpWithOuterPrecedence(d, getPrecedence(), Troolean.NEITHER);
++        /*
++         * The outer instance of an anonymous class can't be named, but members of it are in scope.
++         */
++        boolean implicitOuter = false;
++        Expression object = getObject();
++        if (object instanceof LValueExpression) {
++            LValue lValue = ((LValueExpression) object).getLValue();
++            if (lValue instanceof FieldVariable) {
++                FieldVariable fieldVariable = (FieldVariable) lValue;
++                implicitOuter = fieldVariable.getClassFileField().isSyntheticOuterRef() && MiscConstants.THIS.equals(fieldVariable.getFieldName());
++            }
++        }
++        if (!implicitOuter) {
++            object.dumpWithOuterPrecedence(d, getPrecedence(), Troolean.NEITHER);
++        }
+ 
+         MethodPrototype methodPrototype = getMethodPrototype();
+-        if (!isInitMethod) d.separator(".").methodName(getFixedName(), methodPrototype, false, false);
++        if (!isInitMethod) {
++            if (!implicitOuter) d.separator(".");
++            d.methodName(getFixedName(), methodPrototype, false, false);
++        }
+         d.separator("(");
+         List<Expression> args = getArgs();
+         boolean first = true;
+diff --git a/src/org/benf/cfr/reader/bytecode/analysis/parse/utils/scope/AbstractLValueScopeDiscoverer.java b/src/org/benf/cfr/reader/bytecode/analysis/parse/utils/scope/AbstractLValueScopeDiscoverer.java
+index 1bb0518..7e4a1e8 100644
+--- a/src/org/benf/cfr/reader/bytecode/analysis/parse/utils/scope/AbstractLValueScopeDiscoverer.java
++++ b/src/org/benf/cfr/reader/bytecode/analysis/parse/utils/scope/AbstractLValueScopeDiscoverer.java
+@@ -269,6 +269,11 @@ public abstract class AbstractLValueScopeDiscoverer implements LValueScopeDiscov
+             if (creationContainer == null) {
+                 continue;
+             }
++            if (scopedEntity instanceof SentinelLocalClassLValue) {
++                // Define local classes just before the first statement which uses them.
++                StatementContainer<StructuredStatement> localClassHint = getEarliestUse(creationContainer, definitions);
++                if (localClassHint != null) hint = localClassHint;
++            }
+             // If we have no hint but a creation container, where in the scope is it?
+             // Is it at the top of the scope?
+             // If so, is this a constructor? Because if so we have to make sure we skip any
+@@ -282,6 +287,40 @@ public abstract class AbstractLValueScopeDiscoverer implements LValueScopeDiscov
+         }
+     }
+ 
++    private StatementContainer<StructuredStatement> getEarliestUse(StatementContainer<StructuredStatement> creationContainer, List<ScopeDefinition> definitions) {
++        StructuredStatement creator = creationContainer.getStatement();
++        if (!(creator instanceof Block)) return null;
++        List<Op04StructuredStatement> blockStatements = ((Block) creator).getBlockStatements();
++        int best = Integer.MAX_VALUE;
++        for (ScopeDefinition definition : definitions) {
++            List<StatementContainer<StructuredStatement>> scope = definition.getNestedScope();
++            if (scope == null || definition.marks == null) continue;
++            int idx = -1;
++            for (int x = 0; x < scope.size(); ++x) {
++                if (scope.get(x) == creationContainer) {
++                    idx = x;
++                    break;
++                }
++            }
++            if (idx < 0 || idx >= definition.marks.size()) continue;
++            StatementContainer<StructuredStatement> mark = definition.marks.get(idx);
++            if (mark == null) continue;
++            int pos = -1;
++            for (int x = 0; x < blockStatements.size(); ++x) {
++                if (blockStatements.get(x) == mark) {
++                    pos = x;
++                    break;
++                }
++            }
++            if (pos < 0) {
++                // Can't tell for this definition, so we can't be confident we've found the earliest.
++                return null;
++            }
++            if (pos < best) best = pos;
++        }
++        return best == Integer.MAX_VALUE ? null : blockStatements.get(best);
++    }
++
+     private StatementContainer<StructuredStatement> getNonInit(StatementContainer<StructuredStatement> creationContainer) {
+         StructuredStatement stm = creationContainer.getStatement();
+         if (!(stm instanceof Block)) {
+@@ -364,6 +403,8 @@ public abstract class AbstractLValueScopeDiscoverer implements LValueScopeDiscov
+         private final JavaTypeInstance lValueType;
+         private final NamedVariable name;
+         private final ScopeKey scopeKey;
++        // For each block level, the statement of that block which contained this definition.
++        List<StatementContainer<StructuredStatement>> marks = null;
+ 
+         ScopeDefinition(int depth, Stack<StatementContainer<StructuredStatement>> nestedScope, StatementContainer<StructuredStatement> exactStatement,
+                         LValue lValue, InferredJavaType inferredJavaType, NamedVariable name) {
+diff --git a/src/org/benf/cfr/reader/bytecode/analysis/parse/utils/scope/LocalClassScopeDiscoverImpl.java b/src/org/benf/cfr/reader/bytecode/analysis/parse/utils/scope/LocalClassScopeDiscoverImpl.java
+index fc1470e..e56068a 100644
+--- a/src/org/benf/cfr/reader/bytecode/analysis/parse/utils/scope/LocalClassScopeDiscoverImpl.java
++++ b/src/org/benf/cfr/reader/bytecode/analysis/parse/utils/scope/LocalClassScopeDiscoverImpl.java
+@@ -15,22 +15,31 @@ import org.benf.cfr.reader.bytecode.analysis.types.JavaRefTypeInstance;
+ import org.benf.cfr.reader.bytecode.analysis.types.JavaTypeInstance;
+ import org.benf.cfr.reader.bytecode.analysis.variables.NamedVariable;
+ import org.benf.cfr.reader.bytecode.analysis.variables.VariableFactory;
++import org.benf.cfr.reader.entities.ClassFile;
+ import org.benf.cfr.reader.entities.Method;
++import org.benf.cfr.reader.util.CannotLoadClassException;
++import org.benf.cfr.reader.util.collections.ListFactory;
++import org.benf.cfr.reader.util.collections.SetFactory;
+ import org.benf.cfr.reader.state.AbstractTypeUsageCollector;
+ import org.benf.cfr.reader.state.TypeUsageInformation;
+ import org.benf.cfr.reader.util.collections.MapFactory;
+ import org.benf.cfr.reader.util.getopt.Options;
+ import org.benf.cfr.reader.util.output.Dumper;
+ 
++import java.util.List;
+ import java.util.Map;
++import java.util.Set;
+ 
+ public class LocalClassScopeDiscoverImpl extends AbstractLValueScopeDiscoverer {
+     private final Map<JavaTypeInstance, Boolean> localClassTypes = MapFactory.newIdentityMap();
+     private final TypeUsageSpotter typeUsageSpotter = new TypeUsageSpotter();
+     private final JavaTypeInstance scopeType;
++    private final Method method;
++    private final Map<JavaTypeInstance, List<JavaTypeInstance>> dependencies = MapFactory.newIdentityMap();
+ 
+     public LocalClassScopeDiscoverImpl(Options options, Method method, VariableFactory variableFactory) {
+         super(options, method.getMethodPrototype(), variableFactory);
++        this.method = method;
+         scopeType = method.getMethodPrototype().getClassType();
+ 
+         JavaTypeInstance thisClassType = method.getClassFile().getClassType();
+@@ -92,6 +101,26 @@ public class LocalClassScopeDiscoverImpl extends AbstractLValueScopeDiscoverer {
+         }
+     }
+ 
++    private final List<StatementContainer<StructuredStatement>> markPath = ListFactory.newList();
++
++    @Override
++    public void enterBlock(StructuredStatement structuredStatement) {
++        super.enterBlock(structuredStatement);
++        if (structuredStatement.getContainer() != null) markPath.add(null);
++    }
++
++    @Override
++    public void leaveBlock(StructuredStatement structuredStatement) {
++        super.leaveBlock(structuredStatement);
++        if (structuredStatement.getContainer() != null && !markPath.isEmpty()) markPath.remove(markPath.size() - 1);
++    }
++
++    @Override
++    public void mark(StatementContainer<StructuredStatement> mark) {
++        super.mark(mark);
++        if (!markPath.isEmpty()) markPath.set(markPath.size() - 1, mark);
++    }
++
+     @Override
+     public void processOp04Statement(Op04StructuredStatement statement) {
+         statement.getStatement().collectTypeUsages(typeUsageSpotter);
+@@ -112,38 +141,110 @@ public class LocalClassScopeDiscoverImpl extends AbstractLValueScopeDiscoverer {
+ 
+             JavaTypeInstance type = localClassLValue.getLocalClassType();
+             if (type.getDeGenerifiedType() == scopeType) return;
+-            defineHere(lValue, type, true);
++            if (!isLocalClassHere(type)) return;
++            defineWithDependencies(type, true);
+ 
+         }  else if (lValueClass == FieldVariable.class) {
+             lValue.collectLValueUsage(this);
+         }
+     }
+ 
++    /*
++     * A local class is only declared in the method which encloses it - other methods (for example the
++     * methods of another local class declared in the same scope) merely refer to it.
++     */
++    private boolean isLocalClassHere(JavaTypeInstance type) {
++        JavaTypeInstance raw = type.getDeGenerifiedType();
++        if (!ConstructorInvokationSimple.isAnonymousMethodType(raw)) return false;
++        if (!(raw instanceof JavaRefTypeInstance)) return false;
++        ClassFile classFile;
++        try {
++            classFile = ((JavaRefTypeInstance) raw).getClassFile();
++        } catch (CannotLoadClassException e) {
++            return true;
++        }
++        return classFile == null || classFile.isEnclosedByMethod(method);
++    }
++
++    private List<JavaTypeInstance> getDependencies(JavaTypeInstance type) {
++        JavaTypeInstance raw = type.getDeGenerifiedType();
++        List<JavaTypeInstance> res = dependencies.get(raw);
++        if (res != null) return res;
++        res = ListFactory.newList();
++        // Guard against cycles.
++        dependencies.put(raw, res);
++        if (raw instanceof JavaRefTypeInstance) {
++            ClassFile classFile = null;
++            try {
++                classFile = ((JavaRefTypeInstance) raw).getClassFile();
++            } catch (CannotLoadClassException ignore) {
++            }
++            if (classFile != null) {
++                final Set<JavaTypeInstance> found = SetFactory.newOrderedSet();
++                classFile.collectTypeUsages(new AbstractTypeUsageCollector() {
++                    @Override
++                    public void collectRefType(JavaRefTypeInstance type) {
++                        collect(type);
++                    }
++
++                    @Override
++                    public void collect(JavaTypeInstance type) {
++                        if (type != null) found.add(type.getDeGenerifiedType());
++                    }
++
++                    @Override
++                    public TypeUsageInformation getTypeUsageInformation() {
++                        throw new IllegalStateException();
++                    }
++
++                    @Override
++                    public boolean isStatementRecursive() {
++                        return false;
++                    }
++                });
++                for (JavaTypeInstance dep : found) {
++                    if (dep != raw && isLocalClassHere(dep)) res.add(dep);
++                }
++            }
++        }
++        return res;
++    }
++
++    /*
++     * If a local class depends on another local class, that class must be visible at the point of declaration.
++     */
++    private void defineWithDependencies(JavaTypeInstance type, boolean immediate) {
++        Set<JavaTypeInstance> seen = SetFactory.newIdentitySet();
++        defineWithDependencies(type, immediate, seen);
++    }
++
++    private void defineWithDependencies(JavaTypeInstance type, boolean immediate, Set<JavaTypeInstance> seen) {
++        if (!seen.add(type.getDeGenerifiedType())) return;
++        for (JavaTypeInstance dep : getDependencies(type)) {
++            defineWithDependencies(dep, false, seen);
++        }
++        defineHere(new SentinelLocalClassLValue(type), type, immediate);
++    }
++
+     private void defineHere(LValue lValue, JavaTypeInstance type, boolean immediate) {
+ 
+         NamedVariable name = new SentinelNV(type);
+         NamedVariable keyName = new SentinelNV(type.getDeGenerifiedType());
+ 
+         ScopeDefinition previousDef = earliestDefinition.get(keyName);
+-        // If it's in scope, no problem.
++        // If it's in scope, no problem.  Note that an earlier definition has to remain where it is, even if it
++        // was only a mention of the type - the class has to be declared before any use of it.
+         if (previousDef != null) {
+-            if (previousDef.isImmediate()
+-            || !immediate) {
+-                return;
+-            }
+-            if (previousDef.getDepth() < currentDepth) {
++            if (immediate && !previousDef.isImmediate()) {
+                 previousDef.setImmediate();
+-                return;
+-            }
+-            if (!previousDef.isImmediate()) {
+-                earliestDefinitionsByLevel.get(currentDepth).remove(keyName);
+-                discoveredCreations.remove(previousDef);
+             }
++            return;
+         }
+ 
+         ScopeDefinition scopeDefinition = new ScopeDefinition(currentDepth, currentBlock, currentBlock.peek(), lValue, type, name, currentMark, immediate);
+         earliestDefinition.put(keyName, scopeDefinition);
+         earliestDefinitionsByLevel.get(currentDepth).put(keyName, true);
++        scopeDefinition.marks = ListFactory.newList(markPath);
+         discoveredCreations.add(scopeDefinition);
+         localClassTypes.put(type, Boolean.TRUE);
+     }
+@@ -165,12 +266,11 @@ public class LocalClassScopeDiscoverImpl extends AbstractLValueScopeDiscoverer {
+             if (type == null) return;
+             Boolean localClass = localClassTypes.get(type);
+             if (localClass == null) {
+-                localClass = ConstructorInvokationSimple.isAnonymousMethodType(type);
++                localClass = isLocalClassHere(type);
+                 localClassTypes.put(type, localClass);
+             }
+             if (localClass == Boolean.FALSE) return;
+-            LValue sentinel = new SentinelLocalClassLValue(type);
+-            defineHere(sentinel, type, false);
++            defineWithDependencies(type, false);
+         }
+ 
+         @Override
+diff --git a/src/org/benf/cfr/reader/bytecode/analysis/types/InnerClassInfoUtils.java b/src/org/benf/cfr/reader/bytecode/analysis/types/InnerClassInfoUtils.java
+index 255848d..bfeec53 100644
+--- a/src/org/benf/cfr/reader/bytecode/analysis/types/InnerClassInfoUtils.java
++++ b/src/org/benf/cfr/reader/bytecode/analysis/types/InnerClassInfoUtils.java
+@@ -1,6 +1,18 @@
+ package org.benf.cfr.reader.bytecode.analysis.types;
+ 
+ public class InnerClassInfoUtils {
++    /*
++     * @return true if this type is a method scoped (local / anonymous) class, or is declared (at any depth) inside one.
++     */
++    public static boolean isWithinMethodScopedClass(JavaTypeInstance type) {
++        while (true) {
++            InnerClassInfo info = type.getInnerClassHereInfo();
++            if (info.isMethodScopedClass()) return true;
++            if (!info.isInnerClass()) return false;
++            type = info.getOuterClass();
++        }
++    }
++
+     public static JavaRefTypeInstance getTransitiveOuterClass(JavaRefTypeInstance type) {
+         while (type.getInnerClassHereInfo().isInnerClass()) {
+             type = type.getInnerClassHereInfo().getOuterClass();
+diff --git a/src/org/benf/cfr/reader/bytecode/analysis/types/MethodPrototype.java b/src/org/benf/cfr/reader/bytecode/analysis/types/MethodPrototype.java
+index e73b566..19c2c7c 100644
+--- a/src/org/benf/cfr/reader/bytecode/analysis/types/MethodPrototype.java
++++ b/src/org/benf/cfr/reader/bytecode/analysis/types/MethodPrototype.java
+@@ -22,6 +22,7 @@ import org.benf.cfr.reader.util.*;
+ import org.benf.cfr.reader.util.annotation.Nullable;
+ import org.benf.cfr.reader.util.collections.Functional;
+ import org.benf.cfr.reader.util.collections.ListFactory;
++import org.benf.cfr.reader.util.CannotLoadClassException;
+ import org.benf.cfr.reader.util.collections.MapFactory;
+ import org.benf.cfr.reader.util.collections.SetFactory;
+ import org.benf.cfr.reader.util.functors.UnaryFunction;
+@@ -70,6 +71,8 @@ public class MethodPrototype implements TypeUsageCollectable {
+     private final List<JavaTypeInstance> exceptionTypes;
+     private final Set<Integer> hidden = SetFactory.newSet();
+     private boolean innerOuterThis = false;
++    private boolean capturesAnalysed = false;
++    private Map<Integer, String> captureNames = null;
+     private JavaTypeInstance result;
+     private final VariableNamer variableNamer;
+     private final boolean instanceMethod;
+@@ -174,12 +177,68 @@ public class MethodPrototype implements TypeUsageCollectable {
+         this.descriptorProto = descriptorProto;
+     }
+ 
++    /* @return true if this is the first time this was called */
++    public boolean markCapturesAnalysed() {
++        if (capturesAnalysed) return false;
++        capturesAnalysed = true;
++        return true;
++    }
++
++    public void setCaptureName(int idx, String name) {
++        if (captureNames == null) captureNames = MapFactory.newMap();
++        captureNames.put(idx, name);
++    }
++
++    public String getCaptureName(int idx) {
++        return captureNames == null ? null : captureNames.get(idx);
++    }
++
+     public void setInnerOuterThis() {
+         innerOuterThis = true;
+     }
+ 
+     public boolean isHiddenArg(int x) {
+-        return hidden.contains(x);
++        if (hidden.contains(x)) return true;
++        MethodPrototype real = getLocalClassConstructorPrototype();
++        if (real == null) return false;
++        if (real.hidden.contains(x)) return true;
++        List<ParameterLValue> params = real.parameterLValues;
++        return params != null && x >= 0 && x < params.size() && params.get(x).isHidden();
++    }
++
++    /*
++     * For a constructor prototype - the class being constructed (if we can find it).
++     * Note that prototypes from call sites don't always have this populated, but their result type is the class.
++     */
++    public ClassFile getConstructedClassFile() {
++        if (classFile != null) return classFile;
++        if (!MiscConstants.INIT_METHOD.equals(name)) return null;
++        if (!(result instanceof JavaRefTypeInstance)) return null;
++        try {
++            return ((JavaRefTypeInstance) result).getClassFile();
++        } catch (CannotLoadClassException e) {
++            return null;
++        }
++    }
++
++    /*
++     * Call sites (new X(...), super(...), this(...)) of constructors of method scoped classes have their own copy
++     * of the prototype, which doesn't know about synthetic / captured arguments.  If we can find the real
++     * constructor, defer to it.
++     */
++    private MethodPrototype getLocalClassConstructorPrototype() {
++        if (!MiscConstants.INIT_METHOD.equals(name)) return null;
++        ClassFile classFile = getConstructedClassFile();
++        if (classFile == null) return null;
++        if (!InnerClassInfoUtils.isWithinMethodScopedClass(classFile.getClassType())) return null;
++        if (originalDescriptor == null) return null;
++        for (Method method : classFile.getConstructors()) {
++            MethodPrototype real = method.getMethodPrototype();
++            if (originalDescriptor.equals(real.originalDescriptor)) {
++                return real == this ? null : real;
++            }
++        }
++        return null;
+     }
+ 
+     public boolean isInnerOuterThis() {
+diff --git a/src/org/benf/cfr/reader/entities/ClassFile.java b/src/org/benf/cfr/reader/entities/ClassFile.java
+index fe1f178..dfc784a 100644
+--- a/src/org/benf/cfr/reader/entities/ClassFile.java
++++ b/src/org/benf/cfr/reader/entities/ClassFile.java
+@@ -13,6 +13,7 @@ import org.benf.cfr.reader.bytecode.analysis.types.ClassSignature;
+ import org.benf.cfr.reader.bytecode.analysis.types.FormalTypeParameter;
+ import org.benf.cfr.reader.bytecode.analysis.types.GenericTypeBinder;
+ import org.benf.cfr.reader.bytecode.analysis.types.InnerClassInfo;
++import org.benf.cfr.reader.bytecode.analysis.types.InnerClassInfoUtils;
+ import org.benf.cfr.reader.bytecode.analysis.types.JavaGenericRefTypeInstance;
+ import org.benf.cfr.reader.bytecode.analysis.types.JavaRefTypeInstance;
+ import org.benf.cfr.reader.bytecode.analysis.types.JavaTypeInstance;
+@@ -799,6 +800,29 @@ public class ClassFile implements Dumpable, TypeUsageCollectable {
+         return thisClass;
+     }
+ 
++    /**
++     * Is this (method scoped) class declared inside the code of the supplied method?
++     * Where we can't tell, we assume yes.
++     */
++    public boolean isEnclosedByMethod(Method method) {
++        AttributeEnclosingMethod encloser = attributes.getByName(AttributeEnclosingMethod.ATTRIBUTE_NAME);
++        if (encloser == null) return true;
++        int classIndex = encloser.getClassIndex();
++        if (classIndex == 0) return true;
++        JavaTypeInstance encloserType = constantPool.getClassEntry(classIndex).getTypeInstance();
++        if (!encloserType.getDeGenerifiedType().equals(method.getClassFile().getClassType().getDeGenerifiedType())) return false;
++        int methodIndex = encloser.getMethodIndex();
++        if (methodIndex == 0) {
++            // initialiser / field initialiser - lives in constructor or static init.
++            return method.isConstructor() || MiscConstants.STATIC_INIT_METHOD.equals(method.getName());
++        }
++        // Lambda bodies are synthetic methods, which are later folded into their enclosing method.
++        if (method.getName().startsWith("lambda$")) return true;
++        ConstantPoolEntryNameAndType nameAndType = constantPool.getNameAndTypeEntry(methodIndex);
++        return nameAndType.getName().getValue().equals(method.getName()) &&
++                nameAndType.getDescriptor().getValue().equals(method.getRawDescriptor());
++    }
++
+     private boolean isInferredAnonymousStatic(DCCommonState state, JavaTypeInstance thisType, JavaTypeInstance innerType) {
+         if (!innerType.getInnerClassHereInfo().isAnonymousClass()) return false;
+ 
+@@ -813,33 +837,34 @@ public class ClassFile implements Dumpable, TypeUsageCollectable {
+             return false;
+         }
+ 
+-        // if the containing class is a static class, so is this.
+-        if (containingClassFile.getAccessFlags().contains(AccessFlag.ACC_STATIC)) {
+-            return true;
+-        }
+-
+         AttributeEnclosingMethod encloser = attributes.getByName(AttributeEnclosingMethod.ATTRIBUTE_NAME);
+-        if (encloser == null) return false;
+-        int classIndex = encloser.getClassIndex();
+-        if (classIndex == 0) return false;
+-        ConstantPoolEntryClass encloserClass = constantPool.getClassEntry(classIndex);
+-        JavaTypeInstance encloserType = encloserClass.getTypeInstance();
+-        if (encloserType != containing) return false;
+-        int methodIndex = encloser.getMethodIndex();
+-        if (methodIndex == 0) return false;
+-        ConstantPoolEntryNameAndType nameAndType = constantPool.getNameAndTypeEntry(methodIndex);
+-        ConstantPoolEntryUTF8 descriptor = nameAndType.getDescriptor();
+-        String name = nameAndType.getName().getValue();
+-        VariableNamer fakeNamer = new VariableNamerDefault();
++        if (encloser != null) {
++            int classIndex = encloser.getClassIndex();
++            int methodIndex = encloser.getMethodIndex();
++            if (classIndex != 0 && methodIndex != 0) {
++                ConstantPoolEntryClass encloserClass = constantPool.getClassEntry(classIndex);
++                JavaTypeInstance encloserType = encloserClass.getTypeInstance();
++                if (encloserType == containing) {
++                    ConstantPoolEntryNameAndType nameAndType = constantPool.getNameAndTypeEntry(methodIndex);
++                    ConstantPoolEntryUTF8 descriptor = nameAndType.getDescriptor();
++                    String name = nameAndType.getName().getValue();
++                    VariableNamer fakeNamer = new VariableNamerDefault();
++
++                    MethodPrototype basePrototype = ConstantPoolUtils.parseJavaMethodPrototype(state, null, containing, name, /* interfaceMethod */ false, Method.MethodConstructor.NOT, descriptor, constantPool, false /* we can't tell */, false, fakeNamer, descriptor.getValue());
+ 
+-        MethodPrototype basePrototype = ConstantPoolUtils.parseJavaMethodPrototype(state,null, containing, name, /* interfaceMethod */ false, Method.MethodConstructor.NOT, descriptor, constantPool, false /* we can't tell */, false, fakeNamer, descriptor.getValue());
+-
+-        try {
+-            Method m = containingClassFile.getMethodByPrototype(basePrototype);
+-            if (m.getAccessFlags().contains(AccessFlagMethod.ACC_STATIC)) {
+-                return true;
++                    try {
++                        Method m = containingClassFile.getMethodByPrototype(basePrototype);
++                        // The enclosing method knows best - a class declared in an instance method has an outer instance.
++                        return m.getAccessFlags().contains(AccessFlagMethod.ACC_STATIC);
++                    } catch (NoSuchMethodException ignore) {
++                    }
++                }
+             }
+-        } catch (NoSuchMethodException ignore) {
++        }
++
++        // if the containing class is a static class, so is this.
++        if (containingClassFile.getAccessFlags().contains(AccessFlag.ACC_STATIC)) {
++            return true;
+         }
+         return false;
+     }
+diff --git a/src/org/benf/cfr/reader/entities/Method.java b/src/org/benf/cfr/reader/entities/Method.java
+index e87faed..09f12fc 100644
+--- a/src/org/benf/cfr/reader/entities/Method.java
++++ b/src/org/benf/cfr/reader/entities/Method.java
+@@ -257,6 +257,10 @@ public class Method implements KnowsRawSize, TypeUsageCollectable {
+         return methodPrototype.getName();
+     }
+ 
++    public String getRawDescriptor() {
++        return cp.getUTF8Entry(descriptorIndex).getValue();
++    }
++
+     /* This is a bit ugly - otherwise though we need to tie a variable namer to this earlier.
+      * We can't always use the signature... in an enum, for example, it lies!
+      *
+@@ -489,6 +493,12 @@ public class Method implements KnowsRawSize, TypeUsageCollectable {
+                 d.getTypeUsageInformation().getName(classFile.getClassType(), TypeContext.None) :
+                 methodPrototype.getFixedName();
+ 
++        if (isConstructor.isConstructor()) {
++            // The name of a constructor is never qualified.
++            int dotIdx = displayName.lastIndexOf('.');
++            if (dotIdx >= 0) displayName = displayName.substring(dotIdx + 1);
++        }
++
+         getMethodPrototype().dumpDeclarationSignature(d, displayName, isConstructor, annotationsHelper, annotationsInfo.getTypeAnnotations(usesAdmissibleType));
+         AttributeExceptions exceptionsAttribute = attributes.getByName(AttributeExceptions.ATTRIBUTE_NAME);
+         if (exceptionsAttribute != null) {
+diff --git a/src/org/benf/cfr/reader/entities/classfilehelpers/ClassFileDumperEnum.java b/src/org/benf/cfr/reader/entities/classfilehelpers/ClassFileDumperEnum.java
+index 51f6f9e..9fb0364 100644
+--- a/src/org/benf/cfr/reader/entities/classfilehelpers/ClassFileDumperEnum.java
++++ b/src/org/benf/cfr/reader/entities/classfilehelpers/ClassFileDumperEnum.java
+@@ -24,6 +24,10 @@ public class ClassFileDumperEnum extends AbstractClassFileDumper {
+             AccessFlag.ACC_PUBLIC, AccessFlag.ACC_PRIVATE, AccessFlag.ACC_PROTECTED, AccessFlag.ACC_STRICT, AccessFlag.ACC_STATIC
+     };
+ 
++    private static final AccessFlag[] dumpableAccessFlagsInlineEnum = new AccessFlag[]{
++            AccessFlag.ACC_PUBLIC, AccessFlag.ACC_PRIVATE, AccessFlag.ACC_PROTECTED, AccessFlag.ACC_STRICT
++    };
++
+     private final List<Pair<StaticVariable, AbstractConstructorInvokation>> entries;
+ 
+     public ClassFileDumperEnum(DCCommonState dcCommonState, List<Pair<StaticVariable, AbstractConstructorInvokation>> entries) {
+@@ -32,7 +36,7 @@ public class ClassFileDumperEnum extends AbstractClassFileDumper {
+     }
+ 
+     private static void dumpHeader(ClassFile c, InnerClassDumpType innerClassDumpType, Dumper d) {
+-        d.print(getAccessFlagsString(c.getAccessFlags(), dumpableAccessFlagsEnum));
++        d.print(getAccessFlagsString(c.getAccessFlags(), innerClassDumpType == InnerClassDumpType.INLINE_CLASS ? dumpableAccessFlagsInlineEnum : dumpableAccessFlagsEnum));
+ 
+         d.print("enum ").dump(c.getThisClassConstpoolEntry().getTypeInstance()).print(" ");
+ 
+diff --git a/src/org/benf/cfr/reader/entities/classfilehelpers/ClassFileDumperInterface.java b/src/org/benf/cfr/reader/entities/classfilehelpers/ClassFileDumperInterface.java
+index a4e99b3..b380ff2 100644
+--- a/src/org/benf/cfr/reader/entities/classfilehelpers/ClassFileDumperInterface.java
++++ b/src/org/benf/cfr/reader/entities/classfilehelpers/ClassFileDumperInterface.java
+@@ -19,13 +19,18 @@ public class ClassFileDumperInterface extends AbstractClassFileDumper {
+             AccessFlag.ACC_PUBLIC, AccessFlag.ACC_PRIVATE, AccessFlag.ACC_PROTECTED, AccessFlag.ACC_STRICT, AccessFlag.ACC_STATIC, AccessFlag.ACC_FINAL, AccessFlag.ACC_FAKE_SEALED, AccessFlag.ACC_FAKE_NON_SEALED
+     };
+ 
++    // Local interfaces are implicitly static, and may not say so.
++    private static final AccessFlag[] dumpableAccessFlagsInlineInterface = new AccessFlag[]{
++            AccessFlag.ACC_PUBLIC, AccessFlag.ACC_PRIVATE, AccessFlag.ACC_PROTECTED, AccessFlag.ACC_STRICT, AccessFlag.ACC_FINAL, AccessFlag.ACC_FAKE_SEALED, AccessFlag.ACC_FAKE_NON_SEALED
++    };
++
+     public ClassFileDumperInterface(DCCommonState dcCommonState) {
+         super(dcCommonState);
+     }
+ 
+     private void dumpHeader(ClassFile c, InnerClassDumpType innerClassDumpType, Dumper d) {
+ 
+-        d.print(getAccessFlagsString(c.getAccessFlags(), dumpableAccessFlagsInterface));
++        d.print(getAccessFlagsString(c.getAccessFlags(), innerClassDumpType == InnerClassDumpType.INLINE_CLASS ? dumpableAccessFlagsInlineInterface : dumpableAccessFlagsInterface));
+ 
+         d.print("interface ");
+         c.dumpClassIdentity(d);
+diff --git a/src/org/benf/cfr/reader/state/InnerClassTypeUsageInformation.java b/src/org/benf/cfr/reader/state/InnerClassTypeUsageInformation.java
+index 2214ff7..386807d 100644
+--- a/src/org/benf/cfr/reader/state/InnerClassTypeUsageInformation.java
++++ b/src/org/benf/cfr/reader/state/InnerClassTypeUsageInformation.java
+@@ -1,5 +1,6 @@
+ package org.benf.cfr.reader.state;
+ 
++import org.benf.cfr.reader.bytecode.analysis.types.InnerClassInfoUtils;
+ import org.benf.cfr.reader.bytecode.analysis.types.JavaRefTypeInstance;
+ import org.benf.cfr.reader.bytecode.analysis.types.JavaTypeInstance;
+ import org.benf.cfr.reader.entities.ClassFile;
+@@ -86,6 +87,13 @@ public class InnerClassTypeUsageInformation implements TypeUsageInformation {
+             return local;
+         }
+ 
++        // The declaration of a member of a local class is by its simple name.
++        if (type == analysisInnerClass && type instanceof JavaRefTypeInstance &&
++                !type.getInnerClassHereInfo().isMethodScopedClass() &&
++                InnerClassInfoUtils.isWithinMethodScopedClass(type)) {
++            return analysisInnerClass.getRawShortName(iid);
++        }
++
+         String res = delegate.getName(type, typeContext);
+         if (usedLocalTypeNames.contains(res)) {
+             return type.getRawName(iid);
+diff --git a/src/org/benf/cfr/reader/state/TypeUsageUtils.java b/src/org/benf/cfr/reader/state/TypeUsageUtils.java
+index 772e976..193d337 100644
+--- a/src/org/benf/cfr/reader/state/TypeUsageUtils.java
++++ b/src/org/benf/cfr/reader/state/TypeUsageUtils.java
+@@ -9,6 +9,15 @@ import org.benf.cfr.reader.util.output.IllegalIdentifierDump;
+ import java.util.LinkedList;
+ 
+ class TypeUsageUtils {
++    private static String stripLeadingDigits(String name) {
++        for (int idx = 0, len = name.length(); idx < len; ++idx) {
++            char c = name.charAt(idx);
++            if (c >= '0' && c <= '9') continue;
++            return name.substring(idx);
++        }
++        return name;
++    }
++
+     static String generateInnerClassShortName(final IllegalIdentifierDump iid, final JavaRefTypeInstance clazz, JavaRefTypeInstance analysisType, boolean prefixAnalysisType) {
+         LinkedList<JavaRefTypeInstance> classStack = ListFactory.newLinkedList();
+ 
+@@ -61,7 +70,15 @@ class TypeUsageUtils {
+ 
+             for (JavaRefTypeInstance stackClass : classStack) {
+                 first = StringUtils.dot(first, sb);
+-                sb.append(stackClass.getRawShortName(iid));
++                String shortName = stackClass.getRawShortName(iid);
++                if (stackClass != clazz) {
++                    InnerClassInfo stackInfo = stackClass.getInnerClassHereInfo();
++                    if (stackInfo.isMethodScopedClass() && !stackInfo.isAnonymousClass()) {
++                        // Local classes are numbered by the compiler, which isn't part of their name.
++                        shortName = stripLeadingDigits(shortName);
++                    }
++                }
++                sb.append(shortName);
+             }
+             return sb.toString();
+         } else {

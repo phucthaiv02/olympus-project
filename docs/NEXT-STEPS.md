@@ -1,4 +1,4 @@
-# Việc cần làm tiếp (cập nhật 2026-12-10)
+# Việc cần làm tiếp (cập nhật 2026-12-18)
 
 ## Trạng thái các task
 
@@ -34,6 +34,33 @@ Bài học đêm 2026-12-11 (chưa đưa vào skill task-generator, chờ ngư�
 - Dockerfile Python có extension build editable: site-packages phải ghi được cho user non-root (jpype).
 
 Wrapper rollout (lấy `CLAUDE_CODE_OAUTH_TOKEN` từ biến môi trường User của Windows): `ROLLOUT_MEMORY=6g bash misc/scripts/run-rollout.sh tasks/<trạng-thái>/<task> tasks/<trạng-thái>/<task>/<clone> --model "sonnet[1m]"`. Ý tưởng dự phòng và các repo đã loại nằm trong `docs/scout/*-ideas.md`.
+
+## Đợt pilot đêm 2026-12-18 (chỉ local, không push, không chạy gì trên platform)
+
+Agent tìm repo, kiểm slot, dựng task mới (Mode A, tới bước build image), rồi rollout thử với `sonnet[1m]`. Hai rollout chạy song song, mỗi cái `ROLLOUT_MEMORY=1800m ROLLOUT_CPUS=4`; task tạo xong thì xếp hàng. Mỗi task có `TASK.md`, `ISSUE.md`, `ideation-report.md`, `CHECK-LOG.md`, `Dockerfile`, `task.json`; chưa có test/solution. Run nào có kết luận thì có `rollouts/<run>/evaluation.md`.
+
+| Task | Repo (slot) | Rollout thử | Việc tiếp theo |
+|---|---|---|---|
+| [cfr-local-classes](../tasks/draft/cfr-local-classes/) | leibnitz27/cfr (5/50) | **440.558**, tự dừng, 51 phút, 1 compact, 66 lần build | đạt pilot; chạy lại 1 lần đo độ ổn định (lượt 05:38 rỗng vì hết quota, bỏ qua), nếu vẫn < 500K thì Mode B |
+| [llgo-c-bitfields](../tasks/draft/llgo-c-bitfields/) | xgo-dev/llgo (1/50) | v2: **413.436**, 100 phút, 12/27 lần test đỏ; v3: 403.830 **bị cắt** (hết quota 5 giờ) khi lần test cuối còn đỏ | rollout lại v3 (v3 = v2 + callback C→Go, `reflect.Value.Call`/`MakeFunc`; description 484 từ, ~17 mệnh đề, quá 15) |
+| [bytecoder-integer-semantics](../tasks/draft/bytecoder-integer-semantics/) | mirkosertic/Bytecoder (2/50) | 358.667 **bị cắt** ở phút 29 (hết quota), tăng nhanh nhất đêm | rollout lại |
+| [cforgo-long-double](../tasks/draft/cforgo-long-double/) | xlab/c-for-go (0/50) | chưa chạy (image đã build) | rollout |
+| [hpy-weakrefs](../tasks/rejected/hpy-weakrefs/) | hpyproject/hpy (0/50) | 217.991, 27 phút, 14/47 lần test đỏ; autogen phủ các ABI | dưới 250K → Mode A theo bảng; có thể thử Mode B |
+| [warp-kernel-closures](../tasks/rejected/warp-kernel-closures/) | NVIDIA/warp (1/50) | 185.338, 14 phút, sửa gọn trong `codegen.py`, 0 lần đỏ | Mode A |
+| [jpype-generic-conversions](../tasks/rejected/jpype-generic-conversions/) | jpype-project/jpype (0/50) | v1b: 169.430, 19 phút, 0 lần đỏ (run 01:59 bị cắt do Docker lỗi, PARTIAL) | Mode A |
+| [gopherjs-recover-semantics](../tasks/rejected/gopherjs-recover-semantics/) | gopherjs/gopherjs (4/50) | 168.524, 29 phút, một hook chung trong `goroutines.js` | Mode A |
+| [pyjnius-boxed-conversions](../tasks/rejected/pyjnius-boxed-conversions/) | kivy/pyjnius (0/50) | 102.334, 10 phút | Mode A |
+
+Slot kiểm 2026-12-18 (44 repo, đã lưu `REPO-SLOTS.csv`). Còn trống, chưa dùng: bytecodealliance/wasmtime-py 0, wjakob/nanobind 0, chipsalliance/riscv-dv 0, zhkl0228/unidbg 1, google/j2cl 0. Bị khoá ("reserved to prevent data contamination"): yaegi, numba, wazero. Agent llgo dừng, không tạo thêm task: mọi ý tưởng llgo còn lại đều derivative với int128/union/bitfields.
+
+Bài học đêm 2026-12-18:
+- Binding/FFI (jpype, pyjnius, warp, gopherjs) cho run ngắn (100–190K): sửa gọn ở một chỗ, test chạy nhanh, gần như không lần nào đỏ.
+- Compiler/decompiler có oracle round-trip và vòng build thật cho run dài: cfr 440K (66 lần build), llgo-bitfields 413K, bytecoder 359K sau 29 phút.
+- Chạy song song: `egress.log` của mỗi run lẫn request bị chặn của run khác (proxy dùng chung, log theo thời gian), nên số request bị chặn không tin được.
+- Nhiều agent build image cùng lúc làm Docker engine trả 500 và rớt `docker exec -i` (2 run đầu bị cắt ở phút 30). Đã sửa `local-rollout/scripts/rollout.sh`: agent chạy tách (`docker exec -d`), host poll 30 giây/lần, chịu được lỗi inspect; thêm `ROLLOUT_CPUS`. Agent build image nên dùng `-j 1` / Maven `-T 1`.
+- Quota tài khoản rollout (5 giờ) hết lúc 05:37 sau ~8 rollout song song: rollout cắt ngang trả `exit=1`, dòng cuối `stream.jsonl` là "You've hit your 5-hour limit"; phải kiểm dòng này trước khi đọc sequence length.
+- Endpoint gtx trả 429 kéo dài: description của pyjnius, gopherjs, warp, cforgo là bản agent tự dịch, cần dịch lại qua gtx trước khi push.
+- Hàng chờ rollout: `misc/scripts/queued-rollout.sh <task-dir> <clone>` (tối đa 2 song song, vé trong `misc/.rollout-queue/`, `QUEUE_KEY` để chen hàng). Brief chung cho agent tạo task và danh sách repo ứng viên: `docs/scout/*-2026-12-18.md`.
 
 ## Việc cần làm
 

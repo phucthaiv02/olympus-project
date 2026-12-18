@@ -1,0 +1,7 @@
+Hãy sửa GopherJS để `panic` và `recover` cho cùng kết quả như khi chương trình được build bằng gc. Chương trình của tôi dùng `defer` và `recover()` để chặn panic rồi chạy tiếp, nhưng với GopherJS có chỗ `recover()` trả về nil trong khi gc lấy lại được panic, và có chỗ ngược lại. Ví dụ, `T` có method `Rec` với receiver giá trị, trong đó gọi `recover()`. Với `var i I = T{}`, câu `defer i.Rec()` đặt trước một `panic` thì chặn được panic khi chạy bằng gc, nhưng không chặn được khi chạy bằng GopherJS.
+
+Quy tắc của Go phải đúng ở mọi nơi. Trong lúc đang panic, `recover()` trả về giá trị panic khi nó được gọi trực tiếp trong hàm mà lời gọi deferred chạy. Điều này không phụ thuộc vào cách viết lời gọi deferred đó. Nó có thể là hàm thường, closure, biến kiểu hàm, method gọi qua giá trị, con trỏ hay interface, method được promote từ field nhúng, method value, method expression, method của kiểu generic, hoặc hàm tạo bằng `reflect.MakeFunc`. Nếu `recover()` được gọi từ một hàm sâu hơn, hoặc chính `recover` được defer, thì panic không bị chặn, giống như gc.
+
+Khi một hàm deferred panic trong lúc một panic khác đang chạy, panic mới thay thế panic cũ. Nếu `recover()` lấy được panic mới nhất thì chương trình chạy tiếp bình thường, giống như gc. Điều này cũng phải đúng khi có nhiều panic nối tiếp nhau, khi hàm deferred bị block (ví dụ chờ channel hay in ra màn hình), khi dùng `runtime.Goexit`, và trong goroutine.
+
+Chương trình phải in ra đúng những gì nó in khi chạy bằng `go run`, kể cả sau khi panic đã được chặn ở một hàm gọi phía trên.

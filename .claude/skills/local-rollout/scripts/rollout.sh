@@ -98,6 +98,8 @@ fi
 # Docker Desktop VM here has ~4GB: an uncapped build/test inside the container can kill the whole engine.
 # Override with ROLLOUT_MEMORY=0 to disable the cap.
 MEMARGS=(); [ "${ROLLOUT_MEMORY:-3g}" != 0 ] && MEMARGS=(--memory "${ROLLOUT_MEMORY:-3g}" --memory-swap "${ROLLOUT_MEMORY:-3g}")
+# ROLLOUT_CPUS=4: giới hạn CPU, để chạy 2 rollout song song (mỗi cái một nửa máy)
+[ -n "${ROLLOUT_CPUS:-}" ] && MEMARGS+=(--cpus "$ROLLOUT_CPUS")
 docker run -d --name "$C" "${NETARGS[@]}" "${MEMARGS[@]}" -v "$HVOL:/opt/harness:ro" --user root "$IMG" sleep infinity >/dev/null || { log "không chạy được container"; exit 1; }
 docker exec -u root "$C" sh -c 'id model >/dev/null 2>&1 || useradd -m -u 1000 model 2>/dev/null || useradd -m model; chown -R model /app' \
   || { log "không tạo được user model"; exit 1; }
@@ -111,10 +113,31 @@ AENV=(-u model -w /app -e HOME=/home/model -e "PATH=/opt/harness/bin:${IPATH:-/u
       -e ANTHROPIC_API_KEY -e CLAUDE_CODE_OAUTH_TOKEN "${PROXYENV[@]}")
 log "agent: claude -p --model $MODEL, user model, tối đa $TIMEOUT_MIN phút, $MAX_TURNS turn"
 start=$(date +%s); since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-timeout "${TIMEOUT_MIN}m" docker exec -i "${AENV[@]}" "$C" claude -p --model "$MODEL" --output-format stream-json --verbose \
-  --dangerously-skip-permissions --disallowedTools WebFetch WebSearch --max-turns "$MAX_TURNS" \
-  < "$OUT/prompt.md" > "$OUT/stream.jsonl" 2> "$OUT/agent.stderr"
-rc=$?; log "agent kết thúc, exit=$rc, $(( ($(date +%s) - start) / 60 )) phút"
+# Agent chạy tách hẳn trong container (exec -d), output ghi vào /tmp trong container. Host chỉ theo dõi:
+# nếu kết nối docker CLI ↔ engine bị ngắt (2026-12-18: hai rollout bị cắt cùng lúc ở phút 30 vì client
+# `docker exec -i` rớt trong khi agent vẫn chạy), run vẫn tiếp tục và host đọc lại ở vòng sau.
+docker cp "$OUT/prompt.md" "$C:/tmp/agent-prompt.md" && docker exec -u root "$C" chmod 644 /tmp/agent-prompt.md \
+  || { log "không chép được prompt vào container"; exit 1; }
+docker exec -d "${AENV[@]}" "$C" sh -c 'claude -p --model "$1" --output-format stream-json --verbose \
+  --dangerously-skip-permissions --disallowedTools WebFetch WebSearch --max-turns "$2" \
+  < /tmp/agent-prompt.md > /tmp/agent-stream.jsonl 2> /tmp/agent.stderr; echo $? > /tmp/agent.rc' sh "$MODEL" "$MAX_TURNS" \
+  || { log "không chạy được agent"; exit 1; }
+deadline=$(( start + TIMEOUT_MIN * 60 )); fails=0; rc=""
+while :; do
+  sleep 30
+  if [ "$(docker inspect -f '{{.State.Running}}' "$C" 2>/dev/null)" != true ]; then
+    fails=$((fails + 1)); [ $fails -ge 20 ] && { log "container không còn chạy"; rc=125; break; }; continue
+  fi
+  fails=0
+  docker cp "$C:/tmp/agent-stream.jsonl" "$OUT/stream.jsonl" 2>/dev/null
+  if docker exec "$C" test -f /tmp/agent.rc 2>/dev/null; then rc=$(docker exec "$C" cat /tmp/agent.rc 2>/dev/null | tr -d '\r\n'); break; fi
+  if [ "$(date +%s)" -ge "$deadline" ]; then
+    log "hết $TIMEOUT_MIN phút: dừng agent"; docker exec -u root "$C" pkill -f "claude -p" 2>/dev/null; sleep 10; rc=124; break
+  fi
+done
+docker cp "$C:/tmp/agent-stream.jsonl" "$OUT/stream.jsonl" 2>/dev/null
+docker exec "$C" cat /tmp/agent.stderr >> "$OUT/agent.stderr" 2>/dev/null
+log "agent kết thúc, exit=${rc:-?}, $(( ($(date +%s) - start) / 60 )) phút"
 if [ "$OPEN_NET" != 1 ]; then
   docker logs --since "$since" "$PROXY" > "$OUT/egress.log" 2>&1
   log "proxy: $(grep -ciE 'denied|filtered|forbidden' "$OUT/egress.log" || true) request ra ngoài bị chặn (xem egress.log)"

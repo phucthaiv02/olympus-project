@@ -1,0 +1,680 @@
+ compiler/expressions.go                 |  13 +-
+ compiler/functions.go                   |  16 ++-
+ compiler/natives/src/reflect/reflect.go |  11 ++
+ compiler/natives/src/runtime/runtime.go |   2 +-
+ compiler/package.go                     |   4 +
+ compiler/prelude/goroutines.js          | 123 ++++++++++++-----
+ compiler/prelude/prelude.js             |  47 ++++---
+ compiler/prelude/types.js               |   3 +-
+ tests/recover_test.go                   | 233 ++++++++++++++++++++++++++++++++
+ 9 files changed, 400 insertions(+), 52 deletions(-)
+diff --git a/compiler/expressions.go b/compiler/expressions.go
+index 4b3aaf6..c3eebe0 100644
+--- a/compiler/expressions.go
++++ b/compiler/expressions.go
+@@ -914,6 +914,16 @@ func (fc *funcContext) delegatedCall(expr *ast.CallExpr) (callable *expression,
+ 	sig := typesutil.Signature{Sig: fc.typeOf(expr.Fun).Underlying().(*types.Signature)}
+ 	args := fc.translateArgs(sig.Sig, expr.Args, expr.Ellipsis.IsValid())
+ 
++	if id, ok := expr.Fun.(*ast.Ident); ok && isBuiltin && id.Name == "recover" {
++		// A deferred recover() behaves as if it was called by the function that
++		// defers it, so it stops a panic only if that function was called
++		// directly by a deferred call. If it is executed because of a panic
++		// instead of a normal return of the function (i.e. $deferTarget is set),
++		// it is called by the panic and is a no-op.
++		fc.usesRecover = true
++		return fc.formatExpr("function $deferredRecover() { if ($deferTarget === $deferredRecover) { $deferTarget = null; return; } $recover($rf); }"), fc.formatExpr("[]")
++	}
++
+ 	if !isBuiltin && !isJs {
+ 		// Normal function calls don't require wrappers.
+ 		callable = fc.translateExpr(expr.Fun)
+@@ -1090,7 +1100,8 @@ func (fc *funcContext) translateBuiltin(name string, sig *types.Signature, args
+ 	case "imag":
+ 		return fc.formatExpr("%e.$imag", args[0])
+ 	case "recover":
+-		return fc.formatExpr("$recover()")
++		fc.usesRecover = true
++		return fc.formatExpr("$recover($rf)")
+ 	case "close":
+ 		return fc.formatExpr(`$close(%e)`, args[0])
+ 	case "min", "max":
+diff --git a/compiler/functions.go b/compiler/functions.go
+index fc631e1..286d3c9 100644
+--- a/compiler/functions.go
++++ b/compiler/functions.go
+@@ -175,7 +175,9 @@ func (fc *funcContext) translateMethod(fun *ast.FuncDecl) []byte {
+ 	// and define a proxy function on the other, which converts the receiver type
+ 	// and forwards the call to the primary implementation.
+ 	proxyFunction := func(lvalue, receiver string) []byte {
+-		fun := fmt.Sprintf("function(...$args) { return %s.%s(...$args); }", receiver, funName)
++		// The proxy is transparent for recover(): a deferred call to it hands the
++		// right to recover over to the function it forwards to.
++		fun := fmt.Sprintf("function $proxy(...$args) { var $recv = %s; if ($deferTarget === $proxy) { $deferTarget = $recv.%s; } return $recv.%s(...$args); }", receiver, funName, funName)
+ 		return []byte(fmt.Sprintf("\t\t%s = %s;\n", lvalue, fun))
+ 	}
+ 
+@@ -280,6 +282,18 @@ func (fc *funcContext) translateFunctionBody(typ *ast.FuncType, recv *ast.Ident,
+ 		prefix = prefix + " $s = $s || 0;"
+ 	}
+ 
++	if fc.usesRecover {
++		// $rf records whether this function was called directly by a deferred
++		// call, which is a precondition for recover() to stop a panic. It is
++		// computed once at function entry, and preserved across blocking calls.
++		fc.localVars = append(fc.localVars, "$rf")
++		if fc.IsBlocking() {
++			prefix = prefix + fmt.Sprintf(" if (!$c) { $rf = $deferTarget === %[1]s; } if ($deferTarget === %[1]s) { $deferTarget = null; }", fc.funcRef)
++		} else {
++			prefix = prefix + fmt.Sprintf(" if ($deferTarget === %[1]s) { $rf = true; $deferTarget = null; }", fc.funcRef)
++		}
++	}
++
+ 	if fc.HasDefer {
+ 		fc.localVars = append(fc.localVars, "$deferred")
+ 		suffix = " }" + suffix
+diff --git a/compiler/natives/src/reflect/reflect.go b/compiler/natives/src/reflect/reflect.go
+index fe9bbc0..634ad14 100644
+--- a/compiler/natives/src/reflect/reflect.go
++++ b/compiler/natives/src/reflect/reflect.go
+@@ -396,6 +396,8 @@ func MakeFunc(typ Type, fn func(args []Value) (results []Value)) Value {
+ 		}
+ 	})
+ 
++	// Allow recover() to work in fn when the returned function is deferred.
++	fv.Set("$deferNext", js.InternalObject(fn))
+ 	return Value{t, unsafe.Pointer(fv.Unsafe()), flag(Func)}
+ }
+ 
+@@ -777,6 +779,7 @@ func makeMethodValue(op string, v Value) Value {
+ 	fv := js.MakeFunc(func(this *js.Object, arguments []*js.Object) any {
+ 		return js.InternalObject(fn).Call("apply", rcvr, arguments)
+ 	})
++	fv.Set("$deferNext", js.InternalObject(fn))
+ 	return Value{v.Type().common(), unsafe.Pointer(fv.Unsafe()), v.flag.ro() | flag(Func)}
+ }
+ 
+@@ -823,10 +826,18 @@ func (t *rtype) Method(i int) (m Method) {
+ 	mt := FuncOf(in, out, ft.IsVariadic())
+ 	m.Type = mt
+ 	prop := js.Global.Call("$methodSet", jsType(t)).Index(i).Get("prop").String()
++	recvJsType := js.Undefined
++	if toAbiType(t).IsWrapped() {
++		recvJsType = jsType(t)
++	}
+ 	fn := js.MakeFunc(func(this *js.Object, arguments []*js.Object) any {
+ 		rcvr := arguments[0]
++		if recvJsType != js.Undefined {
++			rcvr = recvJsType.New(rcvr)
++		}
+ 		return rcvr.Get(prop).Call("apply", rcvr, arguments[1:])
+ 	})
++	js.Global.Call("$deferResolveMethod", fn, prop, recvJsType)
+ 	m.Func = Value{toAbiType(mt), unsafe.Pointer(fn.Unsafe()), fl}
+ 
+ 	m.Index = i
+diff --git a/compiler/natives/src/runtime/runtime.go b/compiler/natives/src/runtime/runtime.go
+index be59ab7..3082dec 100644
+--- a/compiler/natives/src/runtime/runtime.go
++++ b/compiler/natives/src/runtime/runtime.go
+@@ -307,7 +307,7 @@ func GC() {}
+ 
+ func Goexit() {
+ 	js.Global.Get("$curGoroutine").Set("exit", true)
+-	js.Global.Call("$throw", nil)
++	js.Global.Call("$throw", js.Global.Get("$goexitSignal"))
+ }
+ 
+ func GOMAXPROCS(int) int { return 1 }
+diff --git a/compiler/package.go b/compiler/package.go
+index 0ba88bb..622e87e 100644
+--- a/compiler/package.go
++++ b/compiler/package.go
+@@ -87,6 +87,10 @@ type funcContext struct {
+ 	// auxiliary variables the compiler needs. It is used to generate `var`
+ 	// declaration at the top of the function, as well as context save/restore.
+ 	localVars []string
++	// usesRecover is set when the function body directly calls the recover()
++	// builtin. Such functions need to know whether they were invoked directly
++	// by the deferral mechanism (see $deferTarget in the prelude).
++	usesRecover bool
+ 	// varPtrNames are very similar to the package level pkgContext.varPtrNames
+ 	// except contains pointer var names that are local to within this function context.
+ 	varPtrNames map[*types.Var]string
+diff --git a/compiler/prelude/goroutines.js b/compiler/prelude/goroutines.js
+index ecd2973..d6d45e4 100644
+--- a/compiler/prelude/goroutines.js
++++ b/compiler/prelude/goroutines.js
+@@ -1,17 +1,38 @@
+-var $stackDepthOffset = 0;
+-var $getStackDepth = () => {
+-    var err = new Error();
+-    if (err.stack === undefined) {
+-        return undefined;
+-    }
+-    return $stackDepthOffset + err.stack.split("\n").length;
+-};
++// $deferTarget identifies the function that is about to be called by the
++// deferral mechanism ($callDeferred). Go only lets recover() stop a panic when
++// it is called directly by the deferred function, so a function that calls
++// recover() compares $deferTarget against itself at the entry (see $rf in the
++// compiler) and then clears it. Functions that merely forward a call to
++// another function (method value or expression wrappers, promoted methods,
++// reflect.MakeFunc, ...) are transparent: when they are the target they pass it
++// on to the function they forward to.
++var $deferTarget = null;
++
++// State of the panic whose deferred calls are currently being executed:
++// $panicValue is the panic value, and $panicRecoverable tells whether recover()
++// is still allowed to return it (i.e. it was not recovered yet).
++var $panicRecoverable = false, $panicValue;
++
++// $goexitSignal is thrown to unwind the stack of a goroutine that called
++// runtime.Goexit(). Unlike the null exception that unwinds the stack up to the
++// function that recovered a panic, the unwinding doesn't stop at that function.
++var $goexitSignal = { $goexit: true };
++
++// Returns the exception used to unwind the stack to the function that recovered
++// a panic.
++var $recoveryUnwind = () => $curGoroutine.exit ? $goexitSignal : null;
+ 
+-var $panicStackDepth = null, $panicValue;
+ var $callDeferred = (deferred, jsErr, fromPanic) => {
+     if (!fromPanic && deferred !== null && $curGoroutine.deferStack.indexOf(deferred) == -1) {
+         throw jsErr;
+     }
++    var goexiting = jsErr === $goexitSignal;
++    if (goexiting) {
++        jsErr = null;
++        if (deferred !== null) {
++            deferred.$goexit = true;
++        }
++    }
+     if (jsErr !== null) {
+         var newErr = null;
+         try {
+@@ -26,23 +47,29 @@ var $callDeferred = (deferred, jsErr, fromPanic) => {
+         return;
+     }
+ 
+-    $stackDepthOffset--;
+-    var outerPanicStackDepth = $panicStackDepth;
++    var ownFrame = deferred;
++    var outerPanicRecoverable = $panicRecoverable;
+     var outerPanicValue = $panicValue;
+ 
++    // A panic is only left on the stack of the goroutine if its deferred calls
++    // were interrupted because one of them got blocked.
+     var localPanicValue = $curGoroutine.panicStack.pop();
+-    if (localPanicValue !== undefined) {
+-        $panicStackDepth = $getStackDepth();
++    var panicking = localPanicValue !== undefined;
++    if (panicking) {
+         $panicValue = localPanicValue;
++        $panicRecoverable = true;
+     }
+ 
++    // Set when the stack is unwound on purpose, so that the exception is not
++    // treated as a failure of a deferred call.
++    var unwinding = false;
++    var blocked = false;
+     try {
+         while (true) {
+             if (deferred === null) {
+                 deferred = $curGoroutine.deferStack[$curGoroutine.deferStack.length - 1];
+                 if (deferred === undefined) {
+-                    /* The panic reached the top of the stack. Clear it and throw it as a JavaScript error. */
+-                    $panicStackDepth = null;
++                    /* The panic reached the top of the stack. Throw it as a JavaScript error. */
+                     if (localPanicValue.Object instanceof Error) {
+                         throw localPanicValue.Object;
+                     }
+@@ -66,29 +93,56 @@ var $callDeferred = (deferred, jsErr, fromPanic) => {
+                     deferred = null;
+                     continue;
+                 }
++                if (deferred.$goexit) {
++                    /* runtime.Goexit() is in progress, keep unwinding the stack. */
++                    unwinding = true;
++                    throw $goexitSignal;
++                }
+                 return;
+             }
++            if (localPanicValue !== undefined) {
++                // Only functions called by the deferral of a panic are allowed to
++                // recover it. Deferred calls executed because a function returns
++                // normally can't, even while a panic is in progress further up
++                // the stack.
++                $deferTarget = call[0];
++                while ($deferTarget.$deferNext !== undefined) {
++                    $deferTarget = $deferTarget.$deferNext;
++                }
++            }
+             var r = call[0].apply(call[2], call[1]);
++            $deferTarget = null;
++
++            var recovered = localPanicValue !== undefined && !$panicRecoverable;
+             if (r && r.$blk !== undefined) {
+                 deferred.push([r.$blk, [], r]);
+-                if (fromPanic) {
+-                    throw null;
++                blocked = true;
++                if (recovered) {
++                    localPanicValue = undefined;
++                }
++                if (fromPanic || deferred !== ownFrame) {
++                    unwinding = true;
++                    throw $recoveryUnwind();
+                 }
+                 return;
+             }
+ 
+-            if (localPanicValue !== undefined && $panicStackDepth === null) {
++            if (recovered) {
+                 /* error was recovered */
+-                if (fromPanic) {
+-                    throw null;
++                if (fromPanic || deferred !== ownFrame) {
++                    // Unwind the stack to the function that recovered the panic.
++                    unwinding = true;
++                    throw $recoveryUnwind();
+                 }
+-                return;
++                // Continue with the remaining deferred calls of this function.
++                localPanicValue = undefined;
+             }
+         }
+     } catch (e) {
++        $deferTarget = null;
+         // Deferred function threw a JavaScript exception or tries to unwind stack
+         // to the point where a panic was handled.
+-        if (fromPanic) {
++        if (fromPanic || unwinding) {
+             // Re-throw the exception to reach deferral execution call at the end
+             // of the function.
+             throw e;
+@@ -96,16 +150,19 @@ var $callDeferred = (deferred, jsErr, fromPanic) => {
+         // We are at the end of the function, handle the error or re-throw to
+         // continue unwinding if necessary, or simply stop unwinding if we got far
+         // enough.
+-        $callDeferred(deferred, e, fromPanic);
++        $callDeferred(ownFrame, e, fromPanic);
+     } finally {
+-        if (localPanicValue !== undefined) {
+-            if ($panicStackDepth !== null) {
+-                $curGoroutine.panicStack.push(localPanicValue);
+-            }
+-            $panicStackDepth = outerPanicStackDepth;
++        if (blocked && localPanicValue !== undefined) {
++            // The panic continues once the blocked deferred call completes.
++            $curGoroutine.panicStack.push(localPanicValue);
++        }
++        if (panicking) {
++            // Other deferred calls are not in charge of this panic, so they leave the
++            // state alone (e.g. a deferred recover() in a deferred function stops the
++            // panic being handled by the caller).
++            $panicRecoverable = outerPanicRecoverable;
+             $panicValue = outerPanicValue;
+         }
+-        $stackDepthOffset++;
+     }
+ };
+ 
+@@ -117,11 +174,13 @@ var $panic = value => {
+     $curGoroutine.panicStack.push(value);
+     $callDeferred(null, null, true);
+ };
+-var $recover = () => {
+-    if ($panicStackDepth === null || ($panicStackDepth !== undefined && $panicStackDepth !== $getStackDepth() - 2)) {
++// $recover implements the recover() builtin. The argument tells whether the
++// calling function was called directly by a deferred call (see $deferTarget).
++var $recover = calledByDefer => {
++    if (!calledByDefer || !$panicRecoverable) {
+         return $ifaceNil;
+     }
+-    $panicStackDepth = null;
++    $panicRecoverable = false;
+     return $panicValue;
+ };
+ var $throw = err => { throw err; };
+diff --git a/compiler/prelude/prelude.js b/compiler/prelude/prelude.js
+index 9e158d2..383d076 100644
+--- a/compiler/prelude/prelude.js
++++ b/compiler/prelude/prelude.js
+@@ -75,7 +75,27 @@ var $throwRuntimeError; /* set by package "runtime" */
+ var $newPanicNilError; /* set by package "runtime" — returns a new *PanicNilError */
+ var $throwNilPointerError = () => { $throwRuntimeError("invalid memory address or nil pointer dereference"); };
+ var $call = (fn, rcvr, args) => { return fn.apply(rcvr, args); };
+-var $makeFunc = fn => { return function(...args) { return $externalize(fn(this, new ($sliceType($jsObjectPtr))($global.Array.prototype.slice.call(args, []))), $emptyInterface); }; };
++var $deferResolveMethod = (f, prop, wrapper) => {
++    f.$deferResolve = (_, args) => (wrapper !== undefined ? new wrapper(args[0]) : args[0])[prop];
++};
++var $makeFunc = fn => {
++    // The function may declare (via $deferNext or $deferResolve) another function
++    // that it forwards to, so recover() works in it when it is deferred.
++    var f = function(...args) {
++        if ($deferTarget === f && f.$deferResolve !== undefined) {
++            $deferTarget = f.$deferResolve(this, args);
++        }
++        var finish = r => {
++            if (r && r.$blk !== undefined) {
++                // The function got blocked, let the caller know that it has to resume it later.
++                return { $blk() { return finish(r.$blk()); } };
++            }
++            return $externalize(r, $emptyInterface);
++        };
++        return finish(fn(this, new ($sliceType($jsObjectPtr))($global.Array.prototype.slice.call(args, []))));
++    };
++    return f;
++};
+ var $unused = v => { };
+ var $print = console.log;
+ // Under Node we can emulate print() more closely by avoiding a newline.
+@@ -226,6 +246,8 @@ var $methodVal = (recv, name) => {
+     }
+     var method = recv[name];
+     f = method.bind(recv);
++    // Lets recover() work in the method when the bound function is deferred.
++    f.$deferNext = method;
+     vals[name] = f;
+     return f;
+ };
+@@ -233,17 +255,14 @@ var $methodVal = (recv, name) => {
+ var $methodExpr = (typ, name) => {
+     var method = typ.prototype[name];
+     if (method.$expr === undefined) {
+-        method.$expr = (...args) => {
+-            $stackDepthOffset--;
+-            try {
+-                if (typ.wrapped) {
+-                    args[0] = new typ(args[0]);
+-                }
+-                return Function.call.apply(method, args);
+-            } finally {
+-                $stackDepthOffset++;
++        var expr = (...args) => {
++            if ($deferTarget === expr) { $deferTarget = method; }
++            if (typ.wrapped) {
++                args[0] = new typ(args[0]);
+             }
++            return Function.call.apply(method, args);
+         };
++        method.$expr = expr;
+     }
+     return method.$expr;
+ };
+@@ -253,12 +272,8 @@ var $ifaceMethodExpr = name => {
+     var expr = $ifaceMethodExprs["$" + name];
+     if (expr === undefined) {
+         expr = $ifaceMethodExprs["$" + name] = (...args) => {
+-            $stackDepthOffset--;
+-            try {
+-                return Function.call.apply(args[0][name], args);
+-            } finally {
+-                $stackDepthOffset++;
+-            }
++            if ($deferTarget === expr) { $deferTarget = args[0][name]; }
++            return Function.call.apply(args[0][name], args);
+         };
+     }
+     return expr;
+diff --git a/compiler/prelude/types.js b/compiler/prelude/types.js
+index c0331bf..ad0a7b2 100644
+--- a/compiler/prelude/types.js
++++ b/compiler/prelude/types.js
+@@ -291,7 +291,7 @@ var $newType = (size, kind, string, named, pkg, exported, constructor) => {
+                 $addMethodSynthesizer(() => {
+                     var synthesizeMethod = (target, m, f) => {
+                         if (target.prototype[m.prop] !== undefined) { return; }
+-                        target.prototype[m.prop] = function(...args) {
++                        target.prototype[m.prop] = function $promoted(...args) {
+                             var v = this.$val[f.prop];
+                             if (f.typ === $jsObjectPtr) {
+                                 v = new $jsObjectPtr(v);
+@@ -299,6 +299,7 @@ var $newType = (size, kind, string, named, pkg, exported, constructor) => {
+                             if (v.$val === undefined) {
+                                 v = new f.typ(v);
+                             }
++                            if ($deferTarget === $promoted) { $deferTarget = v[m.prop]; }
+                             return v[m.prop](...args);
+                         };
+                     };
+diff --git a/tests/recover_test.go b/tests/recover_test.go
+new file mode 100644
+index 0000000..e482fd9
+--- /dev/null
++++ b/tests/recover_test.go
+@@ -0,0 +1,233 @@
++package tests
++
++import (
++	"reflect"
++	"runtime"
++	"sync"
++	"testing"
++)
++
++type recI interface{ Rec() }
++
++// recorder stores the result of recover() calls made by the methods below.
++type recorder struct{ got any }
++
++type recT struct{ r *recorder }
++
++func (t recT) Rec() { t.r.got = recover() }
++
++type recP struct{ r *recorder }
++
++func (p *recP) Rec() { p.r.got = recover() }
++
++type recInt int
++
++var recIntRecorder *recorder
++
++func (recInt) Rec() { recIntRecorder.got = recover() }
++
++type recEmbedded struct{ recT }
++type recEmbeddedPtr struct{ *recP }
++type recEmbeddedIface struct{ recI }
++
++type recGeneric[X any] struct{ r *recorder }
++
++func (g recGeneric[X]) Rec() { g.r.got = recover() }
++
++func recGenericFunc[X any](r *recorder) { r.got = recover() }
++
++func recPlain(r *recorder) { r.got = recover() }
++
++func recIndirect(r *recorder) { recPlain(r) }
++
++// stopsPanic runs f, which is expected to panic with "p" after deferring the
++// call being tested, and reports whether the panic was stopped by recover().
++func stopsPanic(t *testing.T, r *recorder, f func()) bool {
++	t.Helper()
++	r.got = nil
++	stopped := true
++	func() {
++		defer func() {
++			if v := recover(); v != nil {
++				stopped = false
++			}
++		}()
++		f()
++	}()
++	if stopped && r.got != "p" {
++		t.Errorf("panic was stopped, but recover() returned %v", r.got)
++	}
++	if !stopped && r.got != nil {
++		t.Errorf("panic was not stopped, but recover() returned %v", r.got)
++	}
++	return stopped
++}
++
++func TestRecoverDeferredCallForms(t *testing.T) {
++	r := &recorder{}
++	recIntRecorder = r
++
++	tests := []struct {
++		name string
++		want bool // Whether the panic is expected to be stopped.
++		f    func()
++	}{
++		{"function", true, func() { defer recPlain(r); panic("p") }},
++		{"closure", true, func() { defer func() { r.got = recover() }(); panic("p") }},
++		{"func variable", true, func() { f := recPlain; defer f(r); panic("p") }},
++		{"nested call", false, func() { defer recIndirect(r); panic("p") }},
++		{"deferred recover", false, func() { defer recover(); panic("p") }},
++		{"value method", true, func() { defer recT{r}.Rec(); panic("p") }},
++		{"pointer method", true, func() { defer (&recP{r}).Rec(); panic("p") }},
++		{"value method via pointer", true, func() { defer (&recT{r}).Rec(); panic("p") }},
++		{"value method via interface", true, func() { var i recI = recT{r}; defer i.Rec(); panic("p") }},
++		{"pointer method via interface", true, func() { var i recI = &recP{r}; defer i.Rec(); panic("p") }},
++		{"non-struct method via interface", true, func() { var i recI = recInt(1); defer i.Rec(); panic("p") }},
++		{"promoted method", true, func() { defer recEmbedded{recT{r}}.Rec(); panic("p") }},
++		{"promoted pointer method", true, func() { defer recEmbeddedPtr{&recP{r}}.Rec(); panic("p") }},
++		{"promoted interface method", true, func() { defer recEmbeddedIface{recT{r}}.Rec(); panic("p") }},
++		{"promoted method via interface", true, func() { var i recI = recEmbedded{recT{r}}; defer i.Rec(); panic("p") }},
++		{"promoted ptr method via interface", true, func() { var i recI = &recEmbeddedPtr{&recP{r}}; defer i.Rec(); panic("p") }},
++		{"method value", true, func() { f := recT{r}.Rec; defer f(); panic("p") }},
++		{"interface method value", true, func() { var i recI = recT{r}; f := i.Rec; defer f(); panic("p") }},
++		{"method expression", true, func() { f := recT.Rec; defer f(recT{r}); panic("p") }},
++		{"pointer method expression", true, func() { f := (*recP).Rec; defer f(&recP{r}); panic("p") }},
++		{"interface method expression", true, func() { f := recI.Rec; defer f(recT{r}); panic("p") }},
++		{"non-struct method expression", true, func() { f := recInt.Rec; defer f(1); panic("p") }},
++		{"generic function", true, func() { defer recGenericFunc[int](r); panic("p") }},
++		{"generic method", true, func() { defer recGeneric[string]{r}.Rec(); panic("p") }},
++		{"generic method via interface", true, func() { var i recI = recGeneric[int]{r}; defer i.Rec(); panic("p") }},
++		{"generic method expression", true, func() { f := recGeneric[int].Rec; defer f(recGeneric[int]{r}); panic("p") }},
++		{"reflect.MakeFunc", true, func() {
++			var f func()
++			fn := reflect.MakeFunc(reflect.TypeOf(f), func([]reflect.Value) []reflect.Value {
++				r.got = recover()
++				return nil
++			})
++			reflect.ValueOf(&f).Elem().Set(fn)
++			defer f()
++			panic("p")
++		}},
++		{"reflect method value", true, func() {
++			f := reflect.ValueOf(recT{r}).Method(0).Interface().(func())
++			defer f()
++			panic("p")
++		}},
++		{"reflect.Value.Call", false, func() {
++			defer reflect.ValueOf(recPlain).Call([]reflect.Value{reflect.ValueOf(r)})
++			panic("p")
++		}},
++	}
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			if got := stopsPanic(t, r, test.f); got != test.want {
++				t.Errorf("Panic stopped: %t, want %t", got, test.want)
++			}
++		})
++	}
++}
++
++func TestRecoverDeferredRecover(t *testing.T) {
++	// A deferred recover() works as if it was called by the function that defers
++	// it, so it stops a panic only if that function was deferred by the panic.
++	func() {
++		defer func() {
++			if r := recover(); r != nil {
++				t.Errorf("Panic %v was not stopped by deferred recover() in a deferred function", r)
++			}
++		}()
++		defer func() { defer recover() }()
++		panic("p")
++	}()
++}
++
++func TestRecoverNormalReturnDoesNotRecover(t *testing.T) {
++	var inner any
++	func() {
++		defer func() {
++			func() {
++				defer func() { inner = recover() }()
++			}()
++			if r := recover(); r != "p" {
++				t.Errorf("recover() = %v, want p", r)
++			}
++		}()
++		panic("p")
++	}()
++	if inner != nil {
++		t.Errorf("recover() in function deferred by a normal return = %v, want nil", inner)
++	}
++}
++
++func TestRecoverReplacedPanic(t *testing.T) {
++	var got []any
++	func() {
++		defer func() { got = append(got, recover()) }()
++		defer func() { panic("p3") }()
++		defer func() { panic("p2") }()
++		panic("p1")
++	}()
++	if len(got) != 1 || got[0] != "p3" {
++		t.Errorf("recover() = %v, want [p3]", got)
++	}
++
++	// The panic replaced by a recovered one doesn't come back.
++	got = nil
++	func() {
++		defer func() { got = append(got, recover()) }()
++		func() {
++			defer func() { got = append(got, recover()) }()
++			func() {
++				defer func() { panic("p2") }()
++				panic("p1")
++			}()
++		}()
++	}()
++	if len(got) != 2 || got[0] != "p2" || got[1] != nil {
++		t.Errorf("recover() = %v, want [p2 <nil>]", got)
++	}
++}
++
++func TestRecoverBlockingDeferred(t *testing.T) {
++	ch := make(chan int)
++	go func() { ch <- 1 }()
++	var got []any
++	func() {
++		defer func() { got = append(got, recover()) }()
++		defer func() {
++			<-ch
++			got = append(got, recover())
++			panic("p2")
++		}()
++		panic("p1")
++	}()
++	if len(got) != 2 || got[0] != "p1" || got[1] != "p2" {
++		t.Errorf("recover() = %v, want [p1 p2]", got)
++	}
++}
++
++func TestRecoverGoexit(t *testing.T) {
++	var wg sync.WaitGroup
++	var got []any
++	reached := false
++	wg.Add(1)
++	go func() {
++		defer wg.Done()
++		func() {
++			defer func() { got = append(got, recover()) }()
++			func() {
++				defer func() { panic("during Goexit") }()
++				runtime.Goexit()
++			}()
++			reached = true
++		}()
++		reached = true
++	}()
++	wg.Wait()
++	if reached {
++		t.Error("Goexit didn't stop the goroutine")
++	}
++	if len(got) != 1 || got[0] != "during Goexit" {
++		t.Errorf("recover() = %v, want [during Goexit]", got)
++	}
++}
